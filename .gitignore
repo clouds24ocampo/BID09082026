@@ -58,3 +58,5 @@ ios/App/build/
 
 # Test / coverage output
 coverage/
+
+.worktrees/
