@@ -11,6 +11,7 @@ import { JamaiLegalAdvisor } from "./components/common/JamaiLegalAdvisor";
 // Tab loaders: reused for React.lazy AND instant hover/idle prefetching so tab switches have zero delay.
 const TAB_LOADERS: Record<string, () => Promise<any>> = {
   dashboard: () => import("./components/dashboard/DashboardView").then((m) => ({ default: m.DashboardView })),
+  "ai-commander": () => import("./components/ai/BiDocsAiView").then((m) => ({ default: m.BiDocsAiView })),
   vault: () => import("./components/vault/DocumentVaultView").then((m) => ({ default: m.DocumentVaultView })),
   opportunities: () => import("./components/opportunities/OpportunityFinderView").then((m) => ({ default: m.OpportunityFinderView })),
   bids: () => import("./components/bids/bidpackage").then((m) => ({ default: m.BidPackageBuilderView })),
@@ -39,6 +40,7 @@ function prefetchTab(tabId: string): void {
 
 // Tab views load on demand so the first screen only downloads the shell.
 const DashboardView = lazy(TAB_LOADERS.dashboard);
+const BiDocsAiView = lazy(TAB_LOADERS["ai-commander"]);
 const DocumentVaultView = lazy(TAB_LOADERS.vault);
 const OpportunityFinderView = lazy(TAB_LOADERS.opportunities);
 const BidPackageBuilderView = lazy(TAB_LOADERS.bids);
@@ -57,7 +59,7 @@ const PowModal = lazy(TAB_LOADERS.pow);
 
 // Tab ids that exist; stale history state (e.g. the removed "tor" tab) falls back to dashboard.
 const VALID_TABS = new Set([
-  "dashboard", "pow", "opportunities", "project-profile", "vault", "bids",
+  "dashboard", "ai-commander", "pow", "opportunities", "project-profile", "vault", "bids",
   "payments", "ledger", "inventory", "transport", "crm", "audit-trail", "covers", "forms", "profile", "settings",
 ]);
 
@@ -221,6 +223,9 @@ const MainApp: React.FC = () => {
         <Suspense fallback={<div className="p-8 text-sm text-slate-400" role="status">Loading…</div>}>
         {activeTab === "dashboard" && (
           <DashboardView setActiveTab={handleNavigateTab} />
+        )}
+        {activeTab === "ai-commander" && (
+          <BiDocsAiView onNavigateTab={handleNavigateTab} />
         )}
         {activeTab === "pow" && (
           <PowModal

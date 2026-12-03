@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { consumeOpenCrmTab } from '../../utils/bidocsAiCrm';
 import { Building2, ClipboardList, FileText, Inbox, Mail, Megaphone, PenSquare, Settings2, Target, Users } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { isApproverRole } from '../../types';
@@ -33,8 +34,16 @@ export const CrmView: React.FC = () => {
   const tenantId = currentTenant?.id || '';
   const { data, reload } = useCrmData(tenantId);
   const suppressed = useSuppressed(data.supps);
-  const [tab, setTab] = useState<string>('contacts');
+  const [tab, setTab] = useState<string>(() => {
+    const requested = consumeOpenCrmTab();
+    return requested && TABS.some((t) => t.id === requested) ? requested : 'contacts';
+  });
   const [composeFor, setComposeFor] = useState<string | undefined>();
+
+  useEffect(() => {
+    const requested = consumeOpenCrmTab();
+    if (requested && TABS.some((t) => t.id === requested)) setTab(requested);
+  }, []);
 
   const ctx: CrmCtx = useMemo(() => ({
     tenantId,

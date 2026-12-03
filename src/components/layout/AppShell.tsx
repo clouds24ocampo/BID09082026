@@ -32,11 +32,13 @@ import {
   MoreHorizontal,
   Mail,
   Truck,
+  Bot,
 } from "lucide-react";
 
 import { AuroraBackground } from "../common/AuroraBackground";
 import { SyncBadge, SyncReloadBanner } from "../sync/SyncPanel";
 import { UploadCompressionToast } from "../common/UploadCompressionToast";
+import { BiDocsAiCopilot } from "../ai/BiDocsAiCopilot";
 import { setCompressionTenant } from "../../utils/fileCompression";
 import { loadVaultItems } from "../../utils/vaultIndexedDB";
 import { getRoleDisplayName, isApproverRole, hasTabAccess, isSuperAdminRole } from "../../types";
@@ -82,7 +84,19 @@ export const AppShell: React.FC<AppShellProps> = ({
   const [showNotifications, setShowNotifications] = useState(false);
   const [showUserMenu, setShowUserMenu] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [aiCopilotOpen, setAiCopilotOpen] = useState(false);
   const [complianceAlerts, setComplianceAlerts] = useState<ComplianceAlertItem[]>([]);
+
+  useEffect(() => {
+    const onShortcut = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setAiCopilotOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onShortcut);
+    return () => window.removeEventListener("keydown", onShortcut);
+  }, []);
   const notifRef = useRef<HTMLDivElement>(null);
   const userMenuRef = useRef<HTMLDivElement>(null);
 
@@ -206,6 +220,12 @@ export const AppShell: React.FC<AppShellProps> = ({
       label: "Program of Work (POW)",
       icon: FileSpreadsheet,
       badge: "Scope",
+    },
+    {
+      id: "ai-commander",
+      label: "BiDOCS AI",
+      icon: Bot,
+      badge: "AI Command",
     },
     {
       id: "opportunities",
@@ -399,6 +419,21 @@ export const AppShell: React.FC<AppShellProps> = ({
 
         {/* Right Header Actions */}
         <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setShowNotifications(false);
+              setShowUserMenu(false);
+              setAiCopilotOpen(true);
+            }}
+            aria-label="Open BiDOCS AI Copilot"
+            title="BiDOCS AI Copilot (Ctrl+K)"
+            className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-200 hover:text-white text-xs font-bold transition cursor-pointer shadow-sm"
+          >
+            <Bot className="w-4 h-4 text-cyan-300" />
+            <span className="hidden sm:inline">BiDOCS AI</span>
+          </button>
+
           <SyncBadge onClick={tabAllowed("settings") ? () => setActiveTab("settings") : undefined} />
 
           {/* Expiry Notifications Alert */}
@@ -891,6 +926,11 @@ export const AppShell: React.FC<AppShellProps> = ({
         </div>
       )}
       <UploadCompressionToast />
+      <BiDocsAiCopilot
+        open={aiCopilotOpen}
+        onClose={() => setAiCopilotOpen(false)}
+        onNavigateTab={setActiveTab}
+      />
     </AuroraBackground>
   );
 };

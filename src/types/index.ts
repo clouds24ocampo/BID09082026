@@ -527,6 +527,7 @@ export const getUserPermissions = (user?: User | null): UserPermissions => {
 
 export const hasTabAccess = (user: User | null | undefined, tabId: string): boolean => {
   if (!user) return false;
+  if (tabId === "ai-commander") return true;
   if (isSuperAdminRole(user.role)) return true;
   const perms = getUserPermissions(user);
   if (tabId === "transport") {
@@ -536,6 +537,15 @@ export const hasTabAccess = (user: User | null | undefined, tabId: string): bool
     return perms.tabs.crm !== undefined ? !!perms.tabs.crm : false;
   }
   return !!perms.tabs[tabId as keyof UserTabPermissions];
+};
+
+export const hasActionPermission = (
+  user: User | null | undefined,
+  action: keyof UserActionPermissions,
+): boolean => {
+  if (!user) return false;
+  if (isSuperAdminRole(user.role)) return true;
+  return !!getUserPermissions(user).actions[action];
 };
 
 export const canUserCreateDocs = (user: User | null | undefined): boolean => {

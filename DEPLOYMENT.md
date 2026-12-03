@@ -34,6 +34,17 @@
 4. Enable **MFA (TOTP)** and leaked-password protection in Supabase Auth settings.
 5. Never expose your `service_role` key anywhere in frontend env vars or git.
 
+## Optional Server-Side AI & Customer Email Delivery (Zero Key Exposure)
+BiDOCS AI works out-of-the-box in **Zero-Leak Local Mode** with zero external API keys, and CRM emails open in the user's mail app or download as `.eml` drafts. If you also want server-proxied generative AI or 1-click direct server email delivery when hosted on Node (`server.js`), set these server-only environment variables (never prefix them with `VITE_`):
+- **Optional Server AI Proxy (`POST /api/ai/chat`)**:
+  - `BIDOCS_AI_PROVIDER=gemini` (or `openai` | `ollama`)
+  - `BIDOCS_AI_API_KEY=<server-only-key>` (not needed for `ollama`; set `BIDOCS_OLLAMA_URL` instead)
+  - `BIDOCS_AI_MODEL=<optional model override>`
+- **Optional Server Customer Email Relay (`POST /api/crm/send`)**:
+  - `BIDOCS_EMAIL_PROVIDER=resend` (or `brevo`)
+  - `BIDOCS_EMAIL_API_KEY=<server-only-key>`
+  - `BIDOCS_EMAIL_FROM=sales@yourdomain.ph` (must be a verified sender domain)
+
 ## Desktop (Electron) & Android (Capacitor)
 - Desktop: `npm run desktop:pack` / `npm run desktop:build`
 - Android: `npm run android:open` or `npm run android:run` (runs `mobile:sync` first)

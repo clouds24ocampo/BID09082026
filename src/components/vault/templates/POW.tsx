@@ -99,6 +99,7 @@ import {
   type SavedPowSummary,
 } from "../../../utils/powRegistry";
 import { recordDebouncedAudit } from "../../../utils/auditStore";
+import { consumeOpenPowTarget } from "../../../utils/bidocsAiDocuments";
 import ApprovalGateModal from "../../common/ApprovalGateModal";
 import {
   X,
@@ -6605,8 +6606,15 @@ export const PowModal: React.FC<PowModalProps> = (props) => {
   const tenantId = props.tenant?.id || "default";
   const { currentUser } = useAuth();
   const actor = currentUser?.fullName;
-  const [view, setView] = useState<"dashboard" | "editor">(standalone ? "dashboard" : "editor");
-  const [current, setCurrent] = useState<{ scope?: string; nonce: number; mode?: PowDocumentMode; blank?: boolean }>({ nonce: 0 });
+  const initialTargetRef = useRef(standalone ? consumeOpenPowTarget() : null);
+  const [view, setView] = useState<"dashboard" | "editor">(
+    !standalone || initialTargetRef.current ? "editor" : "dashboard",
+  );
+  const [current, setCurrent] = useState<{ scope?: string; nonce: number; mode?: PowDocumentMode; blank?: boolean }>(() =>
+    initialTargetRef.current
+      ? { scope: initialTargetRef.current.scope, mode: initialTargetRef.current.mode, blank: false, nonce: 1 }
+      : { nonce: 0 },
+  );
   const [saved, setSaved] = useState<SavedPowSummary[]>(() => (standalone ? listSavedPows(tenantId) : []));
   const [job, setJob] = useState<{ doc: SavedPowSummary; format: "pdf" | "word"; nonce: number } | null>(null);
 

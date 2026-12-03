@@ -1,3 +1,4 @@
+/* global AbortController */
 import crypto from 'crypto';
 import express from 'express';
 import path from 'path';
@@ -211,6 +212,210 @@ if (fs.existsSync(distPath)) {
 // Minimal health check (zero business data, zero uptime/clock fingerprinting)
 app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok' });
+});
+
+// --------------------------------------------------------------------------
+// Optional Server-Side AI Proxy & CRM Email Relay (API keys NEVER reach browser)
+// --------------------------------------------------------------------------
+const AI_PROVIDER = (process.env.BIDOCS_AI_PROVIDER || '').trim().toLowerCase();
+const AI_API_KEY = (process.env.BIDOCS_AI_API_KEY || '').trim();
+const AI_MODEL = (process.env.BIDOCS_AI_MODEL || '').trim();
+const OLLAMA_URL = (process.env.BIDOCS_OLLAMA_URL || 'http://127.0.0.1:11434').trim().replace(/\/+$/, '');
+const AI_ENABLED = Boolean(
+  (AI_PROVIDER === 'gemini' && AI_API_KEY) ||
+    (AI_PROVIDER === 'openai' && AI_API_KEY) ||
+    (AI_PROVIDER === 'ollama' && OLLAMA_URL),
+);
+
+const EMAIL_PROVIDER = (process.env.BIDOCS_EMAIL_PROVIDER || '').trim().toLowerCase();
+const EMAIL_API_KEY = (process.env.BIDOCS_EMAIL_API_KEY || '').trim();
+const EMAIL_FROM = (process.env.BIDOCS_EMAIL_FROM || '').trim();
+const EMAIL_ENABLED = Boolean(
+  (EMAIL_PROVIDER === 'resend' || EMAIL_PROVIDER === 'brevo') && EMAIL_API_KEY && EMAIL_FROM,
+);
+
+const AI_RATE_MAX = Number(process.env.BIDOCS_AI_RATE_MAX) || 20;
+const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const stripHeaderBreaks = (s) => String(s || '').replace(/[\r\n]+/g, ' ').trim();
+
+app.get('/api/ai/status', (_req, res) => {
+  res.json({
+    aiEnabled: AI_ENABLED,
+    aiProvider: AI_ENABLED ? AI_PROVIDER : null,
+    emailEnabled: EMAIL_ENABLED,
+    emailProvider: EMAIL_ENABLED ? EMAIL_PROVIDER : null,
+  });
+});
+
+app.post('/api/ai/chat', async (req, res) => {
+  if (!AI_ENABLED) {
+    return res.status(503).json({
+      error: 'Optional server AI proxy is not configured. Built-in zero-leak BiDOCS AI remains fully active.',
+    });
+  }
+  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  const rl = checkRateLimit(`ai:${ip}`, AI_RATE_MAX);
+  if (!rl.allowed) {
+    res.setHeader('Retry-After', String(rl.retryAfterSec));
+    return res.status(429).json({ error: 'AI rate limit reached. Please wait a moment.' });
+  }
+  const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+  if (!prompt || prompt.length > 4000) {
+    return res.status(400).json({ error: 'Prompt must be between 1 and 4000 characters.' });
+  }
+  const safeCtx = req.body?.context && typeof req.body.context === 'object' ? req.body.context : {};
+  const systemInstruction =
+    'You are BiDOCS AI, an expert in Philippine Government Procurement (RA 12009 NGPA & RA 9184), Program of Work estimating, B2B/Gov customer alignment emails, and web application security. Never invent legal citations, financial amounts, or private credentials. Be concise and actionable.';
+  const userMessage = `System Snapshot: ${JSON.stringify(safeCtx).slice(0, 600)}\n\nUser Request:\n${prompt}`;
+
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 20_000);
+    let reply = '';
+
+    try {
+      if (AI_PROVIDER === 'gemini') {
+        const model = AI_MODEL || 'gemini-2.5-flash';
+        const r = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(AI_API_KEY)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              systemInstruction: { parts: [{ text: systemInstruction }] },
+              contents: [{ role: 'user', parts: [{ text: userMessage }] }],
+            }),
+          },
+        );
+        if (!r.ok) return res.status(502).json({ error: 'Upstream AI service unavailable.' });
+        const json = await r.json();
+        reply = json?.candidates?.[0]?.content?.parts?.map((p) => p?.text || '').join('') || '';
+      } else if (AI_PROVIDER === 'openai') {
+        const model = AI_MODEL || 'gpt-4o-mini';
+        const r = await fetch('https://api.openai.com/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${AI_API_KEY}`,
+          },
+          signal: controller.signal,
+          body: JSON.stringify({
+            model,
+            messages: [
+              { role: 'system', content: systemInstruction },
+              { role: 'user', content: userMessage },
+            ],
+            max_tokens: 900,
+          }),
+        });
+        if (!r.ok) return res.status(502).json({ error: 'Upstream AI service unavailable.' });
+        const json = await r.json();
+        reply = json?.choices?.[0]?.message?.content || '';
+      } else if (AI_PROVIDER === 'ollama') {
+        const model = AI_MODEL || 'llama3.2';
+        const r = await fetch(`${OLLAMA_URL}/api/chat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            model,
+            stream: false,
+            messages: [
+              { role: 'system', content: systemInstruction },
+              { role: 'user', content: userMessage },
+            ],
+          }),
+        });
+        if (!r.ok) return res.status(502).json({ error: 'Local Ollama AI unavailable.' });
+        const json = await r.json();
+        reply = json?.message?.content || '';
+      }
+    } finally {
+      clearTimeout(timeout);
+    }
+
+    if (!reply.trim()) {
+      return res.status(502).json({ error: 'AI returned an empty response.' });
+    }
+    return res.json({ reply: reply.trim() });
+  } catch {
+    return res.status(502).json({ error: 'AI request timed out or failed.' });
+  }
+});
+
+app.post('/api/crm/send', async (req, res) => {
+  if (!EMAIL_ENABLED) {
+    return res.status(503).json({
+      error:
+        'Server email relay is not configured. Use Open Mail App / Download .eml, or set BIDOCS_EMAIL_PROVIDER (resend|brevo), BIDOCS_EMAIL_API_KEY, and BIDOCS_EMAIL_FROM on the server.',
+    });
+  }
+  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  const rl = checkRateLimit(`email:${ip}`, AI_RATE_MAX);
+  if (!rl.allowed) {
+    res.setHeader('Retry-After', String(rl.retryAfterSec));
+    return res.status(429).json({ error: 'Email rate limit reached. Please wait a moment.' });
+  }
+
+  const to = stripHeaderBreaks(req.body?.to).toLowerCase();
+  const subject = stripHeaderBreaks(req.body?.subject).slice(0, 200);
+  const body = typeof req.body?.body === 'string' ? req.body.body.trim().slice(0, 15_000) : '';
+  const fromName = stripHeaderBreaks(req.body?.fromName).replace(/[<>"]/g, '').slice(0, 100);
+
+  if (!SIMPLE_EMAIL_RE.test(to) || !subject || !body) {
+    return res.status(400).json({ error: 'Valid recipient email, subject, and message body are required.' });
+  }
+
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15_000);
+    try {
+      if (EMAIL_PROVIDER === 'resend') {
+        const r = await fetch('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${EMAIL_API_KEY}`,
+          },
+          signal: controller.signal,
+          body: JSON.stringify({
+            from: fromName ? `${fromName} <${EMAIL_FROM}>` : EMAIL_FROM,
+            to: [to],
+            subject,
+            text: body,
+          }),
+        });
+        if (!r.ok) return res.status(502).json({ error: 'Email provider rejected the message.' });
+        const json = await r.json().catch(() => ({}));
+        return res.json({ ok: true, id: json?.id || null });
+      }
+      if (EMAIL_PROVIDER === 'brevo') {
+        const r = await fetch('https://api.brevo.com/v3/smtp/email', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'api-key': EMAIL_API_KEY,
+          },
+          signal: controller.signal,
+          body: JSON.stringify({
+            sender: { name: fromName || 'BiDOCS', email: EMAIL_FROM },
+            to: [{ email: to }],
+            subject,
+            textContent: body,
+          }),
+        });
+        if (!r.ok) return res.status(502).json({ error: 'Email provider rejected the message.' });
+        const json = await r.json().catch(() => ({}));
+        return res.json({ ok: true, id: json?.messageId || null });
+      }
+    } finally {
+      clearTimeout(timeout);
+    }
+    return res.status(503).json({ error: 'Unsupported email provider.' });
+  } catch {
+    return res.status(502).json({ error: 'Email delivery timed out or failed.' });
+  }
 });
 
 // Explicit 404 for unknown API paths (never leak HTML or internal route information)
