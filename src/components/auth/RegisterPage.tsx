@@ -139,7 +139,7 @@ export const RegisterPage: React.FC<RegisterPageProps> = ({ onSwitchToLogin, onB
 
       {/* Top Floating Back to Portal Button */}
       {onBackToLanding && (
-        <div className="absolute top-4 left-4 sm:top-6 sm:left-6 z-30">
+        <div className="hidden lg:block absolute top-6 left-6 z-30">
           <button
             type="button"
             onClick={currentStep > 1 ? handleBack : onBackToLanding}
@@ -428,7 +428,7 @@ export const RegisterPage: React.FC<RegisterPageProps> = ({ onSwitchToLogin, onB
                       </div>
 
                       <div className="space-y-1.5">
-                        <label className="block text-xs font-bold text-slate-300">PhilGEPS Platinum No.</label>
+                        <label className="block text-xs font-bold text-slate-300">PhilGEPS / mGEPS Platinum No.</label>
                         <input
                           type="text"
                           value={philgepsPlatinumNo}
@@ -616,7 +616,7 @@ export const RegisterPage: React.FC<RegisterPageProps> = ({ onSwitchToLogin, onB
                             </span>
                           </div>
                           <p className="text-[11px] text-slate-300 leading-snug">
-                            Signed July 2024, IRR GPPB Res 02-2025. Required legal basis for modern PhilGEPS submissions.
+                            Signed July 2024, IRR GPPB Res 02-2025. Required legal basis for modern PhilGEPS / mGEPS submissions.
                           </p>
                         </button>
 
@@ -645,23 +645,23 @@ export const RegisterPage: React.FC<RegisterPageProps> = ({ onSwitchToLogin, onB
                 )}
 
                 {/* Wizard Navigation Action Controls */}
-                <div className="flex items-center justify-between pt-5 border-t border-slate-800/80">
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-5 border-t border-slate-800/80">
                   {currentStep > 1 ? (
                     <button
                       type="button"
                       onClick={handleBack}
-                      className="px-4 py-2.5 rounded-xl text-xs font-bold text-slate-300 bg-slate-900 border border-slate-800 hover:bg-slate-800 hover:text-white transition flex items-center gap-2 cursor-pointer group"
+                      className="px-4 py-2.5 rounded-xl text-xs font-bold text-slate-300 bg-slate-900 border border-slate-800 hover:bg-slate-800 hover:text-white transition flex items-center gap-2 whitespace-nowrap cursor-pointer group"
                     >
                       <ArrowLeft className="w-4 h-4 text-cyan-400 group-hover:-translate-x-0.5 transition-transform" />
                       <span>Back to Step {currentStep - 1}</span>
                     </button>
                   ) : (
-                    <div className="flex items-center gap-3">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                       {onBackToLanding && (
                         <button
                           type="button"
                           onClick={onBackToLanding}
-                          className="px-4 py-2.5 rounded-xl text-xs font-bold text-slate-300 bg-slate-900 border border-slate-800 hover:bg-slate-800 hover:text-white transition flex items-center gap-2 cursor-pointer group"
+                          className="px-4 py-2.5 rounded-xl text-xs font-bold text-slate-300 bg-slate-900 border border-slate-800 hover:bg-slate-800 hover:text-white transition flex items-center gap-2 whitespace-nowrap cursor-pointer group"
                         >
                           <ArrowLeft className="w-4 h-4 text-cyan-400 group-hover:-translate-x-0.5 transition-transform" />
                           <span>Back to Portal</span>
@@ -682,7 +682,7 @@ export const RegisterPage: React.FC<RegisterPageProps> = ({ onSwitchToLogin, onB
                       key="next-step"
                       type="button"
                       onClick={handleNext}
-                      className="px-6 py-2.5 rounded-xl text-xs font-extrabold text-white transition-all duration-300 flex items-center gap-2 shadow-lg shadow-blue-600/30 hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
+                      className="px-6 py-2.5 rounded-xl text-xs font-extrabold text-white transition-all duration-300 flex items-center justify-center gap-2 whitespace-nowrap shadow-lg shadow-blue-600/30 hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
                       style={{ backgroundColor: brandColor }}
                     >
                       <span>Continue to Step {currentStep + 1}</span>

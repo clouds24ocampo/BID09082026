@@ -5,11 +5,15 @@ import { DocumentCoverPage } from '../vault/DocumentCoverPage';
 import { MergedPdfViewerModal } from '../vault/MergedPdfViewerModal';
 import { MergedPackageViewerModal } from '../vault/MergedPackageViewerModal';
 import { PdfPreviewModal } from '../vault/PdfPreviewModal';
-import DocumentQrCode from '../common/DocumentQrCode';
 import { loadVaultItems, loadPdfData, savePdfData, deleteVaultItem, deletePdfData } from '../../utils/vaultIndexedDB';
+import { prepareUpload } from '../../utils/fileCompression';
 import { getOpportunityProjects, OpportunityProjectOption, markProjectBidMergeDone } from '../../utils/opportunityProjects';
 import { generateAndDownloadThreeLayerPdf, buildMergedThreeLayerPdfDataUrl, ExportDocumentUnit } from '../../utils/pdfExportEngine';
 import { resolveDocumentPdfAttachment } from '../../utils/systemDocumentPdfGenerator';
+import { resolveSavedTemplatePdf } from '../../utils/savedTemplateAttachment';
+import { corporateSlotOfRequest, findCorporateVaultDoc, findMayorsPermitVaultDoc, isMayorsPermitRequest, savedTemplateHasContent, scopedKeyVariants } from '../../utils/vaultDocMatch';
+import { getChecklistRank, type RankableDoc } from '../../utils/statutoryOrder';
+import { pageRangeFor, countPdfPages } from '../../utils/packagePageRanges';
 import { resolveBidEnvelope } from '../../utils/envelopeClassification';
 import { 
   ChevronDown, 
@@ -52,7 +56,8 @@ import {
   getProjectMergedPackages, 
   saveProjectMergedPackage, 
   deleteProjectMergedPackage, 
-  loadMergedPackagePdf 
+  loadMergedPackagePdf,
+  folderCopyLabel
 } from '../../utils/mergedBidPackages';
 import { formatBytes } from '../../utils/storageScalability';
 
@@ -292,8 +297,8 @@ export const BidPackageBuilderView: React.FC = () => {
   // Master Statutory Bidding Documents Checklist definitions (Memoized for Fast Refresh & 0ms Rendering)
   const statutoryDocsList: StatutoryDocDefinition[] = React.useMemo(() => {
     const list: StatutoryDocDefinition[] = [
-      // 1. PhilGEPS Platinum Certificate of Registration
-      { id: 'PHILGEPS_PLATINUM', name: 'PhilGEPS Platinum Certificate of Registration (Annex A)', category: 'LEGAL', envelope: 'ENVELOPE_1', code: 'PHILGEPS_PLATINUM', vaultMatchCategory: 'ELIGIBILITY_CLASS_A' },
+      // 1. PhilGEPS / mGEPS Platinum Certificate of Registration
+      { id: 'PHILGEPS_PLATINUM', name: 'PhilGEPS / mGEPS Platinum Certificate of Registration (Annex A)', category: 'LEGAL', envelope: 'ENVELOPE_1', code: 'PHILGEPS_PLATINUM', vaultMatchCategory: 'ELIGIBILITY_CLASS_A' },
       // 2. Statement of All Ongoing Government & Private Contracts
       { id: 'ONGOING_CONTRACTS', name: 'Statement of All Ongoing Government & Private Contracts', category: 'TECHNICAL', envelope: 'ENVELOPE_1', code: 'ONGOING_CONTRACTS', storageKey: `bidocs_ongoing_${tenantId}_${projectScopeKey}` },
       // 3. Statement of Single Largest Completed Contract (SLCC)
@@ -487,7 +492,8 @@ export const BidPackageBuilderView: React.FC = () => {
       }
 
       let foundInStorage = false;
-      for (const key of candidateStorageKeys) {
+      const keysToTry = Array.from(new Set(candidateStorageKeys.flatMap(k => scopedKeyVariants(k, ref, activeProject?.id, selectedOppId))));
+      for (const key of keysToTry) {
         if (!key) continue;
         const raw = localStorage.getItem(key);
         if (raw) {
@@ -555,25 +561,8 @@ export const BidPackageBuilderView: React.FC = () => {
                 foundInStorage = true;
                 break;
               }
-            } else if (doc.id === 'MAJOR_EQUIPMENT') {
-              const arr = parsed.equipments || parsed.items || parsed.equipmentList || (Array.isArray(parsed) ? parsed : []);
-              const hasEquip = Array.isArray(arr) && arr.some((e: any) => (e.description || e.equipmentName || e.model || '').trim().length > 0);
-              if (hasEquip) {
-                map[doc.id] = { isReady: true };
-                foundInStorage = true;
-                break;
-              }
-            } else if (doc.id === 'KEY_PERSONNEL') {
-              const arr = parsed.labors || parsed.personnel || parsed.keyPersonnel || (Array.isArray(parsed) ? parsed : []);
-              const hasPersonnel = Array.isArray(arr) && arr.some((p: any) => (p.name || p.personnelName || p.position || '').trim().length > 0);
-              if (hasPersonnel) {
-                map[doc.id] = { isReady: true };
-                foundInStorage = true;
-                break;
-              }
-            } else if (doc.id === 'ORGANIZATIONAL_CHART') {
-              const hasChart = !!(parsed.chartData || (Array.isArray(parsed.nodes) && parsed.nodes.length > 0) || parsed.fileDataUrl || parsed.uploaded);
-              if (hasChart) {
+            } else if (doc.id === 'MAJOR_EQUIPMENT' || doc.id === 'KEY_PERSONNEL' || doc.id === 'ORGANIZATIONAL_CHART') {
+              if (savedTemplateHasContent(doc.id, parsed)) {
                 map[doc.id] = { isReady: true };
                 foundInStorage = true;
                 break;
@@ -674,7 +663,7 @@ export const BidPackageBuilderView: React.FC = () => {
             return (vCode === 'DOC-2' || vCode.includes('DTI') || vName.includes('dti') || vName.includes('incorporation') || vName.includes('securities and exchange') || (vName.includes('sec') && !vName.includes('secretary') && !vName.includes('section'))) && vCode !== 'DOC-13' && !vName.includes('secretary') && !vName.includes('section');
           }
           if (doc.id === 'MAYORS_PERMIT') {
-            return vCode === 'DOC-3' || vCode.includes('MAYOR') || vName.includes('mayor') || vName.includes('business permit');
+            return v === findMayorsPermitVaultDoc(vaultDocs);
           }
           if (doc.id === 'BIR_REGISTRATION') {
             return vCode === 'DOC-6' || vCode.includes('2303') || vCode.includes('BIR_REG') || vName.includes('2303') || (vName.includes('bir') && (vName.includes('registration') || vName.includes('cor') || vName.includes('certificate of registration')));
@@ -683,7 +672,7 @@ export const BidPackageBuilderView: React.FC = () => {
             return (vCode === 'DOC-7' || vCode.includes('TAX') || vName.includes('tax clearance')) && vCode !== 'DOC-4' && vCode !== 'DOC-6' && !vName.includes('2303');
           }
           if (doc.id === 'AUDITED_FS') {
-            return vCode === 'DOC-15' || vCode === 'DOC-5' || vCode.includes('AFS') || vCode.includes('AUDITED') || vName.includes('audited') || vName.includes('financial statement') || vName.includes('afs');
+            return vCode === 'DOC-15' || vCode.includes('AFS') || vCode.includes('AUDITED') || vName.includes('audited') || vName.includes('financial statement') || vName.includes('afs');
           }
           if (doc.id === 'PCAB_LICENSE') {
             return (vCode === 'DOC-8' || vCode.includes('PCAB') || vName.includes('pcab') || vName.includes('contractor license')) && vCode !== 'DOC-6' && !vName.includes('2303') && !vName.includes('bir');
@@ -789,7 +778,7 @@ export const BidPackageBuilderView: React.FC = () => {
     });
 
     return map;
-  }, [statutoryDocsList, vaultDocs, projectRefNo, projectTitle, selectedOppId, tenantId, projectScopeKey]);
+  }, [statutoryDocsList, vaultDocs, projectRefNo, projectTitle, selectedOppId, tenantId, projectScopeKey, activeProject, showAddCompletedModal]);
 
   // Helper to check if a statutory document is ready/configured in system (0ms O(1) Instant Lookup)
   const checkDocReadiness = (doc: StatutoryDocDefinition): { isReady: boolean; vaultId?: string } => {
@@ -797,114 +786,8 @@ export const BidPackageBuilderView: React.FC = () => {
   };
 
   // Master Document Checklist Rank Matcher (Strictly 1-20 Order for Envelope 1, followed by 21-26 for Envelope 2)
-  const getDocumentChecklistRank = (doc: PackageItem | StatutoryDocDefinition | DocumentVaultItem): number => {
-    const name = ((doc as any).documentName || (doc as any).name || '').toLowerCase();
-    const docCode = ((doc as any).documentCode || (doc as any).code || '').toUpperCase();
-
-    // 0. Highest Priority: exact match with statutory code or definition ID
-    if ((doc as any).id) {
-      const def = statutoryDocsList.find(
-        d => d.id === (doc as any).id || (d.code && (doc as any).documentCode && d.code.toUpperCase() === (doc as any).documentCode.toUpperCase())
-      );
-      const STATUTORY_ORDER_RANK: Record<string, number> = {
-        'PHILGEPS_CERTIFICATE': 1,
-        'STATEMENT_ONGOING_CONTRACTS': 2,
-        'STATEMENT_SLCC': 3,
-        'BID_SECURING_DECLARATION': 4,
-        'SECTION_VI_SCHEDULE_OF_REQUIREMENTS': 5,
-        'SECTION_VII_TECHNICAL_SPECS': 6,
-        'FRAMEWORK_AGREEMENT_LIST': 7,
-        'ORGANIZATIONAL_CHART': 8,
-        'LIST_KEY_PERSONNEL': 9,
-        'MAJOR_EQUIPMENT': 10,
-        'AFTERSALES_WARRANTY': 11,
-        'OMNIBUS_SWORN_STATEMENT': 12,
-        'NFCC_COMPUTATION': 13,
-        'AUDITED_FS': 14,
-        'MAYORS_PERMIT': 15,
-        'PCAB_LICENSE': 16,
-        'SEC_DTI_REG': 17,
-        'BIR_REGISTRATION': 18,
-        'TAX_CLEARANCE': 19,
-        'SECRETARY_CERTIFICATE': 20,
-        'JOINT_VENTURE_AGREEMENT': 21,
-        // Envelope 2: 1. Bid Form, 2. BOQ, 3. Form L, 4. Price Schedule, 5. Bid Summary, 6. Cash Flow
-        'FINANCIAL_BID_FORM_GOODS': 21,
-        'FINANCIAL_BID_FORM_INFRA': 21,
-        'FINANCIAL_BID_FORM_CONSULTING': 21,
-        'BILL_OF_QUANTITIES': 22,
-        'DETAILED_ESTIMATES_FORM_L': 23,
-        'PRICE_SCHEDULE_GOODS': 24,
-        'SUMMARY_BID_PRICES': 25,
-        'CASH_FLOW_BY_QUARTER': 26,
-      };
-      if (def && STATUTORY_ORDER_RANK[def.id]) {
-        return STATUTORY_ORDER_RANK[def.id];
-      }
-      if (STATUTORY_ORDER_RANK[(doc as any).id]) {
-        return STATUTORY_ORDER_RANK[(doc as any).id];
-      }
-    }
-
-    // Direct Code Fallback Ranking
-    if (docCode.includes('BIDFORM') || docCode.includes('FINANCIAL_BID_FORM')) return 21;
-    if (docCode.includes('BOQ') || docCode.includes('BILL_OF_QUANTITIES')) return 22;
-    if (docCode.includes('DETAILED_ESTIMATES') || docCode.includes('FORM_L')) return 23;
-    if (docCode.includes('PRICE_SCHEDULE') || docCode.includes('PRICESCHED')) return 24;
-    if (docCode.includes('SUMMARY_BID') || docCode.includes('SUMMARY-BIDPRICE')) return 25;
-    if (docCode.includes('CASH_FLOW') || docCode.includes('SF-INFR-56')) return 26;
-
-    // 1. PhilGEPS Platinum Certificate of Registration
-    if (name.includes('philgeps')) return 1;
-    // 2. Statement of All Ongoing Contracts
-    if (name.includes('ongoing')) return 2;
-    // 3. Statement of Single Largest Completed Contract (SLCC)
-    if (name.includes('slcc') || name.includes('single largest')) return 3;
-    // 4. Bid Security / BSD / Surety Bond
-    if (name.includes('bid secur') || name.includes('bsd') || name.includes('surety bond') || name.includes('bid security')) return 4;
-    // 5. Section 6: Schedule of Requirements
-    if (name.includes('section vi') || name.includes('section 6') || name.includes('schedule of requirements') || name.includes('schedule of req')) return 5;
-    // 6. Section 7: Technical Specifications Statement of Compliance
-    if (name.includes('section vii') || name.includes('section 7') || name.includes('technical specification') || name.includes('statement of compliance')) return 6;
-    // 7. Delivery Schedule / Framework Agreement List
-    if (name.includes('delivery schedule') || name.includes('framework agreement') || name.includes('delivery timeline') || name.includes('fal')) return 7;
-    // 8. Organizational Chart / Key Personnel / Manpower / Major Equipment
-    if (name.includes('organizational chart') || name.includes('org chart')) return 8;
-    if (name.includes('key personnel') || name.includes('manpower') || name.includes('bio-data') || name.includes('prc')) return 9;
-    if (name.includes('major equipment') || name.includes('equipment utilization') || name.includes('equipment matrix')) return 10;
-    // 9. After Sales Services & Warranty
-    if (name.includes('after-sale') || name.includes('aftersales') || name.includes('warranty')) return 11;
-    // 10. Omnibus Sworn Statement (OSS)
-    if (name.includes('omnibus') || name.includes('oss')) return 12;
-    // 11. Net Financial Contracting Capacity (NFCC)
-    if (name.includes('nfcc') || name.includes('contracting capacity')) return 13;
-    // 12. Audited Financial Statements (AFS)
-    if (name.includes('audited') || name.includes('afs') || name.includes('financial statement')) return 14;
-    // 13. Mayor's / Business Permit
-    if (name.includes('mayor') || name.includes('business permit') || name.includes('barangay business')) return 15;
-    // 14. PCAB License
-    if (name.includes('pcab')) return 16;
-    // 15. Securities and Exchange Commission (SEC) / DTI
-    if (name.includes('sec ') || name.includes('dti') || name.includes('securities and exchange') || name.includes('certificate of business registration') || name.includes('sec/dti')) return 17;
-    // 16. BIR Registration and Tax Clearance
-    if (name.includes('tax clearance') || name.includes('bir registration') || name.includes('bir tax') || name.includes('tax')) return 18;
-    // 17. Secretary's Certificate / Board Resolution / Special Power of Attorney (SPA)
-    if (name.includes('secretary') || name.includes('board resolution') || name.includes('special power of attorney') || name.includes('spa')) return 19;
-    if (name.includes('joint venture') || name.includes('jva')) return 20;
-
-    // Envelope 2: Financial Proposal Items (1st: Bid Form, 2nd: BOQ, 3rd: Form L, 4th: Price Schedule, 5th: Summary of Bid Prices, 6th: Cash Flow)
-    if (name.includes('bid form') || name.includes('financial proposal')) return 21;
-    if (name.includes('bill of quantities') || name.includes('boq')) return 22;
-    if (name.includes('detailed estimate') || name.includes('form l') || name.includes('form (l)')) return 23;
-    if (name.includes('price schedule')) return 24;
-    if (name.includes('summary of bid') || name.includes('summary bid')) return 25;
-    if (name.includes('cash flow') || name.includes('sf-infr-56')) return 26;
-
-    if (doc.category === 'LEGAL') return 16;
-    if (doc.category === 'TECHNICAL') return 8;
-    if (doc.category === 'FINANCIAL') return 21;
-    return 50;
-  };
+  const getDocumentChecklistRank = (doc: PackageItem | StatutoryDocDefinition | DocumentVaultItem): number =>
+    getChecklistRank(doc as RankableDoc);
 
   // Master Helper: Guarantee COPY 1 and COPY 2 are 100% IDENTICAL to ORIGINAL in content, envelope, and sequence
   const syncOriginalToCopies = (items: PackageItem[]): PackageItem[] => {
@@ -1103,9 +986,8 @@ export const BidPackageBuilderView: React.FC = () => {
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = async () => {
-      const dataUrl = reader.result as string;
+    prepareUpload(file).then(async (prepared) => {
+      const dataUrl = prepared.dataUrl;
       if (dataUrl) {
         const cleanDocId = doc.id.replace(/^pkg-c[12]-/, '');
         try {
@@ -1129,7 +1011,7 @@ export const BidPackageBuilderView: React.FC = () => {
                 ...it,
                 fileDataUrl: dataUrl,
                 fileName: file.name,
-                fileSizeBytes: file.size,
+                fileSizeBytes: prepared.sizeBytes,
                 isAutoDetected: true
               };
             }
@@ -1143,8 +1025,7 @@ export const BidPackageBuilderView: React.FC = () => {
           alert('Failed to save document file to browser storage.');
         }
       }
-    };
-    reader.readAsDataURL(file);
+    }).catch(() => alert('The file could not be read.'));
   };
 
   const handleDeleteItem = (id: string) => {
@@ -1222,7 +1103,8 @@ export const BidPackageBuilderView: React.FC = () => {
       keysToRemove.push(`bidocs_key_personnel_${tenantId}_${ref}`);
       keysToRemove.push(`bidocs_personnel_${tenantId}_${ref}`);
     }
-    if (dName.includes('equipment') || doc.id === 'MAJOR_EQUIPMENT') {
+    if ((dName.includes('equipment') && !dName.includes('detailed estimate')) || doc.id === 'MAJOR_EQUIPMENT') {
+      // Form L's title ends in "& Equipment": it must not wipe the Major Equipment data
       keysToRemove.push(`bidocs_equipment_${tenantId}_${ref}`);
       keysToRemove.push(`bidocs_major_equipment_${tenantId}_${ref}`);
     }
@@ -1407,6 +1289,13 @@ export const BidPackageBuilderView: React.FC = () => {
 
   // Comprehensive Resolver for Attached Document Streams (Section VII, Section VI, BSD, OSS, Vault & Templates)
   const resolveAttachmentForDoc = async (doc: PackageItem): Promise<string | null> => {
+    // Key Personnel / Major Equipment / Org Chart: print what is saved in the template now (never a stale snapshot or cached merge).
+    const fromSavedTemplate = await resolveSavedTemplatePdf(doc, {
+      tenant: currentTenant, activeProject, projectRefNo, projectTitle, procuringEntity, vaultDocs,
+      folderCopy: doc.folderCopy || activeFolderCopy
+    });
+    if (fromSavedTemplate) return fromSavedTemplate;
+
     let preloadedDataUrl: string | undefined = undefined;
     const cleanDocId = doc.id.replace(/^pkg-c[12]-/, '');
 
@@ -1480,7 +1369,7 @@ export const BidPackageBuilderView: React.FC = () => {
 
     if (!preloadedDataUrl && !isTechnicalOrFinancialDoc) {
       const dName = (doc.documentName || '').toLowerCase();
-      const match = vaultDocs.find(v =>
+      const match = findCorporateVaultDoc(vaultDocs, doc.documentName, doc.code, tenantId) || (corporateSlotOfRequest(doc.documentName, doc.code) ? undefined : vaultDocs.find(v =>
         (targetVaultDocId && v.id === targetVaultDocId) ||
         (v.id && (v.id === doc.id || v.id === doc.code || v.id === cleanDocId)) ||
         ((v as any).code && doc.code && (v as any).code.toLowerCase() === doc.code.toLowerCase()) ||
@@ -1491,14 +1380,14 @@ export const BidPackageBuilderView: React.FC = () => {
          (v.category as any) !== 'FINANCIAL' &&
          (v.documentCode === 'DOC-1' || v.documentCode === 'PHILGEPS_PLATINUM' || (v.documentName || '').toLowerCase().includes('platinum') || ((v.documentName || '').toLowerCase().includes('philgeps') && (v.documentName || '').toLowerCase().includes('certificate')))) ||
         (((dName.includes('sec ') || dName.includes('securities') || dName.includes('dti') || dName.includes('sec registration')) && !dName.includes('section') && !dName.includes('secretary')) && (v.documentCode === 'DOC-2' || ((v.documentName || '').toLowerCase().includes('incorporation') || (v.documentName || '').toLowerCase().includes('securities and exchange') || (v.documentName || '').toLowerCase().includes('dti') || ((v.documentName || '').toLowerCase().includes('sec') && !(v.documentName || '').toLowerCase().includes('secretary') && !(v.documentName || '').toLowerCase().includes('section'))) && !(v.documentName || '').toLowerCase().includes('philgeps') && !(v.documentName || '').toLowerCase().includes('bir') && !(v.documentName || '').toLowerCase().includes('secretary') && v.documentCode !== 'DOC-13')) ||
-        ((dName.includes('mayor') || (dName.includes('business permit') && !dName.includes('barangay'))) && (v.documentCode === 'DOC-3' || (v.documentName || '').toLowerCase().includes('permit'))) ||
+        (isMayorsPermitRequest(doc.documentName, doc.code) && v === findMayorsPermitVaultDoc(vaultDocs || [])) ||
         (((dName.includes('bir') || dName.includes('2303')) && (dName.includes('registration') || dName.includes('certificate') || dName.includes('cor') || dName.includes('2303')) && !dName.includes('clearance')) && (v.documentCode === 'DOC-6' || (v.documentName || '').toLowerCase().includes('2303') || ((v.documentName || '').toLowerCase().includes('bir') && (v.documentName || '').toLowerCase().includes('registration')))) ||
         (dName.includes('tax') && (v.documentCode === 'DOC-7' || (v.documentName || '').toLowerCase().includes('clearance')) && v.documentCode !== 'DOC-6' && !(v.documentName || '').toLowerCase().includes('2303')) ||
-        (dName.includes('audited') && (v.documentCode === 'DOC-5' || v.documentCode === 'DOC-15' || (v.documentName || '').toLowerCase().includes('audited'))) ||
+        (dName.includes('audited') && (v.documentCode === 'DOC-15' || (v.documentName || '').toLowerCase().includes('audited'))) ||
         (dName.includes('pcab') && (v.documentCode === 'DOC-8' || (v.documentName || '').toLowerCase().includes('pcab')) && v.documentCode !== 'DOC-6' && !(v.documentName || '').toLowerCase().includes('bir') && !(v.documentName || '').toLowerCase().includes('2303')) ||
         ((dName.includes('secretary') || dName.includes('board res') || dName.includes('spa')) && !dName.includes('section') && (v.documentCode === 'DOC-13' || (v.documentName || '').toLowerCase().includes('secretary') || (v.documentName || '').toLowerCase().includes('spa'))) ||
         (dName.includes('joint') && (v.documentCode === 'DOC-14' || (v.documentName || '').toLowerCase().includes('joint') || (v.documentName || '').toLowerCase().includes('jva')))
-      );
+      ));
       if (match) {
         if (!targetVaultDocId) targetVaultDocId = match.id;
         if (match.fileDataUrl) preloadedDataUrl = match.fileDataUrl;
@@ -1550,6 +1439,24 @@ export const BidPackageBuilderView: React.FC = () => {
     return resolved;
   };
 
+  // Real attached-page counts for the printed Table of Contents (BSD / OSS attach 0 pages; everything else its true page count)
+  const [tocPageCounts, setTocPageCounts] = useState<Record<string, number>>({});
+  useEffect(() => {
+    if (!showUnifiedCoverModal) return;
+    let alive = true;
+    (async () => {
+      const counts: Record<string, number> = {};
+      for (const it of packageItems.filter(i => i.folderCopy === 'ORIGINAL')) {
+        const attachment = await resolveAttachmentForDoc(it).catch(() => null);
+        counts[it.id.replace(/^pkg-c[12]-/, '')] = await countPdfPages(attachment);
+        if (!alive) return;
+      }
+      setTocPageCounts(counts);
+    })();
+    return () => { alive = false; };
+  }, [showUnifiedCoverModal, packageItems]);
+  const tocAttachedPages = (it: PackageItem): number => tocPageCounts[it.id.replace(/^pkg-c[12]-/, '')] ?? it.pageCount ?? 1;
+
   // ─── ONE-CLICK MERGE ALL DOCUMENTS WITH "PAGE X OF Y" PAGINATION ───
   const handleMergeAllDocuments = async (targetEnvelope: 'ENVELOPE_1' | 'ENVELOPE_2' = activeEnvelope) => {
     // STRICT STATUTORY ENVELOPE SEPARATION (RA 9184 & RA 12009 NGPA):
@@ -1577,15 +1484,10 @@ export const BidPackageBuilderView: React.FC = () => {
 
     if (isFin) {
       // Guarantee Form L and all financial proposal documents in Envelope 2
-      const requiredFinDocs = [
-        { id: 'FINANCIAL_BID_FORM_GOODS', code: 'GPPB-BIDFORM-GOODS', documentName: 'Financial Bid Form (Goods)', category: 'FINANCIAL' as const, envelope: 'ENVELOPE_2' as const },
-        { id: 'BILL_OF_QUANTITIES', code: 'BILL_OF_QUANTITIES', documentName: 'Bill of Quantities (BOQ Breakdown)', category: 'FINANCIAL' as const, envelope: 'ENVELOPE_2' as const },
-        { id: 'DETAILED_ESTIMATES_FORM_L', code: 'DETAILED_ESTIMATES_FORM_L', documentName: '(Form L) Detailed Estimates (Direct Labor, Logistics & Equipment)', category: 'FINANCIAL' as const, envelope: 'ENVELOPE_2' as const },
-        { id: 'PRICE_SCHEDULE_GOODS', code: 'PRICE_SCHEDULE_GOODS', documentName: 'Detailed Price Schedule for Goods (Offered from Abroad / Within Philippines)', category: 'FINANCIAL' as const, envelope: 'ENVELOPE_2' as const },
-        { id: 'SUMMARY_BID_PRICES', code: 'SUMMARY_BID_PRICES', documentName: 'Summary of Bid Prices & Lump-Sum Breakdown', category: 'FINANCIAL' as const, envelope: 'ENVELOPE_2' as const },
-        { id: 'CASH_FLOW_BY_QUARTER', code: 'CASH_FLOW_BY_QUARTER', documentName: 'Cash Flow by Quarter and Payment Schedule (SF-INFR-56)', category: 'FINANCIAL' as const, envelope: 'ENVELOPE_2' as const }
-      ];
+      // Same list as the checklist: the bid form follows the project class (Goods / Infrastructure / Consulting)
+      const requiredFinDocs = statutoryDocsList.filter(d => d.envelope === 'ENVELOPE_2').map(d => ({ id: d.id, code: d.code, documentName: d.name, category: d.category, envelope: d.envelope }));
 
+      let injectedFinDoc = false;
       for (const req of requiredFinDocs) {
         const already = docsToMerge.some(it => {
           const c = (it.code || it.id || '').toUpperCase();
@@ -1599,6 +1501,7 @@ export const BidPackageBuilderView: React.FC = () => {
           return false;
         });
         if (!already) {
+          injectedFinDoc = true;
           docsToMerge.push({
             ...req,
             folderCopy: activeFolderCopy,
@@ -1606,6 +1509,8 @@ export const BidPackageBuilderView: React.FC = () => {
           } as PackageItem);
         }
       }
+      // A document injected at the end must still land in statutory order (bid form, BOQ, Form L, price schedule, summary, cash flow)
+      if (injectedFinDoc) docsToMerge.sort((a, b) => getDocumentChecklistRank(a) - getDocumentChecklistRank(b));
     }
 
     if (docsToMerge.length === 0) {
@@ -1820,7 +1725,7 @@ export const BidPackageBuilderView: React.FC = () => {
 
         <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-4 w-full">
           
-          <div className="flex items-center gap-3 flex-1 min-w-0">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3 flex-1 min-w-0">
             <div className="flex items-center gap-2 shrink-0">
               <Briefcase className="w-4 h-4 text-blue-400" />
               <span className="text-xs sm:text-sm font-black text-white tracking-tight whitespace-nowrap">
@@ -2111,24 +2016,6 @@ export const BidPackageBuilderView: React.FC = () => {
               >
                 <span>← Back to Documents Checklist</span>
               </button>
-              <button
-                type="button"
-                onClick={() => handleMergeAllDocuments(activeEnvelope)}
-                disabled={isMergingAll || packageItems.length === 0}
-                className="px-3.5 py-1.5 rounded-lg text-xs font-bold bg-linear-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white transition flex items-center gap-1.5 shadow-lg shadow-emerald-950/40 cursor-pointer disabled:opacity-50 border border-emerald-400/40"
-              >
-                <Download className="w-3.5 h-3.5 text-emerald-200" />
-                <span>+ Merge {activeEnvelope === 'ENVELOPE_1' ? 'Envelope 1 (Technical)' : 'Envelope 2 (Financial)'} ({activeFolderCopy})</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowMergedPackageViewerModal(true)}
-                disabled={packageItemsForMerge.length === 0}
-                className="px-3.5 py-1.5 rounded-lg text-xs font-bold bg-linear-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white transition flex items-center gap-1.5 shadow-lg shadow-purple-950/40 cursor-pointer disabled:opacity-50 border border-purple-400/40"
-              >
-                <FileStack className="w-3.5 h-3.5 text-purple-200" />
-                <span>3-Copy Packages Folder</span>
-              </button>
             </div>
           </div>
 
@@ -2173,27 +2060,8 @@ export const BidPackageBuilderView: React.FC = () => {
               <div className="max-w-md mx-auto space-y-1">
                 <h4 className="text-sm font-bold text-white">No Merged Packages Compiled Yet</h4>
                 <p className="text-xs text-slate-400 leading-relaxed">
-                  Compile your documents into an official sealed bidding package. Stamped with "Page X of Y" pagination, Certified True Copy seals, and official cover separators.
+                  Use the Merge & Download buttons on the Documents Checklist to compile your sealed package. Stamped with "Page X of Y" pagination, Certified True Copy seals, and official cover separators.
                 </p>
-              </div>
-              <div className="flex items-center justify-center gap-3 pt-2 flex-wrap">
-                <button
-                  type="button"
-                  onClick={() => handleMergeAllDocuments(activeEnvelope)}
-                  disabled={isMergingAll}
-                  className="px-4 py-2 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white transition flex items-center gap-2 cursor-pointer shadow-lg shadow-emerald-950/40"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>Merge {activeEnvelope === 'ENVELOPE_1' ? 'Envelope 1' : 'Envelope 2'} ({activeFolderCopy})</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowMergedPackageViewerModal(true)}
-                  className="px-4 py-2 rounded-xl text-xs font-bold bg-purple-600 hover:bg-purple-500 text-white transition flex items-center gap-2 cursor-pointer shadow-lg shadow-purple-950/40"
-                >
-                  <Eye className="w-4 h-4" />
-                  <span>Open 3-Copy Merged Packages Folder</span>
-                </button>
               </div>
             </div>
           ) : (
@@ -2225,7 +2093,7 @@ export const BidPackageBuilderView: React.FC = () => {
                       <div className="space-y-3">
                         <div className="flex items-start justify-between gap-2">
                           <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-mono font-extrabold border ${copyBadgeColor}`}>
-                            {pkg.folderCopy === 'ORIGINAL' ? '👑 ORIGINAL' : pkg.folderCopy}
+                            {pkg.folderCopy === 'ORIGINAL' ? '👑 ORIGINAL' : folderCopyLabel(pkg.folderCopy)}
                           </span>
                           <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
                             ✓ Ready
@@ -2342,17 +2210,17 @@ export const BidPackageBuilderView: React.FC = () => {
 
             {/* Direct 1-Click Merge Current Envelope Button */}
             <button
-              onClick={() => handleMergeAllDocuments(activeEnvelope)}
-              disabled={isMergingAll || (currentFolderItems.length === 0 && originalCount === 0)}
+              onClick={() => setShowMergedPackageViewerModal(true)}
+              disabled={packageItemsForMerge.length === 0}
               className="px-3.5 py-1.5 rounded-lg text-xs font-bold bg-linear-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white transition flex items-center gap-1.5 shadow-lg shadow-emerald-950/40 cursor-pointer disabled:opacity-50 border border-emerald-400/40"
-              title={`Compile current envelope (${activeEnvelope === 'ENVELOPE_1' ? 'Envelope 1' : 'Envelope 2'}) in ${activeFolderCopy} and download merged PDF`}
+              title="Choose the stamp colour, then merge ORIGINAL, COPY 1 and COPY 2 in one run"
             >
               {isMergingAll ? (
                 <Loader2 className="w-3.5 h-3.5 text-white animate-spin" />
               ) : (
                 <Download className="w-3.5 h-3.5 text-emerald-200" />
               )}
-              <span>Merge {activeEnvelope === 'ENVELOPE_1' ? 'Env 1 (Technical)' : 'Env 2 (Financial)'} ({activeFolderCopy})</span>
+              <span>Merge 3 Copies ({activeEnvelope === 'ENVELOPE_1' ? 'Env 1' : 'Env 2'})</span>
             </button>
 
             {/* Merged Bid Packages Folder (Preview & Download Original, Copy 1, Copy 2) */}
@@ -2541,17 +2409,17 @@ export const BidPackageBuilderView: React.FC = () => {
 
               {/* Direct 1-Click Merge & Download Button */}
               <button
-                onClick={() => handleMergeAllDocuments(activeEnvelope)}
-                disabled={isMergingAll || filteredItems.length === 0}
+                onClick={() => setShowMergedPackageViewerModal(true)}
+                disabled={packageItemsForMerge.length === 0}
                 className="px-3 py-1.5 rounded-lg text-xs font-bold bg-linear-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white transition flex items-center gap-1.5 shadow cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed border border-emerald-400/30"
-                title={`Direct 1-click compile & download ${activeFolderCopy} package with live progress bar`}
+                title="Choose the stamp colour, then merge ORIGINAL, COPY 1 and COPY 2 in one run"
               >
                 {isMergingAll ? (
                   <Loader2 className="w-3.5 h-3.5 text-white animate-spin" />
                 ) : (
                   <Download className="w-3.5 h-3.5 text-emerald-200" />
                 )}
-                <span>Merge & Download ({filteredItems.length})</span>
+                <span>Merge 3 Copies</span>
               </button>
 
               {/* Preview & Merge Folder Button */}
@@ -2714,7 +2582,7 @@ export const BidPackageBuilderView: React.FC = () => {
                           ].some(k => codeOrId.includes(k)) || docNameLower.includes('ongoing') || docNameLower.includes('slcc') || docNameLower.includes('single largest');
 
                           // 1. Direct ID lookup (guarded against corporate mismatch)
-                          let targetVaultDoc = vaultDocs.find(v => v.id === doc.vaultDocId);
+                          let targetVaultDoc = (!isTechOrFinancial ? findCorporateVaultDoc(vaultDocs, doc.documentName, doc.code, tenantId) : undefined) || vaultDocs.find(v => v.id === doc.vaultDocId);
                           if (targetVaultDoc && isTechOrFinancial) {
                             const vCode = (targetVaultDoc.documentCode || '').toUpperCase();
                             if (['DOC-1', 'DOC-2', 'DOC-3', 'DOC-4', 'DOC-5', 'DOC-6', 'DOC-7', 'DOC-8', 'DOC-9', 'DOC-10', 'DOC-11', 'DOC-12', 'DOC-13', 'DOC-14', 'DOC-15'].includes(vCode)) {
@@ -2750,7 +2618,7 @@ export const BidPackageBuilderView: React.FC = () => {
                               if (((dName.includes('sec ') || dName.includes('securities') || dName.includes('dti') || dName.includes('sec registration')) && !dName.includes('section') && !dName.includes('secretary')) && (vCode === 'DOC-2' || ((vName.includes('incorporation') || vName.includes('securities and exchange') || vName.includes('dti') || (vName.includes('sec') && !vName.includes('secretary') && !vName.includes('section'))) && !vName.includes('philgeps') && !vName.includes('bir') && !vName.includes('secretary') && vCode !== 'DOC-13' && vCode !== 'DOC-6'))) return true;
                               if (((dName.includes('bir') || dName.includes('2303')) && (dName.includes('registration') || dName.includes('certificate') || dName.includes('cor') || dName.includes('2303')) && !dName.includes('clearance')) && (vCode === 'DOC-6' || vName.includes('2303') || (vName.includes('bir') && vName.includes('registration')))) return true;
                               if (dName.includes('tax') && (vCode === 'DOC-7' || vName.includes('tax clearance')) && vCode !== 'DOC-4' && vCode !== 'DOC-6' && !vName.includes('2303')) return true;
-                              if ((dName.includes('financial') || dName.includes('afs') || dName.includes('audited')) && (vCode === 'DOC-15' || vCode === 'DOC-5' || vName.includes('afs') || vName.includes('financial') || vName.includes('audited'))) return true;
+                              if ((dName.includes('financial') || dName.includes('afs') || dName.includes('audited')) && (vCode === 'DOC-15' || vName.includes('afs') || vName.includes('financial') || vName.includes('audited'))) return true;
                               if (dName.includes('pcab') && (vCode === 'DOC-8' || (vName.includes('pcab') && !vName.includes('bir') && !vName.includes('2303'))) && vCode !== 'DOC-6') return true;
                               if (dName.includes('secretary') && !dName.includes('section') && (vCode === 'DOC-13' || vName.includes('secretary') || vName.includes('board') || vName.includes('attorney'))) return true;
                               if ((dName.includes('joint venture') || dName.includes('jva')) && (vCode === 'DOC-14' || vName.includes('joint') || vName.includes('jva'))) return true;
@@ -3085,7 +2953,7 @@ export const BidPackageBuilderView: React.FC = () => {
                       Bidding Packaging & Cover Pages
                     </h3>
                     <p className="text-[11px] text-slate-400">
-                      Standardized Landscape Legal (13" × 8.5") packaging templates with live QR verification.
+                      Standardized Landscape Legal (13" × 8.5") packaging templates.
                     </p>
                   </div>
                 </div>
@@ -3301,7 +3169,7 @@ export const BidPackageBuilderView: React.FC = () => {
                         {currentTenant?.companyName || 'BIDDING ENTERPRISE CORPORATION'}
                       </h1>
                       <p className="text-xs text-slate-700 font-medium">
-                        {currentTenant?.address || 'Metro Manila, Philippines'} • TIN: <span className="font-mono font-bold">{currentTenant?.tin || '000-000-000-000'}</span> • PhilGEPS Reg. No.: <span className="font-bold text-blue-950">{currentTenant?.philgepsPlatinumNo || 'PLAT-2026-ACTIVE'}</span>
+                        {currentTenant?.address || 'Metro Manila, Philippines'} • TIN: <span className="font-mono font-bold">{currentTenant?.tin || '000-000-000-000'}</span> • PhilGEPS / mGEPS Reg. No.: <span className="font-bold text-blue-950">{currentTenant?.philgepsPlatinumNo || 'PLAT-2026-ACTIVE'}</span>
                       </p>
                     </div>
 
@@ -3329,7 +3197,7 @@ export const BidPackageBuilderView: React.FC = () => {
 
                       <div className="pt-1.5 border-t border-slate-300 grid grid-cols-3 gap-2 text-xs font-mono">
                         <div>
-                          <span className="text-[9.5px] text-slate-500 block uppercase font-bold">PhilGEPS Ref No.</span>
+                          <span className="text-[9.5px] text-slate-500 block uppercase font-bold">PhilGEPS / mGEPS Ref No.</span>
                           <strong className="text-blue-950 font-black truncate block">{projectRefNo || 'PhilGEPS-2026-001'}</strong>
                         </div>
                         <div>
@@ -3387,19 +3255,19 @@ export const BidPackageBuilderView: React.FC = () => {
 
                     </div>
 
-                    {/* SECTION 4: MOTHER ENVELOPE IDENTIFIER BANNER (White Background with Ink Blue Text - Prominent & Big) */}
-                    <div className="my-2.5 relative z-10">
-                      <div className="p-3.5 sm:p-4.5 border-3 sm:border-4 border-blue-950 bg-white text-center rounded-2xl space-y-1 shadow-md">
-                        <div className="font-mono font-black text-xl sm:text-2xl uppercase tracking-widest text-blue-950 leading-tight">
+                    {/* SECTION 4: MOTHER ENVELOPE IDENTIFIER BANNER */}
+                    <div className="flex-1 flex flex-col justify-center my-1.5 sm:my-2 relative z-10 min-h-[90px]">
+                      <div className="w-full flex flex-col justify-center items-center py-3 sm:py-4 px-4 sm:px-6 border-3 sm:border-4 border-blue-950 bg-white text-center rounded-2xl space-y-1 shadow-md">
+                        <div className="font-mono font-black text-lg sm:text-xl md:text-2xl lg:text-[27px] uppercase tracking-wider text-blue-950 leading-tight whitespace-nowrap">
                           MOTHER ENVELOPE: OFFICIAL BID PROPOSAL
                         </div>
-                        <div className="text-xs sm:text-sm font-sans font-bold text-blue-950/85 uppercase tracking-wider">
+                        <div className="text-[11px] sm:text-xs md:text-[13px] font-sans font-bold text-blue-950/90 uppercase tracking-wider">
                           MASTER OUTER ENVELOPE / ENCLOSING CONTAINER PURSUANT TO RA 12009 / RA 9184
                         </div>
                       </div>
                     </div>
 
-                    {/* BOTTOM FOOTER: Signatory & QR Code */}
+                    {/* BOTTOM FOOTER: Signatory */}
                     <div className="border-t-2 border-black pt-2 flex items-center justify-between relative z-10 text-xs">
                       <div className="space-y-0.5 text-left">
                         <p className="text-[9.5px] font-mono font-bold uppercase text-slate-600">Authorized Managing Officer / Bidder Signatory:</p>
@@ -3413,22 +3281,9 @@ export const BidPackageBuilderView: React.FC = () => {
 
                       <div className="flex items-center gap-3">
                         <div className="text-right text-[9.5px] font-mono text-slate-600">
-                          <div className="font-bold text-black">Official Submission QR</div>
+                          <div className="font-bold text-black">Official Submission</div>
                           <div>{projectRefNo || 'PhilGEPS-2026-001'}</div>
                         </div>
-                        <DocumentQrCode
-                          details={{
-                            documentNumber: projectRefNo || 'PhilGEPS-2026-001',
-                            documentName: 'Mother Envelope Outer Packaging Cover',
-                            projectName: projectTitle,
-                            dateTimeSubmitted: submissionDeadline,
-                            companyName: currentTenant?.companyName,
-                            solicitationNo: activeProject?.solicitationNo || (activeProject as any)?.solicitationNumber || 'SOL-2026-001'
-                          }}
-                          size={50}
-                          showCaption={false}
-                          className="shrink-0"
-                        />
                       </div>
                     </div>
 
@@ -3453,7 +3308,7 @@ export const BidPackageBuilderView: React.FC = () => {
                         {currentTenant?.companyName || 'BIDDING ENTERPRISE CORPORATION'}
                       </h1>
                       <p className="text-xs text-slate-700 font-medium">
-                        {currentTenant?.address || 'Metro Manila, Philippines'} • TIN: <span className="font-mono font-bold">{currentTenant?.tin || '000-000-000-000'}</span> • PhilGEPS Reg. No.: <span className="font-bold text-blue-950">{currentTenant?.philgepsPlatinumNo || 'PLAT-2026-ACTIVE'}</span>
+                        {currentTenant?.address || 'Metro Manila, Philippines'} • TIN: <span className="font-mono font-bold">{currentTenant?.tin || '000-000-000-000'}</span> • PhilGEPS / mGEPS Reg. No.: <span className="font-bold text-blue-950">{currentTenant?.philgepsPlatinumNo || 'PLAT-2026-ACTIVE'}</span>
                       </p>
                     </div>
 
@@ -3482,7 +3337,7 @@ export const BidPackageBuilderView: React.FC = () => {
 
                       <div className="pt-1.5 border-t border-slate-300 grid grid-cols-3 gap-2 text-xs font-mono">
                         <div>
-                          <span className="text-[9.5px] text-slate-500 block uppercase font-bold">PhilGEPS Ref No.</span>
+                          <span className="text-[9.5px] text-slate-500 block uppercase font-bold">PhilGEPS / mGEPS Ref No.</span>
                           <strong className="text-blue-950 font-black truncate block">{projectRefNo || 'PhilGEPS-2026-001'}</strong>
                         </div>
                         <div>
@@ -3535,21 +3390,21 @@ export const BidPackageBuilderView: React.FC = () => {
 
                     </div>
 
-                    {/* SECTION 4: ENVELOPE IDENTIFIER BANNER (White Background with Ink Blue Text - Prominent & Big) */}
-                    <div className="my-2.5 relative z-10">
-                      <div className="p-3.5 sm:p-4.5 border-3 sm:border-4 border-blue-950 bg-white text-center rounded-2xl space-y-1 shadow-md">
-                        <div className="font-mono font-black text-xl sm:text-2xl uppercase tracking-widest text-blue-950 leading-tight">
+                    {/* SECTION 4: ENVELOPE IDENTIFIER BANNER */}
+                    <div className="flex-1 flex flex-col justify-center my-1.5 sm:my-2 relative z-10 min-h-[90px]">
+                      <div className="w-full flex flex-col justify-center items-center py-3 sm:py-4 px-4 sm:px-6 border-3 sm:border-4 border-blue-950 bg-white text-center rounded-2xl space-y-1 shadow-md">
+                        <div className="font-mono font-black text-lg sm:text-xl md:text-2xl lg:text-[25px] uppercase tracking-wider text-blue-950 leading-tight whitespace-nowrap">
                           {coverEnvelopeChoice === 'ENVELOPE_1' 
                             ? 'ENVELOPE NO. 1: TECHNICAL & ELIGIBILITY COMPONENT'
                             : 'ENVELOPE NO. 2: FINANCIAL BID PROPOSAL COMPONENT'}
                         </div>
-                        <div className="text-xs sm:text-sm font-sans font-bold text-blue-950/85 uppercase tracking-wider">
+                        <div className="text-[11px] sm:text-xs md:text-[13px] font-sans font-bold text-blue-950/90 uppercase tracking-wider">
                           Official Sealed Envelope Submission pursuant to RA 12009 / RA 9184
                         </div>
                       </div>
                     </div>
 
-                    {/* BOTTOM FOOTER: Signatory & QR Code */}
+                    {/* BOTTOM FOOTER: Signatory */}
                     <div className="border-t-2 border-black pt-2 flex items-center justify-between relative z-10 text-xs">
                       <div className="space-y-0.5 text-left">
                         <p className="text-[9.5px] font-mono font-bold uppercase text-slate-600">Authorized Managing Officer / Bidder Signatory:</p>
@@ -3563,22 +3418,9 @@ export const BidPackageBuilderView: React.FC = () => {
 
                       <div className="flex items-center gap-3">
                         <div className="text-right text-[9.5px] font-mono text-slate-600">
-                          <div className="font-bold text-black">Official Submission QR</div>
+                          <div className="font-bold text-black">Official Submission</div>
                           <div>{projectRefNo || 'PhilGEPS-2026-001'}</div>
                         </div>
-                        <DocumentQrCode
-                          details={{
-                            documentNumber: projectRefNo || 'PhilGEPS-2026-001',
-                            documentName: coverEnvelopeChoice === 'ENVELOPE_1' ? 'Envelope 1 Technical Outer Cover' : 'Envelope 2 Financial Outer Cover',
-                            projectName: projectTitle,
-                            dateTimeSubmitted: submissionDeadline,
-                            companyName: currentTenant?.companyName,
-                            solicitationNo: activeProject?.solicitationNo || (activeProject as any)?.solicitationNumber || 'SOL-2026-001'
-                          }}
-                          size={50}
-                          showCaption={false}
-                          className="shrink-0"
-                        />
                       </div>
                     </div>
 
@@ -3603,7 +3445,7 @@ export const BidPackageBuilderView: React.FC = () => {
                         {currentTenant?.companyName || 'BIDDING ENTERPRISE CORPORATION'}
                       </h1>
                       <p className="text-xs text-slate-700 font-medium">
-                        {currentTenant?.address || 'Metro Manila, Philippines'} • TIN: <span className="font-mono font-bold">{currentTenant?.tin || '000-000-000-000'}</span> • PhilGEPS Platinum: <span className="font-bold text-blue-950">{currentTenant?.philgepsPlatinumNo || 'PLAT-2026-ACTIVE'}</span>
+                        {currentTenant?.address || 'Metro Manila, Philippines'} • TIN: <span className="font-mono font-bold">{currentTenant?.tin || '000-000-000-000'}</span> • PhilGEPS / mGEPS Platinum: <span className="font-bold text-blue-950">{currentTenant?.philgepsPlatinumNo || 'PLAT-2026-ACTIVE'}</span>
                       </p>
                     </div>
 
@@ -3627,7 +3469,7 @@ export const BidPackageBuilderView: React.FC = () => {
                           </div>
                           <div className="pt-2 border-t border-slate-300 grid grid-cols-2 gap-2 text-xs font-mono">
                             <div>
-                              <span className="text-[9.5px] text-slate-500 block uppercase font-bold">PhilGEPS Ref:</span>
+                              <span className="text-[9.5px] text-slate-500 block uppercase font-bold">PhilGEPS / mGEPS Ref:</span>
                               <strong className="text-blue-950 font-black">{projectRefNo}</strong>
                             </div>
                             <div>
@@ -3675,21 +3517,9 @@ export const BidPackageBuilderView: React.FC = () => {
 
                       <div className="flex items-center gap-3">
                         <div className="text-right text-[10px] font-mono text-slate-600">
-                          <div className="font-bold text-black">{coverFolderCopyChoice} Cover QR</div>
+                          <div className="font-bold text-black">{coverFolderCopyChoice} Cover</div>
                           <div>{projectRefNo}</div>
                         </div>
-                        <DocumentQrCode
-                          details={{
-                            documentNumber: projectRefNo || 'PhilGEPS-2026-001',
-                            documentName: `${coverFolderCopyChoice} — ${coverEnvelopeChoice === 'ENVELOPE_1' ? 'Envelope 1 Folder Cover' : 'Envelope 2 Folder Cover'}`,
-                            projectName: projectTitle,
-                            dateTimeSubmitted: submissionDeadline,
-                            companyName: currentTenant?.companyName,
-                            solicitationNo: activeProject?.solicitationNo || (activeProject as any)?.solicitationNumber || 'SOL-2026-001'
-                          }}
-                          size={65}
-                          className="border-2 border-black p-0.5 bg-white shrink-0"
-                        />
                       </div>
                     </div>
 
@@ -3719,13 +3549,13 @@ export const BidPackageBuilderView: React.FC = () => {
                           {currentTenant?.companyName || 'BIDDING ENTERPRISE CORPORATION'}
                         </h1>
                         <p className="text-xs text-slate-700 font-medium">
-                          {currentTenant?.address || 'Metro Manila, Philippines'} • TIN: <span className="font-mono font-bold">{currentTenant?.tin || '000-000-000-000'}</span> • PhilGEPS Platinum: <span className="font-bold text-blue-950">{currentTenant?.philgepsPlatinumNo || 'PLAT-2026-ACTIVE'}</span>
+                          {currentTenant?.address || 'Metro Manila, Philippines'} • TIN: <span className="font-mono font-bold">{currentTenant?.tin || '000-000-000-000'}</span> • PhilGEPS / mGEPS Platinum: <span className="font-bold text-blue-950">{currentTenant?.philgepsPlatinumNo || 'PLAT-2026-ACTIVE'}</span>
                         </p>
                       </div>
 
-                      {/* Table of Contents Banner & Metadata Strip */}
-                      <div className="relative z-10 space-y-2 my-2">
-                        <div className="p-3 border-2 border-black bg-slate-900 text-white rounded-xl flex items-center justify-between gap-4 text-left">
+                      {/* Table of Contents Banner & Metadata Strip (EXPANDED TO MAXIMIZE PAPER) */}
+                      <div className="relative z-10 space-y-3 my-3 flex-1 flex flex-col justify-between">
+                        <div className="p-3.5 border-2 border-black bg-slate-900 text-white rounded-xl flex items-center justify-between gap-4 text-left shrink-0">
                           <div className="space-y-0.5">
                             <div className="flex items-center gap-2">
                               <h2 className="text-sm sm:text-base font-black uppercase tracking-wider text-amber-300">
@@ -3747,14 +3577,14 @@ export const BidPackageBuilderView: React.FC = () => {
                           </div>
 
                           <div className="text-right text-[11px] font-mono text-slate-300 border-l border-slate-700 pl-4 shrink-0">
-                            <div><strong className="text-white">PhilGEPS Ref:</strong> {projectRefNo}</div>
+                            <div><strong className="text-white">PhilGEPS / mGEPS Ref:</strong> {projectRefNo}</div>
                             <div><strong className="text-emerald-400">ABC:</strong> {activeProject?.abc || '₱0.00'}</div>
                           </div>
                         </div>
 
                         {/* Full-Width Comprehensive Table of Contents Matrix */}
-                        <div className="border-2 border-black overflow-hidden rounded-xl">
-                          <table className="w-full text-left text-xs border-collapse font-sans">
+                        <div className="border-2 border-black overflow-hidden rounded-xl flex-1 flex flex-col">
+                          <table className="w-full text-left text-xs border-collapse font-sans flex-1">
                             <thead>
                               <tr className="bg-black text-white font-mono font-bold text-[10.5px]">
                                 <th className="p-2 border-r border-slate-700 w-12 text-center">Tab #</th>
@@ -3768,18 +3598,13 @@ export const BidPackageBuilderView: React.FC = () => {
                             <tbody>
                               {targetFolderDocs.length === 0 ? (
                                 <tr>
-                                  <td colSpan={6} className="p-8 text-center text-slate-400 italic text-xs">
+                                  <td colSpan={6} className="p-12 text-center text-slate-400 italic text-xs">
                                     (No documents attached to this {coverFolderCopyChoice} folder yet. Please use "Add Documents" in Bid Package to add completed forms.)
                                   </td>
                                 </tr>
                               ) : (
                                 targetFolderDocs.map((item, idx) => {
-                                  let startP = 2;
-                                  for (let k = 0; k < idx; k++) {
-                                    startP += 1 + (targetFolderDocs[k].pageCount || 1);
-                                  }
-                                  const endP = startP + (1 + (item.pageCount || 1)) - 1;
-                                  const rangeText = startP === endP ? `Page ${startP}` : `Page ${startP} to ${endP}`;
+                                  const rangeText = pageRangeFor(targetFolderDocs.map(tocAttachedPages), idx).text;
 
                                   return (
                                     <tr key={item.id} className="border-t border-slate-300 hover:bg-slate-50 text-[11px]">
@@ -3824,21 +3649,9 @@ export const BidPackageBuilderView: React.FC = () => {
 
                         <div className="flex items-center gap-3">
                           <div className="text-right text-[9.5px] font-mono text-slate-600">
-                            <div className="font-bold text-black">{coverFolderCopyChoice} TOC QR</div>
+                            <div className="font-bold text-black">{coverFolderCopyChoice} TOC</div>
                             <div>{projectRefNo}</div>
                           </div>
-                          <DocumentQrCode
-                            details={{
-                              documentNumber: projectRefNo || 'PhilGEPS-2026-001',
-                              documentName: `${coverFolderCopyChoice} — ${coverEnvelopeChoice === 'ENVELOPE_1' ? 'Envelope 1 Table of Contents' : 'Envelope 2 Table of Contents'}`,
-                              projectName: projectTitle,
-                              dateTimeSubmitted: submissionDeadline,
-                              companyName: currentTenant?.companyName,
-                              solicitationNo: activeProject?.solicitationNo || (activeProject as any)?.solicitationNumber || 'SOL-2026-001'
-                            }}
-                            size={60}
-                            className="border-2 border-black p-0.5 bg-white shrink-0"
-                          />
                         </div>
                       </div>
 
@@ -3857,7 +3670,7 @@ export const BidPackageBuilderView: React.FC = () => {
                 <div id="cover-render-mother" className="landscape-unified-cover print-page">
                   <div className="text-center border-b-2 border-black pb-2 space-y-0.5">
                     <h1 className="text-xl font-black uppercase text-black">{currentTenant?.companyName || 'BIDDING ENTERPRISE CORPORATION'}</h1>
-                    <p className="text-xs text-slate-700">{currentTenant?.address} • TIN: {currentTenant?.tin} • PhilGEPS: {currentTenant?.philgepsPlatinumNo}</p>
+                    <p className="text-xs text-slate-700">{currentTenant?.address} • TIN: {currentTenant?.tin} • PhilGEPS / mGEPS: {currentTenant?.philgepsPlatinumNo}</p>
                   </div>
                   <div className="grid grid-cols-12 gap-4 my-2 text-left">
                     <div className="col-span-5 space-y-2">
@@ -3877,7 +3690,7 @@ export const BidPackageBuilderView: React.FC = () => {
                         <span className="text-[10px] font-bold text-slate-500 uppercase block">Project Title:</span>
                         <p className="text-sm font-black text-black uppercase">{projectTitle}</p>
                         <div className="pt-1.5 border-t border-slate-300 grid grid-cols-2 gap-2 text-xs font-mono">
-                          <div><strong>PhilGEPS:</strong> {projectRefNo}</div>
+                          <div><strong>PhilGEPS / mGEPS:</strong> {projectRefNo}</div>
                           <div><strong>ABC:</strong> {activeProject?.abc || '₱0.00'}</div>
                         </div>
                       </div>
@@ -3894,11 +3707,6 @@ export const BidPackageBuilderView: React.FC = () => {
                       <p className="text-[9px] font-mono uppercase text-slate-600">Authorized Managing Officer:</p>
                       <p className="text-sm font-black uppercase underline">{currentTenant?.authorizedSignatory?.name}</p>
                     </div>
-                    <DocumentQrCode
-                      details={{ documentNumber: projectRefNo || 'PhilGEPS-2026-001', documentName: 'Mother Envelope Outer Cover', projectName: projectTitle, dateTimeSubmitted: submissionDeadline, companyName: currentTenant?.companyName }}
-                      size={55}
-                      className="border-2 border-black p-0.5 bg-white"
-                    />
                   </div>
                 </div>
 
@@ -3907,7 +3715,7 @@ export const BidPackageBuilderView: React.FC = () => {
                   <div key={`cover-render-${env}`} id={env === 'ENVELOPE_1' ? 'cover-render-env1' : 'cover-render-env2'} className="landscape-unified-cover print-page">
                     <div className="text-center border-b-2 border-black pb-2 space-y-0.5">
                       <h1 className="text-xl font-black uppercase text-black">{currentTenant?.companyName || 'BIDDING ENTERPRISE CORPORATION'}</h1>
-                      <p className="text-xs text-slate-700">{currentTenant?.address} • TIN: {currentTenant?.tin} • PhilGEPS: {currentTenant?.philgepsPlatinumNo}</p>
+                      <p className="text-xs text-slate-700">{currentTenant?.address} • TIN: {currentTenant?.tin} • PhilGEPS / mGEPS: {currentTenant?.philgepsPlatinumNo}</p>
                     </div>
                     <div className="grid grid-cols-12 gap-4 my-2 text-left">
                       <div className="col-span-5 space-y-2">
@@ -3928,7 +3736,7 @@ export const BidPackageBuilderView: React.FC = () => {
                           <span className="text-[10px] font-bold text-slate-500 uppercase block">Project Title:</span>
                           <p className="text-sm font-black text-black uppercase">{projectTitle}</p>
                           <div className="pt-1.5 border-t border-slate-300 grid grid-cols-2 gap-2 text-xs font-mono">
-                            <div><strong>PhilGEPS:</strong> {projectRefNo}</div>
+                            <div><strong>PhilGEPS / mGEPS:</strong> {projectRefNo}</div>
                             <div><strong>ABC:</strong> {activeProject?.abc || '₱0.00'}</div>
                           </div>
                         </div>
@@ -3945,11 +3753,6 @@ export const BidPackageBuilderView: React.FC = () => {
                         <p className="text-[9px] font-mono uppercase text-slate-600">Authorized Managing Officer:</p>
                         <p className="text-sm font-black uppercase underline">{currentTenant?.authorizedSignatory?.name}</p>
                       </div>
-                      <DocumentQrCode
-                        details={{ documentNumber: projectRefNo || 'PhilGEPS-2026-001', documentName: `${env} Outer Cover`, projectName: projectTitle, dateTimeSubmitted: submissionDeadline, companyName: currentTenant?.companyName }}
-                        size={55}
-                        className="border-2 border-black p-0.5 bg-white"
-                      />
                     </div>
                   </div>
                 ))}
@@ -3960,7 +3763,7 @@ export const BidPackageBuilderView: React.FC = () => {
                     <div key={`folder-${env}-${c}`} id={`cover-render-folder-${env === 'ENVELOPE_1' ? 'env1' : 'env2'}-${c.toLowerCase()}`} className="landscape-unified-cover print-page">
                       <div className="text-center border-b-2 border-black pb-3 space-y-1">
                         <h1 className="text-2xl font-black uppercase text-black">{currentTenant?.companyName || 'BIDDING ENTERPRISE CORPORATION'}</h1>
-                        <p className="text-xs text-slate-700">{currentTenant?.address} • TIN: {currentTenant?.tin} • PhilGEPS: {currentTenant?.philgepsPlatinumNo}</p>
+                        <p className="text-xs text-slate-700">{currentTenant?.address} • TIN: {currentTenant?.tin} • PhilGEPS / mGEPS: {currentTenant?.philgepsPlatinumNo}</p>
                       </div>
                       <div className="grid grid-cols-12 gap-6 my-4 text-left flex-1 items-stretch">
                         <div className="col-span-6 space-y-3 flex flex-col justify-between">
@@ -3973,7 +3776,7 @@ export const BidPackageBuilderView: React.FC = () => {
                             <span className="text-[10px] font-bold text-slate-500 uppercase block">Project Title:</span>
                             <p className="text-sm font-black text-black uppercase">{projectTitle}</p>
                             <div className="pt-2 border-t border-slate-300 grid grid-cols-2 gap-2 text-xs font-mono">
-                              <div><strong>PhilGEPS:</strong> {projectRefNo}</div>
+                              <div><strong>PhilGEPS / mGEPS:</strong> {projectRefNo}</div>
                               <div><strong>ABC:</strong> {activeProject?.abc || '₱0.00'}</div>
                             </div>
                           </div>
@@ -3993,11 +3796,6 @@ export const BidPackageBuilderView: React.FC = () => {
                           <p className="text-[9px] font-mono uppercase text-slate-600">Certified Complete & Authentic By:</p>
                           <p className="text-sm font-black uppercase underline">{currentTenant?.authorizedSignatory?.name}</p>
                         </div>
-                        <DocumentQrCode
-                          details={{ documentNumber: projectRefNo || 'PhilGEPS-2026-001', documentName: `${c} Folder Cover — ${env}`, projectName: projectTitle, dateTimeSubmitted: submissionDeadline, companyName: currentTenant?.companyName }}
-                          size={55}
-                          className="border-2 border-black p-0.5 bg-white"
-                        />
                       </div>
                     </div>
                   ))
@@ -4011,7 +3809,7 @@ export const BidPackageBuilderView: React.FC = () => {
                       <div key={`toc-${env}-${c}`} id={`cover-render-toc-${env === 'ENVELOPE_1' ? 'env1' : 'env2'}-${c.toLowerCase()}`} className="landscape-unified-cover print-page">
                         <div className="text-center border-b-2 border-black pb-2 space-y-0.5">
                           <h1 className="text-xl font-black uppercase text-black">{currentTenant?.companyName || 'BIDDING ENTERPRISE CORPORATION'}</h1>
-                          <p className="text-xs text-slate-700">{currentTenant?.address} • TIN: {currentTenant?.tin} • PhilGEPS: {currentTenant?.philgepsPlatinumNo}</p>
+                          <p className="text-xs text-slate-700">{currentTenant?.address} • TIN: {currentTenant?.tin} • PhilGEPS / mGEPS: {currentTenant?.philgepsPlatinumNo}</p>
                         </div>
                         <div className="space-y-2 my-2 text-left">
                           <div className="p-2.5 border-2 border-black bg-slate-900 text-white rounded-xl flex items-center justify-between gap-3">
@@ -4023,7 +3821,7 @@ export const BidPackageBuilderView: React.FC = () => {
                               <p className="text-[10px] text-slate-300">{env === 'ENVELOPE_1' ? 'ENVELOPE 1: ELIGIBILITY & TECHNICAL COMPONENT' : 'ENVELOPE 2: FINANCIAL BID PROPOSAL'}</p>
                             </div>
                             <div className="text-right text-[10.5px] font-mono text-slate-300">
-                              <div><strong>PhilGEPS:</strong> {projectRefNo}</div>
+                              <div><strong>PhilGEPS / mGEPS:</strong> {projectRefNo}</div>
                               <div><strong>ABC:</strong> {activeProject?.abc || '₱0.00'}</div>
                             </div>
                           </div>
@@ -4043,12 +3841,7 @@ export const BidPackageBuilderView: React.FC = () => {
                                   <tr><td colSpan={5} className="p-6 text-center text-slate-400 italic text-xs">(No documents attached)</td></tr>
                                 ) : (
                                   fDocs.map((item, idx) => {
-                                    let startP = 2;
-                                    for (let k = 0; k < idx; k++) {
-                                      startP += 1 + (fDocs[k].pageCount || 1);
-                                    }
-                                    const endP = startP + (1 + (item.pageCount || 1)) - 1;
-                                    const rangeText = startP === endP ? `Page ${startP}` : `Page ${startP} to ${endP}`;
+                                    const rangeText = pageRangeFor(fDocs.map(tocAttachedPages), idx).text;
 
                                     return (
                                       <tr key={item.id} className="border-t border-slate-300 text-[10.5px]">
@@ -4074,11 +3867,6 @@ export const BidPackageBuilderView: React.FC = () => {
                             <p className="text-[9px] font-mono uppercase text-slate-600">Table of Contents Certified Correct ({c}) By:</p>
                             <p className="text-sm font-black uppercase underline">{currentTenant?.authorizedSignatory?.name}</p>
                           </div>
-                          <DocumentQrCode
-                            details={{ documentNumber: projectRefNo || 'PhilGEPS-2026-001', documentName: `${c} Table of Contents — ${env}`, projectName: projectTitle, dateTimeSubmitted: submissionDeadline, companyName: currentTenant?.companyName }}
-                            size={55}
-                            className="border-2 border-black p-0.5 bg-white"
-                          />
                         </div>
                       </div>
                     );

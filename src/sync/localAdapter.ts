@@ -162,6 +162,7 @@ export class BrowserLocal {
           if (!this.belongsToLs(lsKey)) return; // a server record can never write outside synced keys
           if (rec.deleted) rawStorage.remove(lsKey);
           else rawStorage.set(lsKey, String((rec.payload as { v?: string })?.v ?? ''));
+          if (lsKey.startsWith('bidocs_ledger')) window.dispatchEvent(new CustomEvent('bidocs:ledger-updated'));
         } else if (key.startsWith(TENANT)) {
           if (rec.deleted || !rec.payload) return; // a company is never deleted by sync
           const id = key.slice(TENANT.length);

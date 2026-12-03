@@ -14,6 +14,7 @@ export interface VectorPdfOptions {
   projectTitle: string;
   projectRefNo: string;
   procuringEntity: string;
+  solicitationNo?: string;
   dateTimeSubmitted?: string;
   signatoryName?: string;
   signatoryTitle?: string;
@@ -30,7 +31,37 @@ export interface SectionViVectorData extends VectorPdfOptions {
 
 export interface TechSpecVectorData extends VectorPdfOptions {
   items: TechSpecItem[];
+  /** Labor/services line mirrored from Section VI (printed only with a real amount, like Section VI). */
+  servicesDescription?: string;
+  servicesCost?: string | number;
 }
+
+/**
+ * Thin outer page border (same geometry as the pdf-lib generators: 14pt from left, right and top, ending on the 32pt footer
+ * rule), clear of the 36pt content margin and of the stamp engine's page-number zone at the bottom edge.
+ */
+function drawPageFrames(doc: jsPDF) {
+  const w = doc.internal.pageSize.getWidth();
+  const h = doc.internal.pageSize.getHeight();
+  const pages = doc.getNumberOfPages();
+  for (let i = 1; i <= pages; i++) {
+    doc.setPage(i);
+    doc.setDrawColor(82, 89, 102);
+    doc.setLineWidth(0.7);
+    doc.rect(14, 14, w - 28, h - 14 - 32);
+  }
+}
+
+/** The labor/services line is printed only when Section VI has it switched on with a real amount. */
+export const hasLaborLine = (data: Pick<SectionViVectorData, 'servicesDescription' | 'servicesCost'>): boolean => {
+  const cost = typeof data.servicesCost === 'number'
+    ? data.servicesCost
+    : parseFloat(String(data.servicesCost ?? '').replace(/[^0-9.]/g, ''));
+  return !!(data.servicesDescription && data.servicesDescription.trim()) && Number.isFinite(cost) && cost > 0;
+};
+
+const grandTotalLabel = (hasLabor: boolean): string =>
+  hasLabor ? 'GRAND TOTAL REQUIREMENTS (MATERIALS + SERVICES):' : 'GRAND TOTAL REQUIREMENTS:';
 
 const formatDateTimeDisplay = (raw?: string): string => {
   if (!raw) return 'N/A';
@@ -129,6 +160,16 @@ function drawPage1Header(
     doc.text(line, col1X + pEntW, currentY + idx * 10);
   });
   currentY += Math.max(13, entLines.length * 10 + 3);
+
+  // Row 3: Solicitation No. (only when known)
+  if (options.solicitationNo && options.solicitationNo.trim()) {
+    doc.setFont('times', 'bold');
+    doc.text('Solicitation No.: ', col1X, currentY);
+    const solW = doc.getTextWidth('Solicitation No.: ');
+    doc.setFont('courier', 'bold');
+    doc.text(options.solicitationNo.trim(), col1X + solW, currentY);
+    currentY += 13;
+  }
 
   // 3. Form Title
   doc.setFont('times', 'bold');
@@ -277,7 +318,8 @@ export async function generateSectionViVectorPdf(data: SectionViVectorData): Pro
     ]
   ];
 
-  if (data.servicesDescription) {
+  const hasLabor = hasLaborLine(data);
+  if (hasLabor) {
     tableFoot.push([
       { content: data.servicesDescription, colSpan: 4, styles: { fontStyle: 'italic', fontSize: 7.5 } },
       { content: formatPaperAmount(data.servicesCost || ''), styles: { halign: 'center', fontStyle: 'bold' } },
@@ -286,7 +328,7 @@ export async function generateSectionViVectorPdf(data: SectionViVectorData): Pro
   }
 
   tableFoot.push([
-    { content: 'GRAND TOTAL REQUIREMENTS (MATERIALS + SERVICES):', colSpan: 4, styles: { halign: 'right', fontStyle: 'bold', fillColor: [254, 243, 199] } },
+    { content: grandTotalLabel(hasLabor), colSpan: 4, styles: { halign: 'right', fontStyle: 'bold', fillColor: [254, 243, 199] } },
     { content: formatPaperAmount(data.grandTotal || ''), styles: { halign: 'center', fontStyle: 'bold', fillColor: [253, 230, 138] } },
     { content: '—', styles: { halign: 'center', fillColor: [254, 243, 199] } }
   ]);
@@ -358,6 +400,7 @@ export async function generateSectionViVectorPdf(data: SectionViVectorData): Pro
 
   // Stamp Running Footers across all pages
 
+  drawPageFrames(doc);
   const base64 = doc.output('datauristring').split(',')[1];
   return `data:application/pdf;base64,${base64}`;
 }
@@ -400,7 +443,8 @@ export async function generateFrameworkAgreementListVectorPdf(data: SectionViVec
     ]
   ];
 
-  if (data.servicesDescription) {
+  const hasLabor = hasLaborLine(data);
+  if (hasLabor) {
     tableFoot.push([
       { content: data.servicesDescription, colSpan: 4, styles: { fontStyle: 'italic', fontSize: 7.5 } },
       { content: formatPaperAmount(data.servicesCost || ''), styles: { halign: 'center', fontStyle: 'bold' } }
@@ -408,7 +452,7 @@ export async function generateFrameworkAgreementListVectorPdf(data: SectionViVec
   }
 
   tableFoot.push([
-    { content: 'GRAND TOTAL REQUIREMENTS (MATERIALS + SERVICES):', colSpan: 3, styles: { halign: 'right', fontStyle: 'bold', fillColor: [254, 243, 199] } },
+    { content: grandTotalLabel(hasLabor), colSpan: 3, styles: { halign: 'right', fontStyle: 'bold', fillColor: [254, 243, 199] } },
     { content: '—', styles: { halign: 'center', fillColor: [254, 243, 199] } },
     { content: formatPaperAmount(data.grandTotal || ''), styles: { halign: 'center', fontStyle: 'bold', fillColor: [253, 230, 138] } }
   ]);
@@ -477,6 +521,7 @@ export async function generateFrameworkAgreementListVectorPdf(data: SectionViVec
   );
 
 
+  drawPageFrames(doc);
   const base64 = doc.output('datauristring').split(',')[1];
   return `data:application/pdf;base64,${base64}`;
 }
@@ -512,9 +557,14 @@ export async function generateSectionViiVectorPdf(data: TechSpecVectorData): Pro
     ];
   });
 
+  const hasLabor = hasLaborLine(data);
+  if (hasLabor) {
+    tableBody.push([String(data.items.length + 1), '1 Lot', formatDescriptionText(data.servicesDescription || ''), 'Comply']);
+  }
+
   const tableFoot: any[] = [
     [
-      { content: `TOTAL SPECIFICATION ITEMS: ${data.items.length}`, colSpan: 4, styles: { halign: 'right', fontStyle: 'bold' } }
+      { content: `TOTAL SPECIFICATION ITEMS: ${data.items.length + (hasLabor ? 1 : 0)}`, colSpan: 4, styles: { halign: 'right', fontStyle: 'bold' } }
     ]
   ];
 
@@ -581,6 +631,7 @@ export async function generateSectionViiVectorPdf(data: TechSpecVectorData): Pro
   );
 
 
+  drawPageFrames(doc);
   const base64 = doc.output('datauristring').split(',')[1];
   return `data:application/pdf;base64,${base64}`;
 }

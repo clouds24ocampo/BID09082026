@@ -446,9 +446,9 @@ export const NfccModalContent: React.FC<NfccModalProps> = ({
       `}</style>
 
       {/* Top Navigation Header */}
-      <div className="p-3 sm:p-4 border-b border-slate-800 bg-slate-900 flex items-center justify-between print:hidden no-export shrink-0 shadow-lg z-50">
-        <div className="flex items-center gap-3">
-          <div className="p-2 bg-emerald-500/10 text-emerald-400 rounded-xl border border-emerald-500/20">
+      <div className="p-3 sm:p-4 border-b border-slate-800 bg-slate-900 flex flex-wrap items-center justify-between gap-2 print:hidden no-export shrink-0 shadow-lg z-50">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="p-2 bg-emerald-500/10 text-emerald-400 rounded-xl border border-emerald-500/20 shrink-0">
             <Calculator className="w-5 h-5" />
           </div>
           <div>
@@ -581,7 +581,7 @@ export const NfccModalContent: React.FC<NfccModalProps> = ({
 
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="block text-slate-400 font-mono text-[10px] font-bold text-purple-300">PhilGEPS Ref No.:</label>
+                  <label className="block text-slate-400 font-mono text-[10px] font-bold text-purple-300">PhilGEPS / mGEPS Ref No.:</label>
                   <span className="text-[8.5px] font-mono text-purple-400 font-bold bg-purple-950/80 px-1.5 py-0.5 rounded border border-purple-800/60">
                     Project
                   </span>
@@ -769,7 +769,7 @@ export const NfccModalContent: React.FC<NfccModalProps> = ({
                     />
                   </div>
                   <div className="flex items-center gap-1 shrink-0 pl-3 font-serif">
-                    <span className="font-bold shrink-0">PhilGEPS Ref No.</span>
+                    <span className="font-bold shrink-0">PhilGEPS / mGEPS Ref No.</span>
                     <input
                       type="text"
                       value={projectRefNo}

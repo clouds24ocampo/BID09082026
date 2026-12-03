@@ -12,6 +12,20 @@ import {
 } from "../../../utils/autoFitEngine";
 import { savePdfData } from "../../../utils/vaultIndexedDB";
 import {
+  isLaborOn,
+  computeTotalAmount,
+  formatPaperAmount,
+  computeTotalQuantity,
+  computeTotalUnitAmount,
+  computeGrandTotalMaterials,
+  getNumericGrandTotalMaterials,
+  DEFAULT_SERVICES_DESCRIPTION,
+  getServicesCostAmount,
+  formatDescriptionText,
+  getServicesCostDisplay,
+  getGrandTotalWithServicesDisplay,
+} from "./SectionViScheduleOfRequirements";
+import {
   X,
   Printer,
   Download,
@@ -78,152 +92,18 @@ const formatDateTimeDisplay = (raw: string): string => {
   }
 };
 
-const computeTotalAmount = (unitStr: string, qtyStr: string): string => {
-  if (!unitStr || !qtyStr) return "";
-  const unitNum = parseFloat(unitStr.replace(/[^0-9.]/g, ""));
-  const qtyNum = parseFloat(qtyStr.replace(/[^0-9.]/g, ""));
-  if (isNaN(unitNum) || isNaN(qtyNum)) return "";
-  const total = unitNum * qtyNum;
-  return `PHP ${total.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-};
-
-/**
- * Strips currency label ('PHP') for paper/PDF view while formatting clean decimals
- */
-export const formatPaperAmount = (val: string | number): string => {
-  if (val === undefined || val === null || val === "") return "";
-  const num =
-    typeof val === "number"
-      ? val
-      : parseFloat(String(val).replace(/[^0-9.]/g, ""));
-  if (isNaN(num)) return "";
-  return num.toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
-};
-
-export const computeTotalQuantity = (itemList: ScheduleItem[]): string => {
-  let totalQty = 0;
-  let hasValid = false;
-  let detectedUnit = "";
-
-  (itemList || []).forEach((it) => {
-    if (!it.quantity) return;
-    const match = it.quantity.trim().match(/^([0-9.,]+)\s*(.*)$/);
-    if (match) {
-      const num = parseFloat(match[1].replace(/,/g, ""));
-      if (!isNaN(num)) {
-        totalQty += num;
-        hasValid = true;
-        if (!detectedUnit && match[2]) {
-          detectedUnit = match[2].trim();
-        }
-      }
-    }
-  });
-
-  if (!hasValid) return "0";
-  return detectedUnit
-    ? `${totalQty.toLocaleString("en-US")} ${detectedUnit}`
-    : `${totalQty.toLocaleString("en-US")}`;
-};
-
-export const computeTotalUnitAmount = (itemList: ScheduleItem[]): string => {
-  let totalUnit = 0;
-  let hasValid = false;
-  (itemList || []).forEach((it) => {
-    if (!it.unitAmount) return;
-    const clean = parseFloat(it.unitAmount.replace(/[^0-9.]/g, ""));
-    if (!isNaN(clean) && clean > 0) {
-      totalUnit += clean;
-      hasValid = true;
-    }
-  });
-  if (!hasValid && totalUnit === 0) return "PHP 0.00";
-  return `PHP ${totalUnit.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-};
-
-export const computeGrandTotalMaterials = (
-  itemList: ScheduleItem[],
-): string => {
-  let grandTotal = 0;
-  let hasValid = false;
-  (itemList || []).forEach((it) => {
-    let amtNum = 0;
-    const computedStr = computeTotalAmount(it.unitAmount, it.quantity);
-    const targetStr = computedStr || it.total || "";
-    if (targetStr) {
-      const clean = parseFloat(targetStr.replace(/[^0-9.]/g, ""));
-      if (!isNaN(clean) && clean > 0) {
-        amtNum = clean;
-        hasValid = true;
-      }
-    }
-    grandTotal += amtNum;
-  });
-  if (!hasValid && grandTotal === 0) return "PHP 0.00";
-  return `PHP ${grandTotal.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-};
-
-export const getNumericGrandTotalMaterials = (
-  itemList: ScheduleItem[],
-): number => {
-  let grandTotal = 0;
-  (itemList || []).forEach((it) => {
-    let amtNum = 0;
-    const computedStr = computeTotalAmount(it.unitAmount, it.quantity);
-    const targetStr = computedStr || it.total || "";
-    if (targetStr) {
-      const clean = parseFloat(targetStr.replace(/[^0-9.]/g, ""));
-      if (!isNaN(clean) && clean > 0) {
-        amtNum = clean;
-      }
-    }
-    grandTotal += amtNum;
-  });
-  return grandTotal;
-};
-
-export const DEFAULT_SERVICES_DESCRIPTION =
-  "Logistic, Delivery, Labor, Installation, Cable Pulling, Rough-ins, Cloud Service, Mobile Configuration and User Restriction, Commissioning, CCTV System (35% of Materials Cost) - All kinds of taxes included";
-
-export const getServicesCostAmount = (
-  itemList: ScheduleItem[],
-  percentage: number = 35,
-  customAmountStr?: string,
-): number => {
-  if (customAmountStr && customAmountStr.trim()) {
-    const clean = parseFloat(customAmountStr.replace(/[^0-9.]/g, ""));
-    if (!isNaN(clean) && clean >= 0) return clean;
-  }
-  const materialsCost = getNumericGrandTotalMaterials(itemList);
-  return materialsCost * ((percentage || 0) / 100);
-};
-
-export const formatDescriptionText = (text: string): string => {
-  if (!text) return "";
-  return text.replace(/([a-zA-Z0-9])&([a-zA-Z0-9])/g, "$1 & $2");
-};
-
-export const getServicesCostDisplay = (
-  itemList: ScheduleItem[],
-  percentage: number = 35,
-  customAmountStr?: string,
-): string => {
-  const amount = getServicesCostAmount(itemList, percentage, customAmountStr);
-  return `PHP ${amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-};
-
-export const getGrandTotalWithServicesDisplay = (
-  itemList: ScheduleItem[],
-  percentage: number = 35,
-  customAmountStr?: string,
-): string => {
-  const materials = getNumericGrandTotalMaterials(itemList);
-  const services = getServicesCostAmount(itemList, percentage, customAmountStr);
-  const grandTotal = materials + services;
-  return `PHP ${grandTotal.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+// Same money and text helpers as Section VI: one implementation, so this list can never differ from it.
+export {
+  formatPaperAmount,
+  computeTotalQuantity,
+  computeTotalUnitAmount,
+  computeGrandTotalMaterials,
+  getNumericGrandTotalMaterials,
+  DEFAULT_SERVICES_DESCRIPTION,
+  getServicesCostAmount,
+  formatDescriptionText,
+  getServicesCostDisplay,
+  getGrandTotalWithServicesDisplay,
 };
 
 interface PageRow {
@@ -490,36 +370,42 @@ export const FrameworkAgreementList: React.FC<FrameworkAgreementListProps> = ({
     window.print();
   };
 
+  // Labor line mirrors Section VI exactly: shown only when Section VI has it on with a real amount.
+  const servicesCostValue = getServicesCostAmount(
+    items,
+    servicesPercentage,
+    servicesCustomAmount,
+  );
+  const laborOn = isLaborOn(servicesPercentage, servicesCustomAmount) && servicesCostValue > 0;
+
+  const buildPdfData = () => {
+    const servicesCost = laborOn ? servicesCostValue : 0;
+    return {
+      companyName,
+      companyAddress,
+      projectTitle,
+      projectRefNo,
+      solicitationNo: solicitationNumber,
+      procuringEntity,
+      dateTimeSubmitted,
+      signatoryName,
+      signatoryTitle,
+      items,
+      servicesDescription: laborOn ? servicesDescription : undefined,
+      servicesCost,
+      grandTotal: getNumericGrandTotalMaterials(items) + servicesCost,
+      totalMaterials: getNumericGrandTotalMaterials(items),
+      totalQuantity: computeTotalQuantity(items),
+    };
+  };
+
   const handleExportPdf = async () => {
     setIsExporting(true);
     try {
       const fileName = `${projectRefNo || "FAL-01"}_Framework_Agreement_List_${todayStr}.pdf`;
-      const pdfDataUrl = await generateFrameworkAgreementListVectorPdf({
-        companyName,
-        companyAddress,
-        projectTitle,
-        projectRefNo,
-        procuringEntity,
-        dateTimeSubmitted,
-        signatoryName,
-        signatoryTitle,
-        items,
-        servicesDescription,
-        servicesCost: getServicesCostAmount(
-          items,
-          servicesPercentage,
-          servicesCustomAmount,
-        ),
-        grandTotal:
-          getNumericGrandTotalMaterials(items) +
-          getServicesCostAmount(
-            items,
-            servicesPercentage,
-            servicesCustomAmount,
-          ),
-        totalMaterials: getNumericGrandTotalMaterials(items),
-        totalQuantity: computeTotalQuantity(items),
-      });
+      const pdfDataUrl = await generateFrameworkAgreementListVectorPdf(
+        buildPdfData(),
+      );
       const link = document.createElement("a");
       link.href = pdfDataUrl;
       link.setAttribute("download", fileName);
@@ -539,22 +425,22 @@ export const FrameworkAgreementList: React.FC<FrameworkAgreementListProps> = ({
 
     let csvContent = "\uFEFF";
     csvContent += `"FRAMEWORK AGREEMENT LIST"\n`;
-    csvContent += `"Company Name:","${companyName.replace(/"/g, '""')}"\n`;
-    csvContent += `"Company Address:","${companyAddress.replace(/"/g, '""')}"\n`;
-    csvContent += `"PhilGEPS Ref. No.:","${projectRefNo.replace(/"/g, '""')}"\n`;
-    csvContent += `"Solicitation No.:","${solicitationNumber.replace(/"/g, '""')}"\n`;
-    csvContent += `"Project Title:","${projectTitle.replace(/"/g, '""')}"\n`;
-    csvContent += `"Procuring Entity:","${procuringEntity.replace(/"/g, '""')}"\n`;
+    csvContent += `"Company Name:","${companyName.replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"\n`;
+    csvContent += `"Company Address:","${companyAddress.replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"\n`;
+    csvContent += `"PhilGEPS / mGEPS Ref. No.:","${projectRefNo.replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"\n`;
+    csvContent += `"Solicitation No.:","${solicitationNumber.replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"\n`;
+    csvContent += `"Project Title:","${projectTitle.replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"\n`;
+    csvContent += `"Procuring Entity:","${procuringEntity.replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"\n`;
     csvContent += `"Submission Date & Time:","${formatDateTimeDisplay(dateTimeSubmitted)}"\n\n`;
 
     csvContent += `"Item Number","Description","Quantity","Unit Amount","Total"\n`;
 
     items.forEach((it, idx) => {
       const itemNum = `"${idx + 1}"`;
-      const desc = `"${(it.description || "").replace(/"/g, '""')}"`;
-      const qty = `"${(it.quantity || "").replace(/"/g, '""')}"`;
-      const unitAmt = `"${(it.unitAmount || "").replace(/"/g, '""')}"`;
-      const tot = `"${(it.total || computeTotalAmount(it.unitAmount, it.quantity) || "").replace(/"/g, '""')}"`;
+      const desc = `"${(it.description || "").replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"`;
+      const qty = `"${(it.quantity || "").replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"`;
+      const unitAmt = `"${(it.unitAmount || "").replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"`;
+      const tot = `"${(it.total || computeTotalAmount(it.unitAmount, it.quantity) || "").replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"`;
       csvContent += `${itemNum},${desc},${qty},${unitAmt},${tot}\n`;
     });
 
@@ -572,8 +458,10 @@ export const FrameworkAgreementList: React.FC<FrameworkAgreementListProps> = ({
     );
 
     csvContent += `"","TOTAL MATERIALS:","${totalQtyStr}","","${grandTotalStr}"\n`;
-    csvContent += `"","${servicesDescription.replace(/"/g, '""')}","1 Lot","","${servicesCostStr}"\n`;
-    csvContent += `"","GRAND TOTAL REQUIREMENTS (MATERIALS + SERVICES):","","","${overallGrandTotalStr}"\n`;
+    if (laborOn) {
+      csvContent += `"","${servicesDescription.replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}","1 Lot","","${servicesCostStr}"\n`;
+    }
+    csvContent += `"","GRAND TOTAL REQUIREMENTS${laborOn ? " (MATERIALS + SERVICES)" : ""}:","","","${overallGrandTotalStr}"\n`;
 
     const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
@@ -588,32 +476,9 @@ export const FrameworkAgreementList: React.FC<FrameworkAgreementListProps> = ({
   const handleSave = async () => {
     setIsExporting(true);
     try {
-      const pdfDataUrl = await generateFrameworkAgreementListVectorPdf({
-        companyName,
-        companyAddress,
-        projectTitle,
-        projectRefNo,
-        procuringEntity,
-        dateTimeSubmitted,
-        signatoryName,
-        signatoryTitle,
-        items,
-        servicesDescription,
-        servicesCost: getServicesCostAmount(
-          items,
-          servicesPercentage,
-          servicesCustomAmount,
-        ),
-        grandTotal:
-          getNumericGrandTotalMaterials(items) +
-          getServicesCostAmount(
-            items,
-            servicesPercentage,
-            servicesCustomAmount,
-          ),
-        totalMaterials: getNumericGrandTotalMaterials(items),
-        totalQuantity: computeTotalQuantity(items),
-      });
+      const pdfDataUrl = await generateFrameworkAgreementListVectorPdf(
+        buildPdfData(),
+      );
 
       const tenantKey = tenant?.id || "default";
       const scopeKey =
@@ -760,6 +625,12 @@ export const FrameworkAgreementList: React.FC<FrameworkAgreementListProps> = ({
                 <span className="font-bold">Submission Date & Time: </span>
                 <span className="font-mono font-semibold text-blue-950">
                   {formatDateTimeDisplay(dateTimeSubmitted)}
+                </span>
+              </div>
+              <div>
+                <span className="font-bold">Solicitation No.: </span>
+                <span className="font-mono font-semibold text-blue-950">
+                  {solicitationNumber || "N/A"}
                 </span>
               </div>
             </div>
@@ -961,7 +832,7 @@ export const FrameworkAgreementList: React.FC<FrameworkAgreementListProps> = ({
                 </tr>
 
                 {/* 2. Services & Logistics Layer Row (Read-Only Mirrored from Section VI) */}
-                {(servicesPercentage > 0 || !!servicesCustomAmount) && (
+                {laborOn && (
                   <tr className="border-b border-black bg-blue-50/40">
                     <td className="border border-black px-1.5 py-1 text-center font-serif font-bold text-xs text-slate-950 align-middle">
                       {items.length + 1}
@@ -1015,7 +886,9 @@ export const FrameworkAgreementList: React.FC<FrameworkAgreementListProps> = ({
                     colSpan={2}
                     className="border border-black px-3 py-2 text-right uppercase tracking-wider text-black font-bold font-serif text-xs"
                   >
-                    GRAND TOTAL REQUIREMENTS (MATERIALS + SERVICES):
+                    {laborOn
+                      ? "GRAND TOTAL REQUIREMENTS (MATERIALS + SERVICES):"
+                      : "GRAND TOTAL REQUIREMENTS:"}
                   </td>
                   <td className="border border-black px-1.5 py-2 text-center text-xs font-serif text-slate-600">
                     —
@@ -1146,9 +1019,9 @@ export const FrameworkAgreementList: React.FC<FrameworkAgreementListProps> = ({
 
       <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-7xl overflow-hidden shadow-2xl animate-scaleIn my-auto max-h-[96vh] flex flex-col print:border-none print:shadow-none print:max-h-none print:bg-white">
         {/* Top Controls Header Bar */}
-        <div className="p-4 border-b border-slate-800 flex items-center justify-between bg-slate-900/95 sticky top-0 z-20 shrink-0 print:hidden no-export">
-          <div className="flex items-center gap-3">
-            <div className="p-2.5 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20">
+        <div className="p-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-900/95 sticky top-0 z-20 shrink-0 print:hidden no-export">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="p-2.5 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20 shrink-0">
               <FileSignature className="w-5 h-5" />
             </div>
             <div>

@@ -128,6 +128,16 @@ server.js        Static server and /api/health
 
 Signed store builds (Play Store, App Store, code-signed installers) need your own signing keys added as repository secrets.
 
+## Upload compression
+
+Files users upload are shrunk before they are stored, to save browser storage (`src/utils/fileCompression.ts`).
+
+- **Photos** (JPEG, PNG, WEBP, BMP): longest side limited to 2000 px, re-encoded as JPEG (PNG when there is transparency, e.g. logos). Kept as-is unless at least 10% smaller. GIF, SVG and files under 100 KB are untouched.
+- **PDFs**: a lossless rewrite when it saves 3% or more. **Scanned** PDFs (every page image-only, no text layer, over 1 MB, up to 150 pages) are re-rendered at 150 DPI as JPEG pages with the original page size (Legal stays Legal); used only if at least 15% smaller with the same page count. PDFs with real text, encryption or a digital signature are never re-rendered. Any failure keeps the original file.
+- **Not compressed**: generated forms and merged bid packages. Only user-upload handlers call `prepareUpload()`.
+- **Setting**: Tenant Settings > Compress uploaded files: Standard (default), Maximum (1600 px, lower JPEG quality; PDF scans stay at 150 DPI so certificates remain readable) or Off. Stored per company in `bidocs_upload_compression_<tenantId>` (syncs with the company data). Applies to new uploads only.
+- Check in a real browser: run `npx vite --port 5302 --strictPort`, then `node scripts/e2e-compression.mjs`.
+
 ## Online sync
 
 Offline-first, optional, per company. Set up a free Supabase project, run `supabase/migrations/20261107000000_sync.sql`,

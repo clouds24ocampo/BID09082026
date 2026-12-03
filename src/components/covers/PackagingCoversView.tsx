@@ -182,6 +182,62 @@ export const PackagingCoversView: React.FC = () => {
     }
   };
 
+  // Individual direct download for any specific cover kind
+  const handleDownloadSpecificCover = async (
+    kind: CoverTabType,
+    envChoice: 'ENVELOPE_1' | 'ENVELOPE_2' = selectedEnvelope,
+    copyChoice: 'ORIGINAL' | 'COPY_1' | 'COPY_2' = selectedFolderCopy,
+  ) => {
+    setIsExporting(true);
+    try {
+      const cleanRef = (projectRefNo || 'COVER').replace(/[^a-zA-Z0-9]/g, '_');
+      let filename = '';
+      if (kind === 'MOTHER') {
+        filename = `Mother_Envelope_Master_Cover_${cleanRef}.pdf`;
+      } else if (kind === 'ENVELOPE') {
+        filename = `${envChoice === 'ENVELOPE_1' ? 'Envelope_1_Technical' : 'Envelope_2_Financial'}_Outer_Cover_${cleanRef}.pdf`;
+      } else if (kind === 'FOLDER') {
+        filename = `Folder_Cover_${envChoice === 'ENVELOPE_1' ? 'Envelope_1_Technical' : 'Envelope_2_Financial'}_${copyChoice}_${cleanRef}.pdf`;
+      } else {
+        filename = `Document_Separator_${selectedSeparatorCategory}_${copyChoice}_${cleanRef}.pdf`;
+      }
+
+      // If already active, export directly from preview container
+      const isAlreadyActive =
+        activeTab === kind &&
+        (kind !== 'ENVELOPE' || selectedEnvelope === envChoice) &&
+        (kind !== 'FOLDER' || (selectedEnvelope === envChoice && selectedFolderCopy === copyChoice));
+
+      if (isAlreadyActive) {
+        const elem = document.getElementById('packaging-cover-preview-container');
+        if (elem) {
+          await generateAndDownloadThreeLayerPdf(null, elem, undefined, filename);
+          return;
+        }
+      }
+
+      // Switch to that tab and sub-choice so user sees it and it renders cleanly
+      setActiveTab(kind);
+      if (kind === 'ENVELOPE' || kind === 'FOLDER') {
+        setSelectedEnvelope(envChoice);
+      }
+      if (kind === 'FOLDER' || kind === 'SEPARATOR') {
+        setSelectedFolderCopy(copyChoice);
+      }
+
+      // Allow DOM to update and render the newly active cover
+      await new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 100)));
+      const elem = document.getElementById('packaging-cover-preview-container');
+      if (elem) {
+        await generateAndDownloadThreeLayerPdf(null, elem, undefined, filename);
+      }
+    } catch (err) {
+      console.error('[PackagingCovers] Download specific cover error:', err);
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
   // 1-Click Batch Download Complete Packaging Covers as Legal Landscape PDF
   const handleExportBundlePdf = async () => {
     setIsExportingBundle(true);
@@ -353,11 +409,11 @@ export const PackagingCoversView: React.FC = () => {
             <button
               onClick={handleExportPdf}
               disabled={isExporting}
-              className="px-2.5 py-2 rounded-xl text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700 transition flex items-center gap-1 cursor-pointer disabled:opacity-50"
-              title="Export only the active single preview as PDF"
+              className="px-3 py-2 rounded-xl text-xs font-bold bg-slate-900 hover:bg-slate-800 text-emerald-400 border border-emerald-500/30 hover:border-emerald-400 transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shadow-sm"
+              title="Download currently selected active cover as PDF"
             >
-              <FileText className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Export Active</span>
+              <Download className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Download Active ({activeTab === 'MOTHER' ? 'Mother' : activeTab === 'ENVELOPE' ? 'Envelope' : activeTab === 'FOLDER' ? 'Folder' : 'Separator'})</span>
             </button>
 
             <button
@@ -449,25 +505,51 @@ export const PackagingCoversView: React.FC = () => {
 
         {/* Dynamic Sub-Selectors based on Tab */}
         <div className="flex flex-wrap items-center gap-2">
+          {activeTab === 'MOTHER' && (
+            <button
+              type="button"
+              disabled={isExporting}
+              onClick={() => handleDownloadSpecificCover('MOTHER')}
+              className="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl text-xs font-black transition flex items-center gap-1.5 cursor-pointer shadow disabled:opacity-50"
+              title="Download Mother Envelope Master Cover as PDF"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Download Mother Cover (PDF)</span>
+            </button>
+          )}
+
           {activeTab === 'ENVELOPE' && (
-            <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setSelectedEnvelope('ENVELOPE_1')}
+                  className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
+                    selectedEnvelope === 'ENVELOPE_1' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Envelope 1 (Technical)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedEnvelope('ENVELOPE_2')}
+                  className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
+                    selectedEnvelope === 'ENVELOPE_2' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Envelope 2 (Financial)
+                </button>
+              </div>
+
               <button
                 type="button"
-                onClick={() => setSelectedEnvelope('ENVELOPE_1')}
-                className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
-                  selectedEnvelope === 'ENVELOPE_1' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
-                }`}
+                disabled={isExporting}
+                onClick={() => handleDownloadSpecificCover('ENVELOPE', selectedEnvelope)}
+                className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer shadow disabled:opacity-50"
+                title={`Download ${selectedEnvelope === 'ENVELOPE_1' ? 'Envelope 1 Technical' : 'Envelope 2 Financial'} Outer Cover as PDF`}
               >
-                Envelope 1 (Technical)
-              </button>
-              <button
-                type="button"
-                onClick={() => setSelectedEnvelope('ENVELOPE_2')}
-                className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
-                  selectedEnvelope === 'ENVELOPE_2' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                Envelope 2 (Financial)
+                <Download className="w-3.5 h-3.5" />
+                <span>Download {selectedEnvelope === 'ENVELOPE_1' ? 'Envelope 1' : 'Envelope 2'} Cover (PDF)</span>
               </button>
             </div>
           )}
@@ -509,6 +591,17 @@ export const PackagingCoversView: React.FC = () => {
                   </button>
                 ))}
               </div>
+
+              <button
+                type="button"
+                disabled={isExporting}
+                onClick={() => handleDownloadSpecificCover('FOLDER', selectedEnvelope, selectedFolderCopy)}
+                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer shadow disabled:opacity-50"
+                title={`Download Folder Cover for ${selectedEnvelope === 'ENVELOPE_1' ? 'Envelope 1' : 'Envelope 2'} (${selectedFolderCopy}) as PDF`}
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Download Folder Cover ({selectedFolderCopy === 'ORIGINAL' ? 'Original' : selectedFolderCopy === 'COPY_1' ? 'Copy 1' : 'Copy 2'})</span>
+              </button>
             </div>
           )}
 
@@ -593,7 +686,7 @@ export const PackagingCoversView: React.FC = () => {
             </div>
 
             <div>
-              <label className="block text-slate-400 font-mono text-[10px] font-bold mb-1">PhilGEPS Platinum No:</label>
+              <label className="block text-slate-400 font-mono text-[10px] font-bold mb-1">PhilGEPS / mGEPS Platinum No:</label>
               <input
                 type="text"
                 value={philgepsPlatinumNo}
@@ -615,7 +708,7 @@ export const PackagingCoversView: React.FC = () => {
             </div>
 
             <div>
-              <label className="block text-slate-400 font-mono text-[10px] font-bold mb-1">PhilGEPS Ref No:</label>
+              <label className="block text-slate-400 font-mono text-[10px] font-bold mb-1">PhilGEPS / mGEPS Ref No:</label>
               <input
                 type="text"
                 value={projectRefNo}
@@ -689,6 +782,137 @@ export const PackagingCoversView: React.FC = () => {
         </div>
       )}
 
+      {/* INDIVIDUAL COVER DOWNLOAD BUTTONS BAR */}
+      <div className="glass-panel p-4 rounded-2xl border border-slate-800 bg-slate-900/90 shadow-xl flex flex-col md:flex-row md:items-center justify-between gap-3 print:hidden no-export">
+        <div className="flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-xl bg-amber-500/20 border border-amber-500/30 flex items-center justify-center text-amber-400 shrink-0">
+            <Download className="w-4 h-4" />
+          </div>
+          <div>
+            <h2 className="text-xs font-black uppercase tracking-wider text-white">
+              Individual Cover Downloads
+            </h2>
+            <p className="text-[11px] text-slate-400">
+              Download separate PDF files for each statutory cover page sample
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {/* 1. Mother Cover Download Button */}
+          <button
+            type="button"
+            disabled={isExporting}
+            onClick={() => handleDownloadSpecificCover('MOTHER')}
+            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer shadow border ${
+              activeTab === 'MOTHER'
+                ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 border-amber-400 font-black'
+                : 'bg-slate-800 hover:bg-slate-700 text-amber-300 border-amber-500/30'
+            } disabled:opacity-50`}
+            title="Download Mother Envelope Outer Master Cover as Legal Landscape PDF"
+          >
+            <Box className="w-3.5 h-3.5" />
+            <span>Download Mother Cover</span>
+          </button>
+
+          {/* 2. Envelope Outer Cover Download Button */}
+          <div className="flex items-center rounded-xl overflow-hidden border border-blue-500/30 bg-slate-800 shadow">
+            <button
+              type="button"
+              disabled={isExporting}
+              onClick={() => handleDownloadSpecificCover('ENVELOPE', selectedEnvelope)}
+              className={`px-3 py-1.5 text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
+                activeTab === 'ENVELOPE'
+                  ? 'bg-blue-600 hover:bg-blue-500 text-white font-black'
+                  : 'bg-slate-800 hover:bg-slate-700 text-blue-300'
+              } disabled:opacity-50`}
+              title="Download Component Envelope Outer Cover as Legal Landscape PDF"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>Download Envelope Outer ({selectedEnvelope === 'ENVELOPE_1' ? 'Env 1' : 'Env 2'})</span>
+            </button>
+            <div className="flex items-center bg-slate-950/70 p-0.5 border-l border-slate-700 text-[10px]">
+              <button
+                type="button"
+                onClick={() => { setSelectedEnvelope('ENVELOPE_1'); handleDownloadSpecificCover('ENVELOPE', 'ENVELOPE_1'); }}
+                className={`px-2 py-1 rounded transition cursor-pointer font-bold ${selectedEnvelope === 'ENVELOPE_1' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'}`}
+                title="Download Envelope 1 (Technical Outer Cover) PDF"
+              >
+                Env 1
+              </button>
+              <button
+                type="button"
+                onClick={() => { setSelectedEnvelope('ENVELOPE_2'); handleDownloadSpecificCover('ENVELOPE', 'ENVELOPE_2'); }}
+                className={`px-2 py-1 rounded transition cursor-pointer font-bold ${selectedEnvelope === 'ENVELOPE_2' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'}`}
+                title="Download Envelope 2 (Financial Outer Cover) PDF"
+              >
+                Env 2
+              </button>
+            </div>
+          </div>
+
+          {/* 3. Folder Cover Page Download Button */}
+          <div className="flex items-center rounded-xl overflow-hidden border border-emerald-500/30 bg-slate-800 shadow">
+            <button
+              type="button"
+              disabled={isExporting}
+              onClick={() => handleDownloadSpecificCover('FOLDER', selectedEnvelope, selectedFolderCopy)}
+              className={`px-3 py-1.5 text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
+                activeTab === 'FOLDER'
+                  ? 'bg-emerald-600 hover:bg-emerald-500 text-white font-black'
+                  : 'bg-slate-800 hover:bg-slate-700 text-emerald-300'
+              } disabled:opacity-50`}
+              title="Download Statutory Folder Cover Page as Legal Landscape PDF"
+            >
+              <Folder className="w-3.5 h-3.5" />
+              <span>Download Folder Cover ({selectedFolderCopy === 'ORIGINAL' ? 'Original' : selectedFolderCopy === 'COPY_1' ? 'Copy 1' : 'Copy 2'})</span>
+            </button>
+            <div className="flex items-center bg-slate-950/70 p-0.5 border-l border-slate-700 text-[10px]">
+              <button
+                type="button"
+                onClick={() => { setSelectedFolderCopy('ORIGINAL'); handleDownloadSpecificCover('FOLDER', selectedEnvelope, 'ORIGINAL'); }}
+                className={`px-1.5 py-1 rounded transition cursor-pointer font-bold ${selectedFolderCopy === 'ORIGINAL' ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-white'}`}
+                title="Download Folder Cover (Original Copy) PDF"
+              >
+                Orig
+              </button>
+              <button
+                type="button"
+                onClick={() => { setSelectedFolderCopy('COPY_1'); handleDownloadSpecificCover('FOLDER', selectedEnvelope, 'COPY_1'); }}
+                className={`px-1.5 py-1 rounded transition cursor-pointer font-bold ${selectedFolderCopy === 'COPY_1' ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-white'}`}
+                title="Download Folder Cover (Copy 1) PDF"
+              >
+                C1
+              </button>
+              <button
+                type="button"
+                onClick={() => { setSelectedFolderCopy('COPY_2'); handleDownloadSpecificCover('FOLDER', selectedEnvelope, 'COPY_2'); }}
+                className={`px-1.5 py-1 rounded transition cursor-pointer font-bold ${selectedFolderCopy === 'COPY_2' ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-white'}`}
+                title="Download Folder Cover (Copy 2) PDF"
+              >
+                C2
+              </button>
+            </div>
+          </div>
+
+          {/* 4. Separator Sheet Download Button */}
+          <button
+            type="button"
+            disabled={isExporting}
+            onClick={() => handleDownloadSpecificCover('SEPARATOR', selectedEnvelope, selectedFolderCopy)}
+            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer shadow border ${
+              activeTab === 'SEPARATOR'
+                ? 'bg-purple-600 hover:bg-purple-500 text-white border-purple-400 font-black'
+                : 'bg-slate-800 hover:bg-slate-700 text-purple-300 border-purple-500/30'
+            } disabled:opacity-50`}
+            title="Download Document Separator Sheet as Legal Landscape PDF"
+          >
+            <FileText className="w-3.5 h-3.5" />
+            <span>Download Separator Sheet</span>
+          </button>
+        </div>
+      </div>
+
       {/* SAMPLE RENDERING CANVAS CONTAINER */}
       <div 
         id="packaging-cover-preview-container"
@@ -755,7 +979,7 @@ export const PackagingCoversView: React.FC = () => {
           <DocumentSeparatorCover
             item={{
               documentName: selectedSeparatorCategory === 'LEGAL'
-                ? 'PhilGEPS Certificate of Registration and Membership (Platinum)'
+                ? 'PhilGEPS / mGEPS Certificate of Registration and Membership (Platinum)'
                 : selectedSeparatorCategory === 'TECHNICAL'
                   ? 'Statement of All Ongoing Government & Private Contracts'
                   : 'Net Financial Contracting Capacity (NFCC) Computation',

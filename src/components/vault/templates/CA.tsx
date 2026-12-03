@@ -4,6 +4,8 @@ import { PDFDocument } from 'pdf-lib';
 import html2canvas from 'html2canvas';
 import { getOpportunityProjects, OpportunityProjectOption } from '../../../utils/opportunityProjects';
 import VaultErrorBoundary from '../../common/VaultErrorBoundary';
+import { ContractAmountField, useContractAmount } from './paymentFormShell';
+import { readFormState } from '../../../utils/paymentFormData';
 import {
   X,
   Download,
@@ -48,7 +50,10 @@ export const CaModalContent: React.FC<CaModalProps> = ({
   const [projectTitle, setProjectTitle] = useState<string>(activeProjectTitle || '');
   const [projectRefNo, setProjectRefNo] = useState<string>(activeProjectRefNo || '');
   const [procuringEntity, setProcuringEntity] = useState<string>(activeProcuringEntity || '');
-  const [contractAmount, setContractAmount] = useState<number>(propContractAmount || 0);
+  // Contract amount: Financial Bid Form total (centavo-exact), with a flagged manual override.
+  const savedCa = React.useMemo(() => readFormState<any>('ca', tenant?.id || 'default', activeProjectRefNo), []); // eslint-disable-line react-hooks/exhaustive-deps
+  const amt = useContractAmount(tenant?.id || 'default', activeProjectRefNo, propContractAmount, { override: savedCa?.amountOverride, legacy: savedCa?.contractAmount });
+  const contractAmount = amt.amount;
 
   // Affidavit Legal Details
   const [affiantName, setAffiantName] = useState<string>(tenant?.authorizedSignatory?.name || '');
@@ -93,7 +98,6 @@ export const CaModalContent: React.FC<CaModalProps> = ({
         if (parsed.projectTitle) setProjectTitle(parsed.projectTitle);
         if (parsed.projectRefNo) setProjectRefNo(parsed.projectRefNo);
         if (parsed.procuringEntity) setProcuringEntity(parsed.procuringEntity);
-        if (parsed.contractAmount) setContractAmount(parsed.contractAmount);
         if (parsed.affiantName) setAffiantName(parsed.affiantName);
         if (parsed.affiantCivilStatus) setAffiantCivilStatus(parsed.affiantCivilStatus);
         if (parsed.affiantTitle) setAffiantTitle(parsed.affiantTitle);
@@ -123,8 +127,6 @@ export const CaModalContent: React.FC<CaModalProps> = ({
         setProjectTitle(target.title);
         setProjectRefNo(target.refNo);
         setProcuringEntity(target.procuringEntity);
-        const amt = Number((target as any).abc || (target as any).contractAmount || 0);
-        if (amt > 0) setContractAmount(amt);
       }
     }
   }, [tenant, activeProjectRefNo, projectScopeKey]);
@@ -139,6 +141,8 @@ export const CaModalContent: React.FC<CaModalProps> = ({
       projectRefNo,
       procuringEntity,
       contractAmount,
+      contractAmountSource: amt.resolved.source,
+      amountOverride: amt.override,
       affiantName,
       affiantCivilStatus,
       affiantTitle,
@@ -242,9 +246,9 @@ export const CaModalContent: React.FC<CaModalProps> = ({
   return (
     <div className="flex flex-col h-full bg-slate-950 text-slate-100 font-sans">
       {/* Top Header */}
-      <div className="flex items-center justify-between px-6 py-3.5 bg-slate-900 border-b border-slate-800 shrink-0">
-        <div className="flex items-center gap-2.5">
-          <div className="p-2 bg-blue-600/20 text-blue-400 rounded-lg border border-blue-500/30">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-6 py-3.5 bg-slate-900 border-b border-slate-800 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="p-2 bg-blue-600/20 text-blue-400 rounded-lg border border-blue-500/30 shrink-0">
             <FileCheck className="w-5 h-5" />
           </div>
           <div>
@@ -314,15 +318,7 @@ export const CaModalContent: React.FC<CaModalProps> = ({
                   className="w-full mt-1 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
                 />
               </div>
-              <div>
-                <label className="text-[10px] font-semibold text-slate-400 uppercase">Contract Amount (PHP)</label>
-                <input
-                  type="number"
-                  value={contractAmount || ''}
-                  onChange={(e) => setContractAmount(Number(e.target.value))}
-                  className="w-full mt-1 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
-                />
-              </div>
+              <ContractAmountField amt={amt} label="Contract Amount (PHP)" />
             </div>
 
             <div>
@@ -508,7 +504,7 @@ export const CaModalContent: React.FC<CaModalProps> = ({
                     I am the duly authorized <strong>{affiantTitle}</strong> of <strong>{companyName.toUpperCase()}</strong>, a corporation/enterprise organized and existing under Philippine laws, with business address at <em>{companyAddress || affiantAddress || 'Philippines'}</em>.
                   </li>
                   <li>
-                    That the said company is the Contractor for the project: <strong>"{projectTitle}"</strong> under Contract / Reference No. <strong>{projectRefNo || 'N/A'}</strong> with the <strong>{procuringEntity}</strong> in the total contract amount of <strong>₱ {contractAmount.toLocaleString('en-PH', { minimumFractionDigits: 2 })}</strong>.
+                    That the said company is the Contractor for the project: <strong>"{projectTitle}"</strong> under Contract / Reference No. <strong>{projectRefNo || 'N/A'}</strong> with the <strong>{procuringEntity}</strong> in the total contract amount of <strong>₱ {contractAmount.toLocaleString('en-PH', { minimumFractionDigits: 2 })}</strong>{amt.words ? <> ({amt.words})</> : null}.{amt.overridden ? <span className="text-[9px] text-slate-500 italic"> *Manually overridden; Financial Bid Form amount: ₱ {amt.original.toLocaleString('en-PH', { minimumFractionDigits: 2 })}.</span> : null}
                   </li>
                   <li>
                     That all workers, laborers, tradesmen, and personnel employed in the execution of the said project have been <strong>PAID</strong> their corresponding wages, salaries, overtime, and statutory benefits in accordance with the Philippine Labor Code, except for the following valid obligations, if any: <strong>{outstandingLabor || 'None'}</strong>.

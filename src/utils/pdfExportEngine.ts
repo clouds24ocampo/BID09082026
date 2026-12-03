@@ -2,6 +2,14 @@ import { PDFDocument, degrees, rgb, StandardFonts } from 'pdf-lib';
 import html2canvas from 'html2canvas';
 import { yieldToMain } from './storageScalability';
 import { isFinancialEnvelopeDoc } from './envelopeClassification';
+import { applyOverlays, getStampColorRgb, type PageOverlayInfo, type StampColor } from './pdfStamping';
+import { analyzePages, type Rasterizer } from './pdfFreeSpace';
+
+export { getStampColorRgb };
+
+/** PDF keyword set by generators that draw their own "PAGE n OF m" footer, so the merge does not stack a second one. */
+export const OWN_PAGE_NUMBERS_KEYWORD = 'bidocs-own-page-numbers';
+export type { StampColor };
 
 export type PdfAttachmentSource = string | ArrayBuffer | Uint8Array | Blob;
 
@@ -19,9 +27,9 @@ export interface ExportDocumentUnit {
 
 /**
  * Checks if a document unit represents an official PhilGEPS Certificate.
- * Bidders upload their authentic government-issued PhilGEPS Platinum Certificate with official QR codes.
- * According to Philippine Government Procurement Act (RA 9184 / RA 12009), official PhilGEPS
- * verification QR codes must NEVER be scaled, clipped, overlaid with stamps, watermarked, or altered.
+ * Bidders upload their authentic government-issued PhilGEPS Platinum Certificate with an official verification QR code.
+ * That page is never scaled, clipped or watermarked. It is still stamped and numbered like every other page, but only
+ * in an area with no content, so the QR code and the printed text are never covered.
  */
 export const isPhilgepsDocumentUnit = (unit: ExportDocumentUnit, docTitle?: string): boolean => {
   if (unit.isPristineAttachment) return true;
@@ -154,6 +162,17 @@ const normalizePdfSourceToArrayBuffer = async (source: PdfAttachmentSource): Pro
 
 const processClonedDocForHtml2Canvas = (clonedDoc: Document) => {
   try {
+    // html2canvas draws each word with canvas metrics at its own position; with Cambria at fractional point sizes
+    // the drawn words come out wider than the laid-out ones and swallow the spaces ("EnvironmentalEnclosure").
+    // A non-zero letter-spacing sends text through its per-character path, where every glyph sits where the browser
+    // laid it out. Elements that already have their own tracking are left alone.
+    const view = clonedDoc.defaultView;
+    if (view) {
+      clonedDoc.querySelectorAll<HTMLElement>('body *').forEach((el) => {
+        if (view.getComputedStyle(el).letterSpacing === 'normal') el.style.letterSpacing = '0.001px';
+      });
+    }
+
     clonedDoc.querySelectorAll('input').forEach((input) => {
       input.setAttribute('value', input.value);
       const span = clonedDoc.createElement('span');
@@ -202,24 +221,6 @@ export interface PdfProgressInfo {
   totalDocs: number;
 }
 
-export type StampColor = 'blue' | 'red' | 'purple' | 'black' | 'green';
-
-export const getStampColorRgb = (color?: StampColor) => {
-  switch (color) {
-    case 'red':
-      return rgb(0.82, 0.12, 0.12);
-    case 'purple':
-      return rgb(0.48, 0.12, 0.65);
-    case 'black':
-      return rgb(0.12, 0.12, 0.14);
-    case 'green':
-      return rgb(0.06, 0.48, 0.16);
-    case 'blue':
-    default:
-      return rgb(0.08, 0.22, 0.55);
-  }
-};
-
 export interface PdfExportOptions {
   folderCopy?: 'ORIGINAL' | 'COPY_1' | 'COPY_2';
   submissionDate?: string;
@@ -230,6 +231,14 @@ export interface PdfExportOptions {
   projectTitle?: string;
   stampColor?: StampColor;
   includeCoverSeparators?: boolean;
+  /**
+   * Draw page numbers / stamps. Default: only for copy packages (folderCopy) and multi-document bundles.
+   * A single form saved on its own stays clean, otherwise its numbers would collide with the ones added when it is merged later.
+   */
+  stamp?: boolean;
+  /** Test hooks: custom page rasteriser for empty-space detection, and a fixed clock for the stamp time. */
+  rasterizer?: Rasterizer;
+  now?: Date;
 }
 
 // Standard Legal Size Dimensions in Points (72 dpi):
@@ -237,6 +246,70 @@ export interface PdfExportOptions {
 // Landscape Legal: 13" x 8.5" = 936pt x 612pt
 const LEGAL_LANDSCAPE: [number, number] = [936, 612];
 const LEGAL_PORTRAIT: [number, number] = [612, 936];
+
+/**
+ * Draw an uploaded page onto a fresh Legal page, scaled to fit and centred. The new page has an untouched
+ * coordinate system, so stamps and page numbers drawn later are never scaled with the content
+ * (scaling the original page in place also scaled everything drawn after it, which shrank the stamps).
+ */
+function placeEmbeddedOnLegal(
+  pdfDoc: PDFDocument,
+  embedded: Awaited<ReturnType<PDFDocument['embedPages']>>[number],
+  src: ReturnType<PDFDocument['getPages']>[number],
+) {
+  const box = src.getCropBox();
+  const W = box.width;
+  const H = box.height;
+  const rot = ((src.getRotation().angle % 360) + 360) % 360;
+  const swap = rot === 90 || rot === 270;
+  const vw = swap ? H : W;
+  const vh = swap ? W : H;
+  const [tw, th] = vw >= vh ? LEGAL_LANDSCAPE : LEGAL_PORTRAIT;
+  const k = Math.min(tw / vw, th / vh);
+  const bx = (tw - vw * k) / 2;
+  const by = (th - vh * k) / 2;
+  const page = pdfDoc.addPage([tw, th]);
+  const size = { width: W * k, height: H * k };
+  switch (rot) {
+    case 90: page.drawPage(embedded, { ...size, x: bx, y: by + W * k, rotate: degrees(-90) }); break;
+    case 180: page.drawPage(embedded, { ...size, x: bx + W * k, y: by + H * k, rotate: degrees(-180) }); break;
+    case 270: page.drawPage(embedded, { ...size, x: bx + H * k, y: by, rotate: degrees(-270) }); break;
+    default: page.drawPage(embedded, { ...size, x: bx, y: by });
+  }
+}
+
+/** Letter, Legal and A4 (either orientation) are kept as uploaded; any other size is fitted onto Legal. */
+function isStandardPageSize(page: ReturnType<PDFDocument['getPages']>[number]): boolean {
+  const box = page.getCropBox();
+  const short = Math.min(box.width, box.height);
+  const long = Math.max(box.width, box.height);
+  return short >= 540 && short <= 640 && long >= 720 && long <= 960;
+}
+
+/**
+ * Append every page of an uploaded PDF, fitted onto Legal. Embedding is batched so shared fonts and images are stored once.
+ * pdf-lib embeds lazily and throws at save() for a page with no content stream (blank scans and some Word exports have
+ * none), which would lose the whole merged package. Such pages become blank Legal pages instead.
+ */
+async function appendPagesFitted(pdfDoc: PDFDocument, external: PDFDocument): Promise<void> {
+  const sourcePages = external.getPages();
+  const drawable = sourcePages.filter((sp) => !!sp.node.normalizedEntries().Contents);
+  const boxes = drawable.map((sp) => {
+    const b = sp.getCropBox();
+    return { left: b.x, bottom: b.y, right: b.x + b.width, top: b.y + b.height };
+  });
+  const embedded = drawable.length ? await pdfDoc.embedPages(drawable, boxes) : [];
+  let next = 0;
+  for (const sp of sourcePages) {
+    if (sp === drawable[next]) {
+      placeEmbeddedOnLegal(pdfDoc, embedded[next], sp);
+      next++;
+    } else {
+      const box = sp.getCropBox();
+      pdfDoc.addPage(box.width >= box.height ? LEGAL_LANDSCAPE : LEGAL_PORTRAIT);
+    }
+  }
+}
 
 async function drawVectorCoverSeparator(
   pdfDoc: PDFDocument,
@@ -489,7 +562,13 @@ export async function buildMergedThreeLayerPdfBytes(
   options?: PdfExportOptions
 ): Promise<Uint8Array> {
   const pdfDoc = await PDFDocument.create();
-  const untouchedPhilgepsPageIndices = new Set<number>();
+  /** One entry per page, in order: which document it belongs to and how it is stamped. */
+  const pageMeta: { philgeps: boolean; cover: boolean; unit: number; ownDocNumber?: boolean }[] = [];
+  const syncPageMeta = (unit: number, philgeps: boolean, cover: boolean, fromIndex: number, toIndex = pdfDoc.getPageCount(), ownDocNumber = false) => {
+    for (let i = fromIndex; i < toIndex; i++) pageMeta[i] = { philgeps, cover, unit, ownDocNumber };
+  };
+  let unitIsPhilgeps = false;
+  let unitOwnNumbers = false;
 
   for (let index = 0; index < units.length; index++) {
     // Yield to keep UI responsive
@@ -574,6 +653,11 @@ export async function buildMergedThreeLayerPdfBytes(
     }
 
     // â”€â”€ FORM TEMPLATE PAGES â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    const afterCoverCount = pdfDoc.getPageCount();
+    unitIsPhilgeps = false;
+    unitOwnNumbers = false;
+    syncPageMeta(index, false, true, initialPageCountForUnit, afterCoverCount); // cover / separator pages
+
     if (unit.formElement) {
       let formElements: HTMLElement[] = [];
       if (Array.isArray(unit.formElement)) {
@@ -739,49 +823,21 @@ export async function buildMergedThreeLayerPdfBytes(
         const isPhilgeps = isPhilgepsDocumentUnit(unit, docTitle);
         try {
           const externalPdfDoc = await PDFDocument.load(pdfArrayBuffer, { ignoreEncryption: true });
-          const pageIndices = externalPdfDoc.getPageIndices();
-          const copiedPages = await pdfDoc.copyPages(externalPdfDoc, pageIndices);
-
-          if (isPhilgeps) {
-            // ZERO-TOUCH PRESERVATION FOR OFFICIAL PHILGEPS CERTIFICATE & QR CODE:
-            // Never scale, never translate, never resize, and never draw stamps/watermarks/pagination overlays.
-            // Preserves the user's authentic PhilGEPS upload 100% untouched for PhilGEPS QR verification compliance.
-            copiedPages.forEach((copiedPage) => {
-              const pageIdxInDoc = pdfDoc.getPageCount();
-              untouchedPhilgepsPageIndices.add(pageIdxInDoc);
-              pdfDoc.addPage(copiedPage);
-            });
-          } else {
-            for (const copiedPage of copiedPages) {
-              const origW = copiedPage.getWidth();
-              const origH = copiedPage.getHeight();
-              const origRot = ((copiedPage.getRotation().angle % 360) + 360) % 360;
-              const visW = origRot === 90 || origRot === 270 ? origH : origW;
-              const visH = origRot === 90 || origRot === 270 ? origW : origH;
-              const isLandscape = visW >= visH;
-              const targetSize: [number, number] = isLandscape ? LEGAL_LANDSCAPE : LEGAL_PORTRAIT;
-              const targetW = targetSize[0];
-              const targetH = targetSize[1];
-
-              // Standard non-clipping scale: fit inside Legal sheet margins without truncating headers/footers
-              const sx = origW > 0 ? targetW / origW : 1;
-              const sy = origH > 0 ? targetH / origH : 1;
-              const fillScale = Math.min(sx, sy);
-
-              copiedPage.scaleContent(fillScale, fillScale);
-              if (fillScale > 0) {
-                const scaledW = origW * fillScale;
-                const scaledH = origH * fillScale;
-                copiedPage.translateContent(
-                  (targetW - scaledW) / 2 / fillScale,
-                  (targetH - scaledH) / 2 / fillScale
-                );
-              }
-              copiedPage.setMediaBox(0, 0, targetW, targetH);
-              copiedPage.setCropBox(0, 0, targetW, targetH);
-              copiedPage.setSize(targetW, targetH);
-              pdfDoc.addPage(copiedPage);
+          unitOwnNumbers = (externalPdfDoc.getKeywords() || '').includes(OWN_PAGE_NUMBERS_KEYWORD);
+          if (isPhilgeps) unitIsPhilgeps = true;
+          if (isPhilgeps && externalPdfDoc.getPages().every(isStandardPageSize)) {
+            // Official certificates of normal size (Letter / Legal / A4) are kept exactly as uploaded.
+            try {
+              const copiedPages = await pdfDoc.copyPages(externalPdfDoc, externalPdfDoc.getPageIndices());
+              copiedPages.forEach((copiedPage) => pdfDoc.addPage(copiedPage));
+            } catch (copyErr) {
+              console.warn('[PDF] copyPages failed, fitting pages onto Legal instead:', copyErr);
+              await appendPagesFitted(pdfDoc, externalPdfDoc);
             }
+          } else {
+            // Everything else, and oversized scans of official papers: fitted onto Legal so every page of the
+            // package has the same size and the stamp and page numbers stay readable.
+            await appendPagesFitted(pdfDoc, externalPdfDoc);
           }
         } catch (_pdfLoadErr) {
           // Not a PDF — try embedding as image
@@ -813,9 +869,7 @@ export async function buildMergedThreeLayerPdfBytes(
               const drawY = (targetH - drawH) / 2;
 
               const imgPage = pdfDoc.addPage(imgPageSize);
-              if (isPhilgeps) {
-                untouchedPhilgepsPageIndices.add(pdfDoc.getPageCount() - 1);
-              }
+              if (isPhilgeps) unitIsPhilgeps = true;
               imgPage.drawImage(embeddedImage, { x: drawX, y: drawY, width: drawW, height: drawH });
             }
           } catch (imgErr) {
@@ -893,491 +947,66 @@ export async function buildMergedThreeLayerPdfBytes(
         });
       } catch (_) {}
     }
+
+    syncPageMeta(index, unitIsPhilgeps, false, afterCoverCount, undefined, unitOwnNumbers);
   }
 
   // â”€â”€ STAMP "Page X of Y" PAGINATION â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-  let allPages = pdfDoc.getPages();
-  if (allPages.length === 0) {
+  if (pdfDoc.getPageCount() === 0) {
     const fallbackPage = pdfDoc.addPage(LEGAL_PORTRAIT);
     try {
       const hFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
-      fallbackPage.drawText('Bid Package Submission Bundle', {
-        x: 50,
-        y: 880,
-        size: 14,
-        font: hFont,
-        color: rgb(0.1, 0.15, 0.3)
-      });
+      fallbackPage.drawText('Bid Package Submission Bundle', { x: 50, y: 880, size: 14, font: hFont, color: rgb(0.1, 0.15, 0.3) });
     } catch (_) {}
-    allPages = pdfDoc.getPages();
+    syncPageMeta(0, false, false, 0);
   }
 
-  const totalPageCount = allPages.length;
-  if (totalPageCount > 0) {
-    try {
-      const helveticaFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
-      const helveticaBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  // Stamp, watermark and page numbers. Placement uses the actual content of each page so nothing is covered.
+  let outDoc = pdfDoc;
+  try {
+    const folderCopy =
+      options?.folderCopy ||
+      (outputFileName.includes('COPY_1') || outputFileName.includes('COPY 1') ? 'COPY_1' :
+       outputFileName.includes('COPY_2') || outputFileName.includes('COPY 2') ? 'COPY_2' :
+       outputFileName.includes('ORIGINAL') ? 'ORIGINAL' : undefined);
 
-      const effectiveFolderCopy = options?.folderCopy ||
-        (outputFileName.includes('COPY_1') || outputFileName.includes('COPY 1') ? 'COPY_1' :
-         outputFileName.includes('COPY_2') || outputFileName.includes('COPY 2') ? 'COPY_2' :
-         outputFileName.includes('ORIGINAL') ? 'ORIGINAL' : undefined);
+    // Page counts per document (separator/cover pages count towards the package number only).
+    const perUnit = new Map<number, number>();
+    pageMeta.forEach((m) => { if (!m.cover) perUnit.set(m.unit, (perUnit.get(m.unit) ?? 0) + 1); });
+    const seen = new Map<number, number>();
+    const infos: PageOverlayInfo[] = pageMeta.map((m) => {
+      if (m.cover) return { philgeps: false, docPage: 0, docPages: 0 };
+      const n = (seen.get(m.unit) ?? 0) + 1;
+      seen.set(m.unit, n);
+      return { philgeps: m.philgeps, docPage: n, docPages: perUnit.get(m.unit) ?? n, ownDocNumber: m.ownDocNumber };
+    });
 
-      const submissionDate = formatDateOnly(options?.submissionDate);
-      const signatory = options?.signatoryName || 'Authorized Managing Officer';
-      const refNo = options?.projectRefNo || 'PhilGEPS-2026';
+    const overlayOptions = {
+      folderCopy,
+      stampColor: options?.stampColor,
+      companyName: options?.companyName,
+      signatoryName: options?.signatoryName,
+      projectRefNo: options?.projectRefNo,
+      submissionDate: options?.submissionDate,
+      now: options?.now,
+    };
 
-      for (let pageIdx = 0; pageIdx < totalPageCount; pageIdx++) {
-        if (pageIdx > 0 && pageIdx % 8 === 0) {
-          await yieldToMain();
-        }
-        const page = allPages[pageIdx];
-        const width = page.getWidth();
-        const height = page.getHeight();
-        const rawRotation = page.getRotation().angle;
-        const normalizedRotation = ((rawRotation % 360) + 360) % 360;
-
-        const isUntouchedPhilgeps = untouchedPhilgepsPageIndices.has(pageIdx);
-
-        // 1. DIAGONAL WATERMARK (3-LINE: STATUS, COMPANY NAME, PHILGEPS REF - STRICTLY CONSTRAINED INSIDE PAPER)
-        if (effectiveFolderCopy && !isUntouchedPhilgeps) {
-          const statusText = effectiveFolderCopy === 'ORIGINAL'
-            ? 'ORIGINAL BID DOCUMENT'
-            : 'CERTIFIED TRUE COPY';
-          const companyText = (options?.companyName || 'AUTHORIZED BIDDER').toUpperCase().slice(0, 42);
-          const refText = `REF: ${refNo} • BAC COMPLIANT`;
-
-          const wmAngleDeg = (30 + normalizedRotation) % 360;
-          const theta = (wmAngleDeg * Math.PI) / 180;
-          const cosT = Math.cos(theta);
-          const sinT = Math.sin(theta);
-
-          const cx = width / 2;
-          const cy = height / 2;
-
-          const wmColor = rgb(0.70, 0.74, 0.83);
-          const wmOpacity = 0.22;
-
-          const baseW = (normalizedRotation === 90 || normalizedRotation === 270) ? height : width;
-          const lines = [
-            { text: statusText, font: helveticaBold, size: baseW > 700 ? 22 : 18, offset: 16 },
-            { text: companyText, font: helveticaBold, size: baseW > 700 ? 12.5 : 10.5, offset: -2 },
-            { text: refText, font: helveticaFont, size: baseW > 700 ? 10 : 8.5, offset: -18 }
-          ];
-
-          for (const l of lines) {
-            const lineW = l.font.widthOfTextAtSize(l.text, l.size);
-            const lx = cx - (lineW / 2) * cosT - l.offset * sinT;
-            const ly = cy - (lineW / 2) * sinT + l.offset * cosT;
-
-            page.drawText(l.text, {
-              x: lx,
-              y: ly,
-              size: l.size,
-              font: l.font,
-              color: wmColor,
-              rotate: degrees(wmAngleDeg),
-              opacity: wmOpacity
-            });
-          }
-        }
-
-        // 2. OFFICIAL GOVERNMENT RUBBER STAMP (FOR ORIGINAL, COPY_1, AND COPY_2)
-        // Uniform standard physical size (210pt x 56pt) across ALL page sizes & orientations (Portrait, Landscape, Rotated)
-        // Crisp aligned text, positioned with precision at bottom center directly above pagination pill
-        // Strictly NEVER stamped over untouched PhilGEPS uploads to preserve government verification QR code
-        if (effectiveFolderCopy && !isUntouchedPhilgeps) {
-          const isOrig = effectiveFolderCopy === 'ORIGINAL';
-          const isCopy1 = effectiveFolderCopy === 'COPY_1';
-          const stampW = 210;
-          const stampH = 56;
-
-          const stampChosenColor = getStampColorRgb(options?.stampColor);
-          const headerText = isOrig ? '* OFFICIAL ORIGINAL BID DOCUMENT *' : '* CERTIFIED TRUE COPY *';
-          const subText = isOrig
-            ? 'OFFICIAL SUBMISSION COPY'
-            : isCopy1
-            ? 'COPY 1 (FIRST CERTIFIED TRUE COPY)'
-            : 'COPY 2 (SECOND CERTIFIED TRUE COPY)';
-
-          const headerFontSize = 7.8;
-          const subTextFontSize = 6.4;
-          const metaFontSize = 5.8;
-          const refFontSize = 5.5;
-          const padX = 8;
-
-          const hW = helveticaBold.widthOfTextAtSize(headerText, headerFontSize);
-          const sW = helveticaBold.widthOfTextAtSize(subText, subTextFontSize);
-          const dateText = `Date of Submission: ${submissionDate}`;
-          const signText = `Signed by: ${signatory.slice(0, 36)}`;
-          const refText = `Ref: ${refNo} • BAC COMPLIANT`;
-
-          if (normalizedRotation === 0) {
-            const stampX = (width - stampW) / 2;
-            const stampY = 24;
-
-            // Outer border
-            page.drawRectangle({
-              x: stampX,
-              y: stampY,
-              width: stampW,
-              height: stampH,
-              borderColor: stampChosenColor,
-              borderWidth: 1.4
-            });
-
-            // Inner border
-            page.drawRectangle({
-              x: stampX + 2.5,
-              y: stampY + 2.5,
-              width: stampW - 5,
-              height: stampH - 5,
-              borderColor: stampChosenColor,
-              borderWidth: 0.6
-            });
-
-            // Line 1: Header (Centered)
-            page.drawText(headerText, {
-              x: stampX + (stampW - hW) / 2,
-              y: stampY + stampH - 13,
-              size: headerFontSize,
-              font: helveticaBold,
-              color: stampChosenColor
-            });
-
-            // Line 2: Copy Designation (Centered)
-            page.drawText(subText, {
-              x: stampX + (stampW - sW) / 2,
-              y: stampY + stampH - 22,
-              size: subTextFontSize,
-              font: helveticaBold,
-              color: stampChosenColor
-            });
-
-            // Line 3: Date of Submission (Left padded)
-            page.drawText(dateText, {
-              x: stampX + padX,
-              y: stampY + stampH - 32,
-              size: metaFontSize,
-              font: helveticaFont,
-              color: stampChosenColor
-            });
-
-            // Line 4: Authorized Signatory (Left padded)
-            page.drawText(signText, {
-              x: stampX + padX,
-              y: stampY + stampH - 40.5,
-              size: metaFontSize,
-              font: helveticaFont,
-              color: stampChosenColor
-            });
-
-            // Line 5: Project Reference & BAC Compliance (Left padded)
-            page.drawText(refText, {
-              x: stampX + padX,
-              y: stampY + stampH - 49,
-              size: refFontSize,
-              font: helveticaBold,
-              color: stampChosenColor
-            });
-          } else if (normalizedRotation === 90) {
-            // Visual bottom corresponds to unrotated left edge (x=0)
-            const stampX = 24;
-            const stampY = (height - stampW) / 2;
-
-            page.drawRectangle({
-              x: stampX,
-              y: stampY,
-              width: stampH,
-              height: stampW,
-              borderColor: stampChosenColor,
-              borderWidth: 1.4
-            });
-
-            page.drawRectangle({
-              x: stampX + 2.5,
-              y: stampY + 2.5,
-              width: stampH - 5,
-              height: stampW - 5,
-              borderColor: stampChosenColor,
-              borderWidth: 0.6
-            });
-
-            // Rotated 90: baseline advances in +y, up is -x
-            page.drawText(headerText, {
-              x: stampX + stampH - 13,
-              y: stampY + (stampW - hW) / 2,
-              size: headerFontSize,
-              font: helveticaBold,
-              color: stampChosenColor,
-              rotate: degrees(90)
-            });
-
-            page.drawText(subText, {
-              x: stampX + stampH - 22,
-              y: stampY + (stampW - sW) / 2,
-              size: subTextFontSize,
-              font: helveticaBold,
-              color: stampChosenColor,
-              rotate: degrees(90)
-            });
-
-            page.drawText(dateText, {
-              x: stampX + stampH - 32,
-              y: stampY + padX,
-              size: metaFontSize,
-              font: helveticaFont,
-              color: stampChosenColor,
-              rotate: degrees(90)
-            });
-
-            page.drawText(signText, {
-              x: stampX + stampH - 40.5,
-              y: stampY + padX,
-              size: metaFontSize,
-              font: helveticaFont,
-              color: stampChosenColor,
-              rotate: degrees(90)
-            });
-
-            page.drawText(refText, {
-              x: stampX + stampH - 49,
-              y: stampY + padX,
-              size: refFontSize,
-              font: helveticaBold,
-              color: stampChosenColor,
-              rotate: degrees(90)
-            });
-          } else if (normalizedRotation === 180) {
-            // Visual bottom corresponds to unrotated top edge (y=height)
-            const stampX = (width - stampW) / 2;
-            const stampY = height - 24 - stampH;
-
-            page.drawRectangle({
-              x: stampX,
-              y: stampY,
-              width: stampW,
-              height: stampH,
-              borderColor: stampChosenColor,
-              borderWidth: 1.4
-            });
-
-            page.drawRectangle({
-              x: stampX + 2.5,
-              y: stampY + 2.5,
-              width: stampW - 5,
-              height: stampH - 5,
-              borderColor: stampChosenColor,
-              borderWidth: 0.6
-            });
-
-            // Rotated 180: baseline advances in -x, up is -y
-            page.drawText(headerText, {
-              x: stampX + (stampW + hW) / 2,
-              y: stampY + 13,
-              size: headerFontSize,
-              font: helveticaBold,
-              color: stampChosenColor,
-              rotate: degrees(180)
-            });
-
-            page.drawText(subText, {
-              x: stampX + (stampW + sW) / 2,
-              y: stampY + 22,
-              size: subTextFontSize,
-              font: helveticaBold,
-              color: stampChosenColor,
-              rotate: degrees(180)
-            });
-
-            page.drawText(dateText, {
-              x: stampX + stampW - padX,
-              y: stampY + 32,
-              size: metaFontSize,
-              font: helveticaFont,
-              color: stampChosenColor,
-              rotate: degrees(180)
-            });
-
-            page.drawText(signText, {
-              x: stampX + stampW - padX,
-              y: stampY + 40.5,
-              size: metaFontSize,
-              font: helveticaFont,
-              color: stampChosenColor,
-              rotate: degrees(180)
-            });
-
-            page.drawText(refText, {
-              x: stampX + stampW - padX,
-              y: stampY + 49,
-              size: refFontSize,
-              font: helveticaBold,
-              color: stampChosenColor,
-              rotate: degrees(180)
-            });
-          } else if (normalizedRotation === 270) {
-            // Visual bottom corresponds to unrotated right edge (x=width)
-            const stampX = width - 24 - stampH;
-            const stampY = (height - stampW) / 2;
-
-            page.drawRectangle({
-              x: stampX,
-              y: stampY,
-              width: stampH,
-              height: stampW,
-              borderColor: stampChosenColor,
-              borderWidth: 1.4
-            });
-
-            page.drawRectangle({
-              x: stampX + 2.5,
-              y: stampY + 2.5,
-              width: stampH - 5,
-              height: stampW - 5,
-              borderColor: stampChosenColor,
-              borderWidth: 0.6
-            });
-
-            // Rotated 270: baseline advances in -y, up is +x
-            page.drawText(headerText, {
-              x: stampX + 13,
-              y: stampY + (stampW + hW) / 2,
-              size: headerFontSize,
-              font: helveticaBold,
-              color: stampChosenColor,
-              rotate: degrees(270)
-            });
-
-            page.drawText(subText, {
-              x: stampX + 22,
-              y: stampY + (stampW + sW) / 2,
-              size: subTextFontSize,
-              font: helveticaBold,
-              color: stampChosenColor,
-              rotate: degrees(270)
-            });
-
-            page.drawText(dateText, {
-              x: stampX + 32,
-              y: stampY + stampW - padX,
-              size: metaFontSize,
-              font: helveticaFont,
-              color: stampChosenColor,
-              rotate: degrees(270)
-            });
-
-            page.drawText(signText, {
-              x: stampX + 40.5,
-              y: stampY + stampW - padX,
-              size: metaFontSize,
-              font: helveticaFont,
-              color: stampChosenColor,
-              rotate: degrees(270)
-            });
-
-            page.drawText(refText, {
-              x: stampX + 49,
-              y: stampY + stampW - padX,
-              size: refFontSize,
-              font: helveticaBold,
-              color: stampChosenColor,
-              rotate: degrees(270)
-            });
-          }
-        }
-
-        // 3. PAGE X OF Y PAGINATION (AT BOTTOM CENTER WITH TRANSPARENT PILL)
-        // Uniform clean font & dimensions across all page sizes and orientations
-        // Strictly transparent so underlying text is never obscured
-        if (!isUntouchedPhilgeps) {
-          const pageText = `Page ${pageIdx + 1} of ${totalPageCount}`;
-          const fontSize = 7.5;
-          const textWidth = helveticaFont.widthOfTextAtSize(pageText, fontSize);
-          const pillW = Math.round(textWidth + 18);
-          const pillH = 14;
-
-          if (normalizedRotation === 0) {
-            const pillX = (width - pillW) / 2;
-            const pillY = 7;
-            page.drawRectangle({
-              x: pillX,
-              y: pillY,
-              width: pillW,
-              height: pillH,
-              borderColor: rgb(0.8, 0.82, 0.88),
-              borderWidth: 0.6
-            });
-            page.drawText(pageText, {
-              x: (width - textWidth) / 2,
-              y: pillY + 3.5,
-              size: fontSize,
-              font: helveticaBold,
-              color: rgb(0.12, 0.16, 0.25)
-            });
-          } else if (normalizedRotation === 90) {
-            const pillX = 7;
-            const pillY = (height - pillW) / 2;
-            page.drawRectangle({
-              x: pillX,
-              y: pillY,
-              width: pillH,
-              height: pillW,
-              borderColor: rgb(0.8, 0.82, 0.88),
-              borderWidth: 0.6
-            });
-            page.drawText(pageText, {
-              x: pillX + 10.5,
-              y: (height - textWidth) / 2,
-              size: fontSize,
-              font: helveticaBold,
-              color: rgb(0.12, 0.16, 0.25),
-              rotate: degrees(90)
-            });
-          } else if (normalizedRotation === 180) {
-            const pillX = (width - pillW) / 2;
-            const pillY = height - 21;
-            page.drawRectangle({
-              x: pillX,
-              y: pillY,
-              width: pillW,
-              height: pillH,
-              borderColor: rgb(0.8, 0.82, 0.88),
-              borderWidth: 0.6
-            });
-            page.drawText(pageText, {
-              x: (width + textWidth) / 2,
-              y: pillY + 10.5,
-              size: fontSize,
-              font: helveticaBold,
-              color: rgb(0.12, 0.16, 0.25),
-              rotate: degrees(180)
-            });
-          } else if (normalizedRotation === 270) {
-            const pillX = width - 21;
-            const pillY = (height - pillW) / 2;
-            page.drawRectangle({
-              x: pillX,
-              y: pillY,
-              width: pillH,
-              height: pillW,
-              borderColor: rgb(0.8, 0.82, 0.88),
-              borderWidth: 0.6
-            });
-            page.drawText(pageText, {
-              x: pillX + 3.5,
-              y: (height + textWidth) / 2,
-              size: fontSize,
-              font: helveticaBold,
-              color: rgb(0.12, 0.16, 0.25),
-              rotate: degrees(270)
-            });
-          }
-        }
-      }
-    } catch (pageNumberErr) {
-      console.warn('[PDF] Pagination stamping note:', pageNumberErr);
+    const shouldStamp = options?.stamp ?? (folderCopy !== undefined || units.length > 1);
+    if (!shouldStamp) {
+      // standalone document: no overlays
+    } else if (options?.rasterizer || typeof document !== 'undefined') {
+      onProgress?.({ percent: 90, status: 'Finding empty space for stamps and page numbers...', currentDoc: units.length, totalDocs: units.length });
+      // pdf-lib stops recording draw calls on pages with embedded content once the document has been saved,
+      // so the snapshot taken for analysis is reloaded and the overlays are drawn on the fresh copy.
+      const snapshot = await pdfDoc.save();
+      const occupancy = await analyzePages(snapshot, options?.rasterizer);
+      outDoc = await PDFDocument.load(snapshot);
+      await applyOverlays(outDoc, infos, occupancy, overlayOptions, yieldToMain);
+    } else {
+      await applyOverlays(pdfDoc, infos, null, overlayOptions, yieldToMain);
     }
+  } catch (overlayErr) {
+    console.warn('[PDF] Stamping note:', overlayErr);
   }
 
   onProgress?.({
@@ -1387,7 +1016,7 @@ export async function buildMergedThreeLayerPdfBytes(
     totalDocs: units.length
   });
 
-  const pdfBytes = await pdfDoc.save();
+  const pdfBytes = await outDoc.save();
 
   onProgress?.({
     percent: 100,

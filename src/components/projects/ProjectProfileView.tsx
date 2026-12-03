@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useCallback } from "react";
+import { prepareUpload } from '../../utils/fileCompression';
 import { useAuth } from "../../context/AuthContext";
 import {
   PhilGEPSOpportunity,
@@ -9,23 +10,49 @@ import {
   DocCategory,
 } from "../../types";
 import {
+  PROJECTS_UPDATED_EVENT,
+  deleteDirectProject,
+  listDirectProjects,
+  type DirectProject,
   invalidateOpportunityProjectsCache,
   isProjectBidMergeDone,
   markProjectBidMergeDone,
   parseOpportunityList,
+  computeProjectBidDocsProgress,
 } from "../../utils/opportunityProjects";
 import {
   savePdfData,
   loadPdfData,
   deletePdfData,
   loadVaultItems,
+  purgeProjectData,
 } from "../../utils/vaultIndexedDB";
 import { resolveDocumentPdfAttachment } from "../../utils/systemDocumentPdfGenerator";
+import { findCorporateVaultDoc, isVaultDocOfProject } from "../../utils/vaultDocMatch";
 import { PdfPreviewModal } from "../vault/PdfPreviewModal";
 import { MergedPackageViewerModal } from "../vault/MergedPackageViewerModal";
 import { PackageItem, FolderCopyType } from "../bids/bidpackage";
 import { numberToWords } from "../../utils/numberToWords";
 import { NEW_FINAL_PAYMENT_SLOTS } from "../../utils/paymentDocsCatalog";
+import {
+  PROJECT_DOCS_EVENT,
+  deleteProjectDoc,
+  loadAllProjectDocMetas,
+  loadProjectDocBlob,
+  saveProjectDoc,
+} from "../../utils/projectDocStore";
+import { ProjectLedgerPanel } from "./ProjectLedgerPanel";
+import { DirectProjectModal, SourceBadge, StageBadge, StatusPanel } from "./ProjectStatusParts";
+import {
+  STAGE_LABEL,
+  STAGE_ORDER,
+  countUnified,
+  filterUnified,
+  listUnifiedProjects,
+  projectLedgerTotals,
+  type ProjectStage,
+} from "../../utils/projectStatus";
+import { listEntries, type LedgerEntry } from "../../utils/ledgerStore";
 import { DocumentQrCode } from "../common/DocumentQrCode";
 import { SpotlightCard } from "../common/SpotlightCard";
 import { BorderBeam } from "../common/BorderBeam";
@@ -108,35 +135,7 @@ export interface ProjectDocAttachment {
   notes?: string;
 }
 
-export interface ProjectExpenseItem {
-  id: string;
-  date: string;
-  category: string;
-  description: string;
-  amount: number;
-  orNumber: string;
-  paidBy: string;
-  receiptFileName?: string;
-  receiptFileType?: string;
-  receiptFileSizeBytes?: number;
-  receiptUploadedAt?: string;
-  receiptDataUrl?: string;
-}
-
-const EXPENSE_CATEGORIES = [
-  "Bidding Documents (ITB) Fee",
-  "Bid Security / Surety Bond Premium",
-  "Notarial & Legal Fees",
-  "Site Inspection & Travel",
-  "Laboratory Testing & Sample Preparation",
-  "Post-Qualification Expenses",
-  "Performance Bond Premium",
-  "Contract Signing & Documentary Stamps",
-  "Project Mobilization & Deliveries",
-  "Miscellaneous & Office Supplies",
-];
-
-const WIN_DOC_SLOTS = [
+export const WIN_DOC_SLOTS = [
   {
     key: "post_qual",
     title: "Post Qualification",
@@ -174,7 +173,7 @@ const WIN_DOC_SLOTS = [
   },
   {
     key: "dole_cert",
-    title: "DOLE Certification (if applicable)",
+    title: "DOLE Certification / CSHP",
     desc: "DOLE BOSH / Approved Construction Safety and Health Program (CSHP)",
   },
 ];
@@ -245,6 +244,7 @@ export interface StatutoryTemplateSlot {
     | "TOA"
     | "FRS"
     | "LMEC"
+    | "SCURVE"
     | "POW";
   isUploadOnly?: boolean;
   description: string;
@@ -364,6 +364,14 @@ export const STATUTORY_DOCUMENT_SLOTS: StatutoryTemplateSlot[] = [
     templateType: "PERT",
     description:
       "Activity schedule, early/late dates, float, critical path and milestone weights.",
+  },
+  {
+    key: "scurve",
+    name: "S-Curve (Planned vs Actual)",
+    code: "SCURVE",
+    templateType: "SCURVE",
+    description:
+      "Cumulative planned and actual percent accomplishment by period, with weights and the curve chart.",
   },
   {
     key: "sote",
@@ -587,10 +595,35 @@ export const getProjectBidFormAmount = (
   };
 };
 
+type ProjectRecord = PhilGEPSOpportunity & { source?: "BID" | "DIRECT" };
+
+/** A direct / negotiated project in the record shape the rest of this screen (and the statutory templates) already read. */
+const directAsOpportunity = (d: DirectProject): ProjectRecord => ({
+  id: d.id,
+  source: "DIRECT",
+  philgepsRefNo: d.refNo,
+  projectReferenceNumber: d.refNo,
+  solicitationNumber: "",
+  title: d.title,
+  procuringEntity: d.client,
+  procuringEntityAddress: d.location,
+  procurementType:
+    d.category === "Infrastructure" ? "INFRASTRUCTURE" : d.category === "Goods" ? "GOODS" : "CONSULTING_SERVICES",
+  sector: "Private",
+  legalRegime: "RA_9184",
+  approvedBudget: d.contractAmount || 0,
+  submissionDeadline: "",
+  bidOpeningDate: "",
+  status: "AWARDED",
+  location: d.location,
+  areaOfDelivery: d.location,
+  description: d.notes || "",
+});
+
 export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
   setActiveTab,
 }) => {
-  const { currentTenant } = useAuth();
+  const { currentTenant, currentUser } = useAuth();
   const tenantId = currentTenant?.id || "";
 
   // 1. Projects State
@@ -621,10 +654,58 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
     }
   });
 
-  // Only projects whose bid documents have been merged & completed in Bid Package Builder are visible in Project Profile
+  // Direct / negotiated projects (not bid) sit beside the bid projects in one list.
+  const [directList, setDirectList] = useState<DirectProject[]>(() => listDirectProjects(tenantId));
+  const [tick, setTick] = useState(0);
+  const [kindFilter, setKindFilter] = useState<"ALL" | "BID" | "DIRECT">("ALL");
+  const [stageFilter, setStageFilter] = useState<"ALL" | ProjectStage>("ALL");
+  const [directModal, setDirectModal] = useState<null | { existing?: DirectProject }>(null);
+  const [ledgerEntries, setLedgerEntries] = useState<LedgerEntry[]>([]);
+
+  useEffect(() => {
+    if (!tenantId) return;
+    const refresh = () => {
+      setDirectList(listDirectProjects(tenantId));
+      setLedgerEntries(listEntries(tenantId));
+      setTick((t) => t + 1);
+    };
+    refresh();
+    const onStorage = (e: StorageEvent) => {
+      if (!e.key || /^bidocs_(direct_projects|project_exec|ledger|opportunities)/.test(e.key)) refresh();
+    };
+    window.addEventListener(PROJECTS_UPDATED_EVENT, refresh);
+    window.addEventListener("bidocs:ledger-updated", refresh);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(PROJECTS_UPDATED_EVENT, refresh);
+      window.removeEventListener("bidocs:ledger-updated", refresh);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, [tenantId]);
+
+  // Bid projects show once their bid package is merged (existing rule); direct projects have nothing to merge.
   const mergedProjects = useMemo(() => {
-    return projects.filter((p) => isProjectBidMergeDone(tenantId, p));
-  }, [projects, tenantId]);
+    const all: ProjectRecord[] = [...directList.map(directAsOpportunity), ...projects];
+    return all.filter((p) => isProjectBidMergeDone(tenantId, p));
+  }, [projects, directList, tenantId]);
+
+  const unifiedVisible = useMemo(
+    () =>
+      listUnifiedProjects(tenantId, {
+        bidAmount: (t, scope, id, abc) => getProjectBidFormAmount(t, scope, id, abc).amount,
+      }).filter((u) => isProjectBidMergeDone(tenantId, u.raw)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [tenantId, projects, directList, tick],
+  );
+  const moneyById = useMemo(
+    () => new Map(unifiedVisible.map((u) => [u.id, projectLedgerTotals(ledgerEntries, u.id)])),
+    [unifiedVisible, ledgerEntries],
+  );
+  const counts = useMemo(() => countUnified(unifiedVisible), [unifiedVisible]);
+  const filteredUnified = useMemo(
+    () => filterUnified(unifiedVisible, { kind: kindFilter, stage: stageFilter, query: searchQuery, category: selectedCategory }),
+    [unifiedVisible, kindFilter, stageFilter, searchQuery, selectedCategory],
+  );
 
   // Selected Project Object (Scoped to merged projects only)
   const selectedProject = useMemo(() => {
@@ -637,6 +718,19 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
   const projectScopeKey = selectedProject
     ? selectedProject.projectReferenceNumber || selectedProject.philgepsRefNo
     : "default";
+  const isDirect = (selectedProject as ProjectRecord | null)?.source === "DIRECT";
+  const selectedUnified = useMemo(
+    () => unifiedVisible.find((u) => u.id === selectedProject?.id) ?? null,
+    [unifiedVisible, selectedProject?.id],
+  );
+  const selectedMoney = useMemo(
+    () => (selectedUnified ? projectLedgerTotals(ledgerEntries, selectedUnified.id) : null),
+    [selectedUnified, ledgerEntries],
+  );
+  const statusActor = useMemo(
+    () => ({ id: currentUser?.id, name: currentUser?.fullName || "Authorized User" }),
+    [currentUser],
+  );
 
   // ---------------------------------------------------------------------------
   // Win Project Status & Winning Bid Form Amount State (3 Options: WIN, LOSE, DQ)
@@ -677,12 +771,6 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
     useState<string>("RLA");
   const [otherDocs, setOtherDocs] = useState<ProjectDocAttachment[]>([]);
 
-  // Expenses State
-  const [expenses, setExpenses] = useState<ProjectExpenseItem[]>([]);
-  const [showExpenseModal, setShowExpenseModal] = useState(false);
-  const [editingExpense, setEditingExpense] =
-    useState<ProjectExpenseItem | null>(null);
-
   // Modals & PDF Previews
   const [showAddEditModal, setShowAddEditModal] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
@@ -697,6 +785,18 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
   // Re-sync Win Status & Bid Form Amount when selectedProject changes
   useEffect(() => {
     if (!tenantId || !projectScopeKey || !selectedProject) return;
+
+    if ((selectedProject as ProjectRecord).source === "DIRECT") {
+      const amt = selectedProject.approvedBudget || 0;
+      setProjectWinStatus("WIN");
+      setWinningBidData({
+        amount: amt,
+        amountFigures: amt.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
+        amountWords: numberToWords(amt),
+        source: "Direct contract amount",
+      });
+      return;
+    }
 
     const savedStatus = localStorage.getItem(
       `bidocs_project_win_status_${tenantId}_${projectScopeKey}`,
@@ -743,7 +843,11 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
       );
       setWinningBidData(bidData);
     }
-  }, [tenantId, projectScopeKey, selectedProject?.id, selectedProject?.status]);
+  }, [tenantId, projectScopeKey, selectedProject?.id, selectedProject?.status, directList]);
+
+  useEffect(() => {
+    if (isDirect && activeTabSection === "bid_docs") setActiveTabSection("general");
+  }, [isDirect, activeTabSection]);
 
   const handleConfirmWin = (status: "WIN" | "LOSE" | "DQ") => {
     setProjectWinStatus(status);
@@ -928,16 +1032,16 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
   // Master Statutory Bidding Documents Checklist definitions (Legal, Technical, Financial)
   const statutoryDocsList: StatutoryDocDefinition[] = useMemo(() => {
     const list: StatutoryDocDefinition[] = [
-      // 1. PhilGEPS Platinum Certificate of Registration
+      // 1. PhilGEPS / mGEPS Platinum Certificate of Registration
       {
         id: "PHILGEPS_PLATINUM",
-        name: "PhilGEPS Platinum Certificate of Registration (Annex A)",
+        name: "PhilGEPS / mGEPS Platinum Certificate of Registration (Annex A)",
         category: "LEGAL",
         envelope: "ENVELOPE_1",
         code: "PHILGEPS_PLATINUM",
         vaultMatchCategory: "ELIGIBILITY_CLASS_A",
         description:
-          "Mandatory Class A Platinum 2026 Certificate & Annex A Eligibility Documents",
+          "Mandatory Class A Platinum 2026 Certificate & Annex A Eligibility Documents (PhilGEPS / mGEPS)",
       },
       // 2. Statement of All Ongoing Government & Private Contracts
       {
@@ -1252,14 +1356,23 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
   const computedPackageItems = useMemo<PackageItem[]>(() => {
     if (!selectedProject) return [];
     return statutoryDocsList.map((doc) => {
-      const vaultMatch = vaultDocs.find(
-        (v) =>
-          (doc.vaultMatchCategory && v.category === doc.vaultMatchCategory) ||
-          (v.documentCode &&
-            v.documentCode.toUpperCase() === doc.code.toUpperCase()) ||
-          (v.documentName &&
-            v.documentName.toLowerCase().includes(doc.name.toLowerCase())),
-      );
+      // Corporate (LEGAL) items take this company's newest upload for their own vault slot; project documents only
+      // ever bind to a vault file tagged to THIS project (never another project's file with the same code).
+      const vaultMatch =
+        doc.category === "LEGAL"
+          ? findCorporateVaultDoc(vaultDocs, doc.name, doc.code, tenantId)
+          : vaultDocs.find(
+              (v) =>
+                isVaultDocOfProject(v, {
+                  id: selectedProject.id,
+                  title: selectedProject.title,
+                  ref: selectedProject.projectReferenceNumber || selectedProject.philgepsRefNo,
+                }) &&
+                ((v.documentCode &&
+                  v.documentCode.toUpperCase() === doc.code.toUpperCase()) ||
+                  (v.documentName &&
+                    v.documentName.toLowerCase().includes(doc.name.toLowerCase()))),
+            );
 
       return {
         id: doc.id,
@@ -1278,7 +1391,7 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
         dateAdded: new Date().toISOString().split("T")[0],
       };
     });
-  }, [statutoryDocsList, vaultDocs, selectedProject]);
+  }, [statutoryDocsList, vaultDocs, selectedProject, tenantId]);
 
   // Filtered Bid Docs List
   const filteredBidDocs = useMemo(() => {
@@ -1321,7 +1434,6 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
       (v) => {
         if (!isLegalDoc && !isDocForSelectedProject(v)) return false;
         return (
-          (doc.vaultMatchCategory && v.category === doc.vaultMatchCategory) ||
           (v.documentCode &&
             v.documentCode.toUpperCase() === doc.code.toUpperCase()) ||
           (v.documentName &&
@@ -1337,6 +1449,7 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
           {
             id: doc.id,
             documentName: doc.name,
+            code: doc.code,
             category: doc.category,
             documentNumber:
               selectedProject?.projectReferenceNumber ||
@@ -1426,7 +1539,6 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
       (v) => {
         if (!isLegalDoc && !isDocForSelectedProject(v)) return false;
         return (
-          (doc.vaultMatchCategory && v.category === doc.vaultMatchCategory) ||
           (v.documentCode &&
             v.documentCode.toUpperCase() === doc.code.toUpperCase()) ||
           (v.documentName &&
@@ -1442,6 +1554,7 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
           {
             id: doc.id,
             documentName: doc.name,
+            code: doc.code,
             category: doc.category,
             documentNumber:
               selectedProject?.projectReferenceNumber ||
@@ -1524,51 +1637,37 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
     loadProjectsFromStorage();
   }, [tenantId]);
 
-  // Load Project-Specific Documents & Expenses when project changes
+  // Slots live in projectDocStore (shared with Payment Documents). Reload when either screen, or another tab, changes them.
+  const reloadDocMetas = useCallback(() => {
+    if (!tenantId || !projectScopeKey) return;
+    const m = loadAllProjectDocMetas(tenantId, projectScopeKey);
+    setWinDocs(m.WIN_DOCS);
+    setFinalPaymentDocs(m.FINAL_PAYMENT);
+    setStatutoryDocs(m.STATUTORY);
+  }, [tenantId, projectScopeKey]);
+
+  useEffect(() => {
+    const onDocs = (e: Event) => {
+      const d = (e as CustomEvent).detail;
+      if (!d || (d.tenantId === tenantId && d.scope === projectScopeKey)) reloadDocMetas();
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (!e.key || /^bidocs_(win_docs|final_payment_docs|statutory_docs)_/.test(e.key)) reloadDocMetas();
+    };
+    window.addEventListener(PROJECT_DOCS_EVENT, onDocs);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(PROJECT_DOCS_EVENT, onDocs);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [tenantId, projectScopeKey, reloadDocMetas]);
+
+  // Load Project-Specific Documents when project changes
   useEffect(() => {
     if (!tenantId || !projectScopeKey) return;
 
-    // Load Win Docs Metadata
-    try {
-      const savedWin = localStorage.getItem(
-        `bidocs_win_docs_${tenantId}_${projectScopeKey}`,
-      );
-      if (savedWin) {
-        setWinDocs(JSON.parse(savedWin));
-      } else {
-        setWinDocs({});
-      }
-    } catch {
-      setWinDocs({});
-    }
-
-    // Load Final Payment Docs Metadata
-    try {
-      const savedFinal = localStorage.getItem(
-        `bidocs_final_payment_docs_${tenantId}_${projectScopeKey}`,
-      );
-      if (savedFinal) {
-        setFinalPaymentDocs(JSON.parse(savedFinal));
-      } else {
-        setFinalPaymentDocs({});
-      }
-    } catch {
-      setFinalPaymentDocs({});
-    }
-
-    // Load Statutory Docs Metadata
-    try {
-      const savedStatutory = localStorage.getItem(
-        `bidocs_statutory_docs_${tenantId}_${projectScopeKey}`,
-      );
-      if (savedStatutory) {
-        setStatutoryDocs(JSON.parse(savedStatutory));
-      } else {
-        setStatutoryDocs({});
-      }
-    } catch {
-      setStatutoryDocs({});
-    }
+    // Win / final-payment / statutory slots: the same store the Payment Documents tab reads and writes
+    reloadDocMetas();
 
     // Load Other Docs
     try {
@@ -1584,19 +1683,6 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
       setOtherDocs([]);
     }
 
-    // Load Expenses
-    try {
-      const savedExp = localStorage.getItem(
-        `bidocs_project_expenses_${tenantId}_${projectScopeKey}`,
-      );
-      if (savedExp) {
-        setExpenses(JSON.parse(savedExp));
-      } else {
-        setExpenses([]);
-      }
-    } catch {
-      setExpenses([]);
-    }
   }, [tenantId, projectScopeKey]);
 
   // ---------------------------------------------------------------------------
@@ -1621,59 +1707,18 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = async () => {
-      const dataUrl = reader.result as string;
-      const docKey = `proj_${category.toLowerCase()}_${tenantId}_${projectScopeKey}_${slotKey}`;
-
+    prepareUpload(file).then(async (prepared) => {
       try {
-        await savePdfData(docKey, dataUrl);
+        const meta = await saveProjectDoc(category, tenantId, projectScopeKey, slotKey, slotTitle, {
+          dataUrl: prepared.dataUrl, fileName: prepared.fileName, sizeBytes: prepared.sizeBytes,
+        });
+        if (category === "WIN_DOCS") setWinDocs(meta);
+        else setFinalPaymentDocs(meta);
       } catch (err) {
-        console.error(
-          "[ProjectProfileView] Error saving document to IndexedDB:",
-          err,
-        );
+        console.error("[ProjectProfileView] Error saving document:", err);
+        alert("Could not save the document. Browser storage may be full.");
       }
-
-      const docItem: ProjectDocAttachment = {
-        slotKey,
-        slotTitle,
-        category,
-        fileName: file.name,
-        fileSizeBytes: file.size,
-        uploadedAt: new Date().toISOString(),
-        fileDataUrl: dataUrl,
-      };
-
-      if (category === "WIN_DOCS") {
-        const updated = { ...winDocs, [slotKey]: docItem };
-        setWinDocs(updated);
-        try {
-          const cleanStorage = { ...updated };
-          Object.keys(cleanStorage).forEach((k) => {
-            cleanStorage[k] = { ...cleanStorage[k], fileDataUrl: undefined };
-          });
-          localStorage.setItem(
-            `bidocs_win_docs_${tenantId}_${projectScopeKey}`,
-            JSON.stringify(cleanStorage),
-          );
-        } catch (e) {}
-      } else {
-        const updated = { ...finalPaymentDocs, [slotKey]: docItem };
-        setFinalPaymentDocs(updated);
-        try {
-          const cleanStorage = { ...updated };
-          Object.keys(cleanStorage).forEach((k) => {
-            cleanStorage[k] = { ...cleanStorage[k], fileDataUrl: undefined };
-          });
-          localStorage.setItem(
-            `bidocs_final_payment_docs_${tenantId}_${projectScopeKey}`,
-            JSON.stringify(cleanStorage),
-          );
-        } catch (e) {}
-      }
-    };
-    reader.readAsDataURL(file);
+    }).catch(() => alert("The file could not be read."));
   };
 
   const handleSavePsdToSlotDoc = async (
@@ -1684,41 +1729,16 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
       setShowPsdModal(false);
       return;
     }
-    const slotKey = "performance_bond";
-    const slotTitle = "Performance Security: PSD / Performance Bond";
-    const category = "WIN_DOCS";
-    const docKey = `proj_${category.toLowerCase()}_${tenantId}_${projectScopeKey}_${slotKey}`;
-    try {
-      await savePdfData(docKey, dataUrl);
-    } catch (err) {
-      console.error("[ProjectProfileView] Error saving PSD to IndexedDB:", err);
-    }
     const fileName = `${(customName || "Performance_Securing_Declaration_PSD").replace(/[^a-zA-Z0-9_-]/g, "_")}.pdf`;
-    const approxBytes = Math.round((dataUrl.length * 3) / 4);
-    const docItem: ProjectDocAttachment = {
-      slotKey,
-      slotTitle,
-      category,
-      fileName,
-      fileSizeBytes: approxBytes,
-      uploadedAt: new Date().toISOString(),
-      fileDataUrl: dataUrl,
-    };
-    const updated: Record<string, ProjectDocAttachment> = {
-      ...winDocs,
-      [slotKey]: docItem,
-    };
-    setWinDocs(updated);
     try {
-      const cleanStorage: Record<string, ProjectDocAttachment> = { ...updated };
-      Object.keys(cleanStorage).forEach((k) => {
-        cleanStorage[k] = { ...cleanStorage[k], fileDataUrl: undefined };
-      });
-      localStorage.setItem(
-        `bidocs_win_docs_${tenantId}_${projectScopeKey}`,
-        JSON.stringify(cleanStorage),
+      setWinDocs(
+        await saveProjectDoc("WIN_DOCS", tenantId, projectScopeKey, "performance_bond", "Performance Security: PSD / Performance Bond", {
+          dataUrl, fileName, sizeBytes: Math.round((dataUrl.length * 3) / 4),
+        }),
       );
-    } catch (e) {}
+    } catch (err) {
+      console.error("[ProjectProfileView] Error saving PSD:", err);
+    }
     setShowPsdModal(false);
   };
 
@@ -1728,13 +1748,8 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
     category: "WIN_DOCS" | "FINAL_PAYMENT",
     docMeta?: ProjectDocAttachment,
   ) => {
-    let dataUrl = docMeta?.fileDataUrl;
-    if (!dataUrl) {
-      const docKey = `proj_${category.toLowerCase()}_${tenantId}_${projectScopeKey}_${slotKey}`;
-      try {
-        dataUrl = await loadPdfData(docKey);
-      } catch (e) {}
-    }
+    const dataUrl =
+      docMeta?.fileDataUrl || (await loadProjectDocBlob(category, tenantId, projectScopeKey, slotKey));
 
     if (dataUrl) {
       setPreviewPdfModal({
@@ -1754,28 +1769,9 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
     if (!confirm(`Are you sure you want to remove this attached document?`))
       return;
 
-    const docKey = `proj_${category.toLowerCase()}_${tenantId}_${projectScopeKey}_${slotKey}`;
-    try {
-      await deletePdfData(docKey);
-    } catch (e) {}
-
-    if (category === "WIN_DOCS") {
-      const updated = { ...winDocs };
-      delete updated[slotKey];
-      setWinDocs(updated);
-      localStorage.setItem(
-        `bidocs_win_docs_${tenantId}_${projectScopeKey}`,
-        JSON.stringify(updated),
-      );
-    } else {
-      const updated = { ...finalPaymentDocs };
-      delete updated[slotKey];
-      setFinalPaymentDocs(updated);
-      localStorage.setItem(
-        `bidocs_final_payment_docs_${tenantId}_${projectScopeKey}`,
-        JSON.stringify(updated),
-      );
-    }
+    const meta = await deleteProjectDoc(category, tenantId, projectScopeKey, slotKey);
+    if (category === "WIN_DOCS") setWinDocs(meta);
+    else setFinalPaymentDocs(meta);
   };
 
   // ---------------------------------------------------------------------------
@@ -1788,37 +1784,20 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
   ) => {
     if (!fileDataUrl) return;
 
-    const docKey = `proj_statutory_${tenantId}_${projectScopeKey}_${slotKey}`;
+    // same call, same slot key and same title as the Payment Documents tab
+    const title = STATUTORY_DOCUMENT_SLOTS.find((x) => x.key === slotKey)?.name || customName || slotKey.toUpperCase();
     try {
-      await savePdfData(docKey, fileDataUrl);
-    } catch (err) {
-      console.error("[Statutory] Error saving to IndexedDB:", err);
-    }
-
-    const docItem: ProjectDocAttachment = {
-      slotKey,
-      slotTitle: customName || slotKey.toUpperCase(),
-      category: "STATUTORY",
-      fileName: `${(customName || slotKey).toLowerCase().replace(/[^a-z0-9]/g, "_")}.pdf`,
-      fileSizeBytes: fileDataUrl.length
-        ? Math.round((fileDataUrl.length * 3) / 4)
-        : 1024,
-      uploadedAt: new Date().toISOString(),
-      fileDataUrl,
-    };
-
-    const updated = { ...statutoryDocs, [slotKey]: docItem };
-    setStatutoryDocs(updated);
-    try {
-      const cleanStorage = { ...updated };
-      Object.keys(cleanStorage).forEach((k) => {
-        cleanStorage[k] = { ...cleanStorage[k], fileDataUrl: undefined };
-      });
-      localStorage.setItem(
-        `bidocs_statutory_docs_${tenantId}_${projectScopeKey}`,
-        JSON.stringify(cleanStorage),
+      setStatutoryDocs(
+        await saveProjectDoc("STATUTORY", tenantId, projectScopeKey, slotKey, title, {
+          dataUrl: fileDataUrl,
+          fileName: `${(customName || slotKey).toLowerCase().replace(/[^a-z0-9]/g, "_")}.pdf`,
+          sizeBytes: Math.round((fileDataUrl.length * 3) / 4),
+        }),
       );
-    } catch (e) {}
+    } catch (err) {
+      console.error("[Statutory] Error saving:", err);
+      alert("Could not save the document. Browser storage may be full.");
+    }
   };
 
   const handlePreviewStatutoryDoc = async (
@@ -1826,13 +1805,8 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
     slotTitle: string,
   ) => {
     const docMeta = statutoryDocs[slotKey];
-    let dataUrl = docMeta?.fileDataUrl;
-    if (!dataUrl) {
-      const docKey = `proj_statutory_${tenantId}_${projectScopeKey}_${slotKey}`;
-      try {
-        dataUrl = await loadPdfData(docKey);
-      } catch (e) {}
-    }
+    const dataUrl =
+      docMeta?.fileDataUrl || (await loadProjectDocBlob("STATUTORY", tenantId, projectScopeKey, slotKey));
 
     if (dataUrl) {
       setPreviewPdfModal({
@@ -1853,20 +1827,7 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
   ) => {
     if (!confirm(`Are you sure you want to clear/delete ${slotTitle}?`)) return;
 
-    const docKey = `proj_statutory_${tenantId}_${projectScopeKey}_${slotKey}`;
-    try {
-      await deletePdfData(docKey);
-    } catch (e) {}
-
-    const updated = { ...statutoryDocs };
-    delete updated[slotKey];
-    setStatutoryDocs(updated);
-    try {
-      localStorage.setItem(
-        `bidocs_statutory_docs_${tenantId}_${projectScopeKey}`,
-        JSON.stringify(updated),
-      );
-    } catch (e) {}
+    setStatutoryDocs(await deleteProjectDoc("STATUTORY", tenantId, projectScopeKey, slotKey));
   };
 
   // ---------------------------------------------------------------------------
@@ -1878,9 +1839,8 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = async () => {
-      const dataUrl = reader.result as string;
+    prepareUpload(file).then(async (prepared) => {
+      const dataUrl = prepared.dataUrl;
       const slotId = "other_" + Date.now();
       const docKey = `proj_other_${tenantId}_${projectScopeKey}_${slotId}`;
 
@@ -1892,8 +1852,8 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
         slotKey: slotId,
         slotTitle: newOtherDocTitle.trim(),
         category: "OTHER",
-        fileName: file.name,
-        fileSizeBytes: file.size,
+        fileName: prepared.fileName,
+        fileSizeBytes: prepared.sizeBytes,
         uploadedAt: new Date().toISOString(),
         fileDataUrl: dataUrl,
       };
@@ -1913,270 +1873,8 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
 
       setShowNewOtherDocModal(false);
       setNewOtherDocTitle("");
-    };
-    reader.readAsDataURL(file);
+    }).catch(() => alert("The file could not be read."));
   };
-
-  // ---------------------------------------------------------------------------
-  // Expenses Handlers & Receipt Attachment Management
-  // ---------------------------------------------------------------------------
-  const [expenseFormDate, setExpenseFormDate] = useState(
-    new Date().toISOString().substring(0, 10),
-  );
-  const [expenseFormCategory, setExpenseFormCategory] = useState(
-    EXPENSE_CATEGORIES[0],
-  );
-  const [expenseFormDesc, setExpenseFormDesc] = useState("");
-  const [expenseFormAmount, setExpenseFormAmount] = useState("");
-  const [expenseFormOr, setExpenseFormOr] = useState("");
-  const [expenseFormPaidBy, setExpenseFormPaidBy] = useState(
-    currentTenant?.authorizedSignatory?.name || "",
-  );
-  const [expenseFormReceiptName, setExpenseFormReceiptName] = useState("");
-  const [expenseFormReceiptType, setExpenseFormReceiptType] = useState("");
-  const [expenseFormReceiptSize, setExpenseFormReceiptSize] = useState<
-    number | undefined
-  >(undefined);
-  const [expenseFormReceiptDataUrl, setExpenseFormReceiptDataUrl] =
-    useState("");
-
-  const handleOpenNewExpenseModal = () => {
-    setEditingExpense(null);
-    setExpenseFormDate(new Date().toISOString().substring(0, 10));
-    setExpenseFormCategory(EXPENSE_CATEGORIES[0]);
-    setExpenseFormDesc("");
-    setExpenseFormAmount("");
-    setExpenseFormOr("");
-    setExpenseFormPaidBy(currentTenant?.authorizedSignatory?.name || "");
-    setExpenseFormReceiptName("");
-    setExpenseFormReceiptType("");
-    setExpenseFormReceiptSize(undefined);
-    setExpenseFormReceiptDataUrl("");
-    setShowExpenseModal(true);
-  };
-
-  const handleOpenEditExpenseModal = async (exp: ProjectExpenseItem) => {
-    setEditingExpense(exp);
-    setExpenseFormDate(exp.date);
-    setExpenseFormCategory(exp.category);
-    setExpenseFormDesc(exp.description);
-    setExpenseFormAmount(formatPhpCurrency(exp.amount).replace("₱", "").trim());
-    setExpenseFormOr(exp.orNumber === "N/A" ? "" : exp.orNumber);
-    setExpenseFormPaidBy(exp.paidBy);
-    setExpenseFormReceiptName(exp.receiptFileName || "");
-    setExpenseFormReceiptType(exp.receiptFileType || "");
-    setExpenseFormReceiptSize(exp.receiptFileSizeBytes);
-
-    let dataUrl = exp.receiptDataUrl || "";
-    if (!dataUrl && exp.receiptFileName) {
-      try {
-        dataUrl =
-          (await loadPdfData(
-            `proj_exp_rcpt_${tenantId}_${projectScopeKey}_${exp.id}`,
-          )) || "";
-      } catch (e) {}
-    }
-    setExpenseFormReceiptDataUrl(dataUrl);
-    setShowExpenseModal(true);
-  };
-
-  const handleExpenseReceiptFileChange = (file: File) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = reader.result as string;
-      setExpenseFormReceiptName(file.name);
-      setExpenseFormReceiptType(
-        file.type ||
-          (file.name.toLowerCase().endsWith(".pdf")
-            ? "application/pdf"
-            : "image/jpeg"),
-      );
-      setExpenseFormReceiptSize(file.size);
-      setExpenseFormReceiptDataUrl(dataUrl);
-    };
-    reader.readAsDataURL(file);
-  };
-
-  const handleRemoveReceiptInModal = () => {
-    setExpenseFormReceiptName("");
-    setExpenseFormReceiptType("");
-    setExpenseFormReceiptSize(undefined);
-    setExpenseFormReceiptDataUrl("");
-  };
-
-  const handleDirectUploadReceipt = async (expenseId: string, file: File) => {
-    const reader = new FileReader();
-    reader.onload = async () => {
-      const dataUrl = reader.result as string;
-      const rcptKey = `proj_exp_rcpt_${tenantId}_${projectScopeKey}_${expenseId}`;
-      try {
-        await savePdfData(rcptKey, dataUrl);
-      } catch (err) {
-        console.error("Error saving receipt binary to IndexedDB:", err);
-      }
-
-      const updated = expenses.map((exp) => {
-        if (exp.id === expenseId) {
-          return {
-            ...exp,
-            receiptFileName: file.name,
-            receiptFileType:
-              file.type ||
-              (file.name.toLowerCase().endsWith(".pdf")
-                ? "application/pdf"
-                : "image/jpeg"),
-            receiptFileSizeBytes: file.size,
-            receiptUploadedAt: new Date().toISOString(),
-            receiptDataUrl: dataUrl,
-          };
-        }
-        return exp;
-      });
-
-      setExpenses(updated);
-      try {
-        const cleanStorage = updated.map((e) => ({
-          ...e,
-          receiptDataUrl: undefined,
-        }));
-        localStorage.setItem(
-          `bidocs_project_expenses_${tenantId}_${projectScopeKey}`,
-          JSON.stringify(cleanStorage),
-        );
-      } catch (e) {}
-    };
-    reader.readAsDataURL(file);
-  };
-
-  const handleViewExpenseReceipt = async (exp: ProjectExpenseItem) => {
-    let dataUrl = exp.receiptDataUrl;
-    if (!dataUrl && exp.receiptFileName) {
-      const rcptKey = `proj_exp_rcpt_${tenantId}_${projectScopeKey}_${exp.id}`;
-      try {
-        dataUrl = (await loadPdfData(rcptKey)) || undefined;
-      } catch (e) {}
-    }
-
-    if (dataUrl) {
-      setPreviewPdfModal({
-        title: `Official Receipt / Proof of Payment — ${exp.description}`,
-        fileName:
-          exp.receiptFileName || `Receipt-${exp.orNumber || exp.id}.pdf`,
-        dataUrl,
-      });
-    } else {
-      alert("Receipt attachment could not be loaded.");
-    }
-  };
-
-  const handleSaveExpense = async () => {
-    const amt = parsePhpCurrency(expenseFormAmount);
-    if (!expenseFormDesc.trim()) {
-      alert("Please enter an expense description.");
-      return;
-    }
-    if (amt <= 0) {
-      alert("Please enter a valid expense amount.");
-      return;
-    }
-
-    const expId = editingExpense ? editingExpense.id : "exp_" + Date.now();
-
-    if (expenseFormReceiptDataUrl) {
-      const rcptKey = `proj_exp_rcpt_${tenantId}_${projectScopeKey}_${expId}`;
-      try {
-        await savePdfData(rcptKey, expenseFormReceiptDataUrl);
-      } catch (err) {
-        console.error("Error saving receipt binary:", err);
-      }
-    } else if (
-      editingExpense &&
-      !expenseFormReceiptName &&
-      editingExpense.receiptFileName
-    ) {
-      const rcptKey = `proj_exp_rcpt_${tenantId}_${projectScopeKey}_${expId}`;
-      try {
-        await deletePdfData(rcptKey);
-      } catch (e) {}
-    }
-
-    const item: ProjectExpenseItem = {
-      id: expId,
-      date: expenseFormDate,
-      category: expenseFormCategory,
-      description: expenseFormDesc.trim(),
-      amount: amt,
-      orNumber: expenseFormOr.trim() || "N/A",
-      paidBy: expenseFormPaidBy.trim() || "Finance / Project Custodian",
-      receiptFileName: expenseFormReceiptName || undefined,
-      receiptFileType: expenseFormReceiptType || undefined,
-      receiptFileSizeBytes: expenseFormReceiptSize || undefined,
-      receiptUploadedAt: expenseFormReceiptName
-        ? editingExpense?.receiptUploadedAt || new Date().toISOString()
-        : undefined,
-      receiptDataUrl: expenseFormReceiptDataUrl || undefined,
-    };
-
-    let updated: ProjectExpenseItem[] = [];
-    if (editingExpense) {
-      updated = expenses.map((e) => (e.id === item.id ? item : e));
-    } else {
-      updated = [item, ...expenses];
-    }
-
-    setExpenses(updated);
-    try {
-      const cleanStorage = updated.map((e) => ({
-        ...e,
-        receiptDataUrl: undefined,
-      }));
-      localStorage.setItem(
-        `bidocs_project_expenses_${tenantId}_${projectScopeKey}`,
-        JSON.stringify(cleanStorage),
-      );
-    } catch (e) {}
-
-    setShowExpenseModal(false);
-  };
-
-  const handleDeleteExpense = async (id: string) => {
-    if (confirm("Delete this expense record and its attached receipt?")) {
-      const rcptKey = `proj_exp_rcpt_${tenantId}_${projectScopeKey}_${id}`;
-      try {
-        await deletePdfData(rcptKey);
-      } catch (e) {}
-      const updated = expenses.filter((e) => e.id !== id);
-      setExpenses(updated);
-      try {
-        const cleanStorage = updated.map((e) => ({
-          ...e,
-          receiptDataUrl: undefined,
-        }));
-        localStorage.setItem(
-          `bidocs_project_expenses_${tenantId}_${projectScopeKey}`,
-          JSON.stringify(cleanStorage),
-        );
-      } catch (e) {}
-    }
-  };
-
-  const totalProjectExpenses = useMemo(() => {
-    return expenses.reduce((acc, curr) => acc + curr.amount, 0);
-  }, [expenses]);
-
-  const expenseAbcPercentage = useMemo(() => {
-    if (
-      !selectedProject ||
-      !selectedProject.approvedBudget ||
-      selectedProject.approvedBudget === 0
-    )
-      return 0;
-    return (totalProjectExpenses / selectedProject.approvedBudget) * 100;
-  }, [totalProjectExpenses, selectedProject]);
-
-  const expensesWithReceiptsCount = useMemo(() => {
-    return expenses.filter((e) => !!e.receiptFileName).length;
-  }, [expenses]);
 
   // ---------------------------------------------------------------------------
   // Project Edit / Add Handlers
@@ -2282,7 +1980,7 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
       return;
     }
     if (!formPhilgepsRefNo.trim()) {
-      alert("Please enter a PhilGEPS Reference Number.");
+      alert("Please enter a PhilGEPS / mGEPS Reference Number.");
       return;
     }
 
@@ -2385,6 +2083,19 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
   };
 
   const handleDeleteProject = (proj: PhilGEPSOpportunity) => {
+    if ((proj as ProjectRecord).source === "DIRECT") {
+      if (
+        confirm(
+          `Delete direct project "${proj.title}" (${proj.philgepsRefNo})? Its ledger entries are kept (void them in Income & Expenses if needed).`,
+        )
+      ) {
+        deleteDirectProject(tenantId, proj.id);
+        purgeProjectData(tenantId, { id: proj.id, refs: [proj.philgepsRefNo] }).catch(() => {});
+        setDirectList(listDirectProjects(tenantId));
+        setSelectedProjectId("");
+      }
+      return;
+    }
     if (
       confirm(
         `Are you sure you want to delete Project Status: "${proj.title}" (${proj.philgepsRefNo})?`,
@@ -2398,6 +2109,11 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
         );
         invalidateOpportunityProjectsCache();
       } catch (e) {}
+      // Remove the project's saved files too (unless another entry still uses the same reference number)
+      const delRefs = [proj.projectReferenceNumber, proj.philgepsRefNo].filter(Boolean) as string[];
+      if (!filtered.some((p) => delRefs.includes(p.projectReferenceNumber) || delRefs.includes(p.philgepsRefNo))) {
+        purgeProjectData(tenantId, { id: proj.id, refs: delRefs }).catch(() => {});
+      }
       setProjects(filtered);
       if (filtered.length > 0) {
         setSelectedProjectId(filtered[0].id);
@@ -2408,12 +2124,14 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
   };
 
   const handleSetActiveWorkspaceProject = (proj: PhilGEPSOpportunity) => {
-    const activeRef = proj.projectReferenceNumber || proj.philgepsRefNo;
+    const activeRef =
+      proj.philgepsRefNo || proj.projectReferenceNumber || proj.id;
     const activeData = {
+      id: proj.id,
       refNo: activeRef,
       title: proj.title,
       procuringEntity: proj.procuringEntity,
-      solicitationNo: proj.solicitationNumber,
+      solicitationNo: proj.solicitationNumber || "N/A",
       abc: proj.approvedBudget ? String(proj.approvedBudget) : "0",
       category: proj.procurementType,
       dateTimeSubmitted:
@@ -2430,43 +2148,15 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
         activeRef,
       );
       setActiveWorkspaceRef(activeRef);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("bidocs:active_project_changed", {
+            detail: { tenantId, activeRef, project: activeData },
+          }),
+        );
+      }
     } catch (e) {}
   };
-
-  const filteredProjects = useMemo(() => {
-    return mergedProjects.filter((p) => {
-      const matchSearch =
-        searchQuery === "" ||
-        p.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        p.philgepsRefNo.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        p.procuringEntity.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        (p.location &&
-          p.location.toLowerCase().includes(searchQuery.toLowerCase()));
-
-      const matchCat =
-        selectedCategory === "ALL" ||
-        p.procurementType
-          .toUpperCase()
-          .includes(selectedCategory.toUpperCase());
-
-      return matchSearch && matchCat;
-    });
-  }, [mergedProjects, searchQuery, selectedCategory]);
-
-  const metrics = useMemo(() => {
-    const totalCount = mergedProjects.length;
-    const totalAbc = mergedProjects.reduce(
-      (acc, p) => acc + (p.approvedBudget || 0),
-      0,
-    );
-    const goodsCount = mergedProjects.filter((p) =>
-      (p.procurementType || "").toUpperCase().includes("GOOD"),
-    ).length;
-    const infraCount = mergedProjects.filter((p) =>
-      (p.procurementType || "").toUpperCase().includes("INFRA"),
-    ).length;
-    return { totalCount, totalAbc, goodsCount, infraCount };
-  }, [mergedProjects]);
 
   const financialDetails = useMemo(() => {
     if (!selectedProject) return null;
@@ -2494,19 +2184,19 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-800/80 pb-5">
         <div>
           <div className="flex items-center gap-2.5">
-            <div className="p-2 bg-linear-to-br from-blue-600/30 to-indigo-600/20 text-blue-400 rounded-xl border border-blue-500/30 shadow-lg shadow-blue-500/10">
+            <div className="p-2 shrink-0 bg-linear-to-br from-blue-600/30 to-indigo-600/20 text-blue-400 rounded-xl border border-blue-500/30 shadow-lg shadow-blue-500/10">
               <Briefcase className="w-6 h-6" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                 <h1 className="text-xl sm:text-2xl font-black text-white tracking-tight">
                   Project Status
                 </h1>
                 <CyberBadge label="Procurement Registry" variant="blue" />
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
-                Centralized Bidding Specifications, Win DOCs, Final Payments,
-                Expenses Tracker & Merged Bid Docs
+                Every project, bid or direct: status, Win DOCs, Final Payments,
+                Expenses (from Income & Expenses) & Statutory Documents
               </p>
             </div>
           </div>
@@ -2523,6 +2213,15 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
           </button>
 
           <button
+            onClick={() => setDirectModal({})}
+            className="px-3.5 py-2 bg-linear-to-r from-fuchsia-700 to-violet-700 hover:from-fuchsia-600 hover:to-violet-600 text-white rounded-xl text-xs font-bold flex items-center gap-2 transition shadow-lg shadow-fuchsia-700/20 border border-fuchsia-400/30 cursor-pointer"
+            title="A project you did not bid for: awarded to you directly after negotiation"
+          >
+            <Plus className="w-4 h-4" />
+            <span>New Direct Project</span>
+          </button>
+
+          <button
             onClick={() => setActiveTab("opportunities")}
             className="px-3 py-2 bg-slate-900/80 hover:bg-slate-800 text-slate-300 hover:text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 transition border border-slate-700/80 cursor-pointer"
             title="Import from Opportunity Finder"
@@ -2536,72 +2235,72 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
       {/* ═══════════════════════════════════════════════════════════════════ */}
       {/* 2. PIPELINE METRICS SUMMARY TILES                                   */}
       {/* ═══════════════════════════════════════════════════════════════════ */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
+      <div className="grid grid-cols-2 xl:grid-cols-4 gap-3.5">
         <SpotlightCard className="p-4 bg-slate-900/60 border border-slate-800/80 rounded-2xl relative overflow-hidden">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider font-mono">
               Total Projects
             </span>
-            <div className="p-1.5 bg-blue-500/10 text-blue-400 rounded-lg">
+            <div className="p-1.5 shrink-0 bg-blue-500/10 text-blue-400 rounded-lg">
               <Layers className="w-4 h-4" />
             </div>
           </div>
-          <p className="text-2xl font-black text-white mt-1">
-            {metrics.totalCount}
+          <p className="text-xl sm:text-2xl font-black text-white mt-1">
+            {counts.total}
           </p>
           <p className="text-[10px] text-slate-500 font-mono mt-0.5">
-            Active Project Statuses
+            {counts.bid} bid · {counts.direct} direct
           </p>
         </SpotlightCard>
 
         <SpotlightCard className="p-4 bg-slate-900/60 border border-slate-800/80 rounded-2xl relative overflow-hidden">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider font-mono">
-              Total ABC Pipeline
+              Contract Value (Won)
             </span>
-            <div className="p-1.5 bg-emerald-500/10 text-emerald-400 rounded-lg">
+            <div className="p-1.5 shrink-0 bg-emerald-500/10 text-emerald-400 rounded-lg">
               <DollarSign className="w-4 h-4" />
             </div>
           </div>
-          <p className="text-2xl font-black text-emerald-400 mt-1">
-            {formatPhpCurrency(metrics.totalAbc)}
+          <p className="text-base sm:text-xl xl:text-2xl font-black tracking-tight text-emerald-400 mt-1">
+            {formatPhpCurrency(counts.wonValue)}
           </p>
           <p className="text-[10px] text-slate-500 font-mono mt-0.5">
-            Cumulative Budget Value
+            Awarded, ongoing and done
           </p>
         </SpotlightCard>
 
         <SpotlightCard className="p-4 bg-slate-900/60 border border-slate-800/80 rounded-2xl relative overflow-hidden">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider font-mono">
-              Goods & Supply
+              Awarded / Ongoing
             </span>
-            <div className="p-1.5 bg-cyan-500/10 text-cyan-400 rounded-lg">
+            <div className="p-1.5 shrink-0 bg-cyan-500/10 text-cyan-400 rounded-lg">
               <Box className="w-4 h-4" />
             </div>
           </div>
-          <p className="text-2xl font-black text-cyan-300 mt-1">
-            {metrics.goodsCount}
+          <p className="text-xl sm:text-2xl font-black text-cyan-300 mt-1">
+            {counts.byStage.AWARDED + counts.byStage.ONGOING}
           </p>
           <p className="text-[10px] text-slate-500 font-mono mt-0.5">
-            Goods Opportunities
+            Work in progress
           </p>
         </SpotlightCard>
 
         <SpotlightCard className="p-4 bg-slate-900/60 border border-slate-800/80 rounded-2xl relative overflow-hidden">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider font-mono">
-              Infrastructure
+              Completed / Closed
             </span>
-            <div className="p-1.5 bg-amber-500/10 text-amber-400 rounded-lg">
+            <div className="p-1.5 shrink-0 bg-amber-500/10 text-amber-400 rounded-lg">
               <Building2 className="w-4 h-4" />
             </div>
           </div>
-          <p className="text-2xl font-black text-amber-300 mt-1">
-            {metrics.infraCount}
+          <p className="text-xl sm:text-2xl font-black text-amber-300 mt-1">
+            {counts.byStage.COMPLETED + counts.byStage.CLOSED}
           </p>
           <p className="text-[10px] text-slate-500 font-mono mt-0.5">
-            Civil Works & Contracts
+            Finished contracts
           </p>
         </SpotlightCard>
       </div>
@@ -2618,7 +2317,7 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
-                placeholder="Search projects, ref #, BAC..."
+                placeholder="Search title, ref #, client, location..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 className="w-full bg-slate-950/80 border border-slate-700/70 rounded-xl pl-9 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-blue-500 transition"
@@ -2632,6 +2331,38 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
                 </button>
               )}
             </div>
+
+            {/* Kind (bid / direct) and status filters */}
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-1 text-[11px] font-semibold" role="group" aria-label="Project kind">
+              {([["ALL", `All (${counts.total})`], ["BID", `Bid (${counts.bid})`], ["DIRECT", `Direct (${counts.direct})`]] as const).map(([k, label]) => (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => setKindFilter(k)}
+                  aria-pressed={kindFilter === k}
+                  className={`px-2.5 py-1 rounded-lg transition shrink-0 cursor-pointer ${
+                    kindFilter === k
+                      ? "bg-fuchsia-700 text-white font-bold shadow-sm"
+                      : "bg-slate-950/60 text-slate-400 hover:text-slate-200 border border-slate-800"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <select
+              value={stageFilter}
+              onChange={(e) => setStageFilter(e.target.value as "ALL" | ProjectStage)}
+              aria-label="Filter by status"
+              className="w-full bg-slate-950/80 border border-slate-700/70 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500"
+            >
+              <option value="ALL">All statuses</option>
+              {STAGE_ORDER.map((st) => (
+                <option key={st} value={st}>
+                  {STAGE_LABEL[st]} ({counts.byStage[st]})
+                </option>
+              ))}
+            </select>
 
             {/* Category Filter Pills */}
             <div className="flex items-center gap-1.5 overflow-x-auto pb-1 text-[11px] font-semibold">
@@ -2652,35 +2383,56 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
 
             {/* Project List Items */}
             <div className="space-y-2.5 max-h-150 overflow-y-auto pr-1">
-              {filteredProjects.length === 0 ? (
+              {filteredUnified.length === 0 ? (
                 <div className="p-6 text-center bg-slate-950/60 rounded-xl border border-dashed border-slate-800 space-y-3">
                   <FolderOpen className="w-8 h-8 text-slate-600 mx-auto" />
                   <p className="text-xs font-bold text-slate-300">
-                    No Merged Projects Yet
+                    {unifiedVisible.length === 0 ? "No Projects Yet" : "No projects match these filters"}
                   </p>
                   <p className="text-[11px] text-slate-500 leading-tight">
-                    Projects only appear in Project Status after their bidding
-                    documents package has been merged & completed in Bid Package
-                    Builder.
+                    Bid projects appear after their bidding documents are merged in Bid Package Builder. Projects you did not bid for
+                    (direct / negotiated) can be added any time.
                   </p>
-                  <button
-                    onClick={() => setActiveTab("bids")}
-                    className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-bold transition inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
-                  >
-                    <FolderKanban className="w-3.5 h-3.5" />
-                    <span>Open Bid Builder</span>
-                  </button>
+                  <div className="flex items-center justify-center gap-2 flex-wrap">
+                    <button
+                      onClick={() => setDirectModal({})}
+                      className="px-3 py-1.5 bg-fuchsia-700 hover:bg-fuchsia-600 text-white rounded-lg text-xs font-bold transition inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>New Direct Project</span>
+                    </button>
+                    <button
+                      onClick={() => setActiveTab("bids")}
+                      className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-bold transition inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
+                    >
+                      <FolderKanban className="w-3.5 h-3.5" />
+                      <span>Open Bid Builder</span>
+                    </button>
+                  </div>
                 </div>
               ) : (
-                filteredProjects.map((proj) => {
-                  const isSelected = selectedProjectId === proj.id;
-                  const isWorkspaceActive =
-                    proj.projectReferenceNumber === activeWorkspaceRef ||
-                    proj.philgepsRefNo === activeWorkspaceRef;
+                filteredUnified.map((proj) => {
+                  const isSelected = selectedProject?.id === proj.id;
+                  const isWorkspaceActive = proj.refNo === activeWorkspaceRef;
+                  const money = moneyById.get(proj.id);
+                  const contractCents = Math.round(proj.contractAmount * 100);
+                  const collectedPct =
+                    money && contractCents > 0 ? Math.min(100, Math.round((money.incomeCents / contractCents) * 100)) : 0;
+                  const bidding = proj.stage === "BIDDING";
+                  const docs = bidding ? computeProjectBidDocsProgress(tenantId, proj.raw) : null;
+                  const pct = docs ? docs.percentage : collectedPct;
+                  const dateText = proj.ntpDate
+                    ? `NTP ${proj.ntpDate}`
+                    : proj.awardDate
+                      ? `Awarded ${proj.awardDate}`
+                      : proj.deadline
+                        ? `Due ${proj.deadline}`
+                        : "No date yet";
 
                   return (
                     <div
                       key={proj.id}
+                      data-testid="project-card"
                       onClick={() => setSelectedProjectId(proj.id)}
                       className={`p-3.5 rounded-xl border transition cursor-pointer text-left relative group ${
                         isSelected
@@ -2690,39 +2442,45 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
                     >
                       <div className="flex items-start justify-between gap-2">
                         <span className="text-[10px] font-mono font-bold text-blue-400 bg-blue-950/80 px-2 py-0.5 rounded border border-blue-800/50 truncate max-w-42.5">
-                          {proj.philgepsRefNo || "NO REF"}
+                          {proj.refNo || "NO REF"}
                         </span>
-
-                        <div className="flex items-center gap-1.5 shrink-0">
+                        <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
                           {isWorkspaceActive && (
                             <span className="text-[9px] font-bold bg-emerald-950 text-emerald-300 px-1.5 py-0.5 rounded border border-emerald-700/50 flex items-center gap-1 font-mono">
                               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                               ACTIVE
                             </span>
                           )}
-                          <span className="text-[9px] font-bold bg-slate-800 text-slate-300 px-1.5 py-0.5 rounded uppercase font-mono">
-                            {proj.procurementType?.substring(0, 5) || "GOODS"}
-                          </span>
+                          <SourceBadge source={proj.source} />
+                          <StageBadge stage={proj.stage} />
                         </div>
                       </div>
 
-                      <h4 className="text-xs font-bold text-white mt-2 line-clamp-2 leading-snug">
-                        {proj.title}
-                      </h4>
+                      <h4 className="text-xs font-bold text-white mt-2 line-clamp-2 leading-snug">{proj.title}</h4>
 
                       <div className="text-[11px] text-slate-400 mt-2 space-y-0.5 font-sans">
-                        <p className="truncate text-slate-300 font-medium">
-                          {proj.procuringEntity || "Procuring Entity"}
-                        </p>
+                        <p className="truncate text-slate-300 font-medium">{proj.client || "Client"}</p>
                         <div className="flex items-center justify-between pt-1 border-t border-slate-800/60 mt-1.5 text-[11px]">
-                          <span className="font-mono font-bold text-emerald-400">
-                            {formatPhpCurrency(proj.approvedBudget || 0)}
+                          <span className="font-mono font-bold text-emerald-400">{formatPhpCurrency(proj.contractAmount)}</span>
+                          <span className="text-[10px] text-slate-500 font-mono">{dateText}</span>
+                        </div>
+                      </div>
+
+                      <div className="mt-2.5 pt-2 border-t border-slate-800/60">
+                        <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 mb-1">
+                          <span className="flex items-center gap-1">
+                            <FileStack className={`w-3 h-3 ${pct >= 100 ? "text-emerald-400" : pct > 0 ? "text-blue-400" : "text-slate-500"}`} />
+                            <span>{bidding ? "Bid Docs" : "Collected"}</span>
                           </span>
-                          <span className="text-[10px] text-slate-500 font-mono">
-                            {proj.submissionDeadline
-                              ? `Due: ${proj.submissionDeadline.substring(0, 10)}`
-                              : "No Deadline"}
+                          <span className={pct >= 100 ? "text-emerald-400 font-bold" : pct > 0 ? "text-blue-400 font-bold" : "text-slate-500"}>
+                            {pct}%
                           </span>
+                        </div>
+                        <div className="w-full bg-slate-900 h-1.5 rounded-full overflow-hidden border border-slate-800">
+                          <div
+                            className={`h-full rounded-full transition-all duration-300 ${pct >= 100 ? "bg-emerald-500" : pct > 0 ? "bg-blue-500" : "bg-slate-700"}`}
+                            style={{ width: `${pct > 0 ? Math.max(8, pct) : 0}%` }}
+                          />
                         </div>
                       </div>
                     </div>
@@ -2735,7 +2493,12 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
 
         {/* RIGHT COLUMN: DETAILED PROJECT PROFILE INSPECTOR (8 COLS) */}
         <div className="lg:col-span-8 space-y-5">
-          {selectedProject ? (
+          {selectedProject ? (() => {
+            const selectedProgress = computeProjectBidDocsProgress(
+              tenantId,
+              selectedProject,
+            );
+            return (
             <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-6 shadow-2xl backdrop-blur-md relative overflow-hidden">
               <BorderBeam size={250} duration={12} delay={9} />
 
@@ -2746,14 +2509,18 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
                     <span className="px-2.5 py-0.5 bg-blue-950 text-blue-300 text-xs font-mono font-bold rounded-lg border border-blue-700/60 shadow-xs">
                       {selectedProject.philgepsRefNo}
                     </span>
+                    <SourceBadge source={isDirect ? "DIRECT" : "BID"} />
+                    {selectedUnified && <StageBadge stage={selectedUnified.stage} />}
                     <span className="px-2 py-0.5 bg-purple-950 text-purple-300 text-[11px] font-mono font-bold rounded-lg border border-purple-700/60">
                       {selectedProject.procurementType}
                     </span>
-                    <span className="px-2 py-0.5 bg-amber-950 text-amber-300 text-[11px] font-mono font-bold rounded-lg border border-amber-700/60">
-                      {selectedProject.legalRegime === "RA_12009_NGPA"
-                        ? "RA 12009 (NGPA)"
-                        : "RA 9184 Standard"}
-                    </span>
+                    {!isDirect && (
+                      <span className="px-2 py-0.5 bg-amber-950 text-amber-300 text-[11px] font-mono font-bold rounded-lg border border-amber-700/60">
+                        {selectedProject.legalRegime === "RA_12009_NGPA"
+                          ? "RA 12009 (NGPA)"
+                          : "RA 9184 Standard"}
+                      </span>
+                    )}
                   </div>
 
                   <h2 className="text-lg sm:text-xl font-bold text-white leading-snug">
@@ -2775,6 +2542,30 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
 
                 {/* Quick Action Buttons */}
                 <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                  {!isDirect && (
+                  <button
+                    onClick={() => {
+                      handleSetActiveWorkspaceProject(selectedProject);
+                      setActiveTab("vault");
+                    }}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 border cursor-pointer ${
+                      selectedProgress.percentage > 0
+                        ? "bg-blue-600 text-white hover:bg-blue-500 border-blue-500 shadow-md shadow-blue-600/30"
+                        : "bg-blue-950/80 hover:bg-blue-900 text-blue-300 border-blue-700/60"
+                    }`}
+                    title="Lock project and open Document Vault to manage all statutory bidding docs"
+                  >
+                    <FileStack className="w-3.5 h-3.5" />
+                    <span>
+                      {selectedProgress.percentage >= 100
+                        ? "View Bid Docs (100%)"
+                        : selectedProgress.percentage > 0
+                          ? `Bid Docs (${selectedProgress.percentage}%)`
+                          : "Create Bid Docs"}
+                    </span>
+                  </button>
+                  )}
+
                   <button
                     onClick={() =>
                       handleSetActiveWorkspaceProject(selectedProject)
@@ -2799,13 +2590,18 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
                   </button>
 
                   <button
-                    onClick={() => handleOpenEditModal(selectedProject)}
+                    onClick={() =>
+                      isDirect
+                        ? setDirectModal({ existing: directList.find((d) => d.id === selectedProject.id) })
+                        : handleOpenEditModal(selectedProject)
+                    }
                     className="p-2 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-xl transition border border-slate-700 cursor-pointer"
                     title="Edit Project Status"
                   >
                     <Edit3 className="w-4 h-4 text-blue-400" />
                   </button>
 
+                  {!isDirect && (
                   <button
                     onClick={() => handleDuplicateProject(selectedProject)}
                     className="p-2 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-xl transition border border-slate-700 cursor-pointer"
@@ -2813,6 +2609,7 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
                   >
                     <Copy className="w-4 h-4 text-purple-400" />
                   </button>
+                  )}
 
                   <button
                     onClick={() => handleDeleteProject(selectedProject)}
@@ -2824,6 +2621,95 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
                 </div>
               </div>
 
+              {selectedUnified && selectedMoney && (
+                <StatusPanel
+                  tenantId={tenantId}
+                  project={selectedUnified}
+                  money={selectedMoney}
+                  actor={statusActor}
+                  onChanged={() => {
+                    setDirectList(listDirectProjects(tenantId));
+                    setTick((t) => t + 1);
+                  }}
+                />
+              )}
+
+              {/* Real-time Bid Documents Assembly Progress Banner */}
+              {!isDirect && (
+              <div
+                className={`p-3 rounded-xl border transition-all ${
+                  selectedProgress.isComplete
+                    ? "bg-emerald-950/25 border-emerald-500/40"
+                    : selectedProgress.percentage > 0
+                      ? "bg-blue-950/25 border-blue-500/40"
+                      : "bg-slate-950/50 border-slate-800/80"
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between text-xs mb-1.5 font-mono gap-2">
+                  <span className="text-slate-200 font-bold flex items-center gap-2">
+                    <FileStack
+                      className={`w-4 h-4 ${
+                        selectedProgress.isComplete
+                          ? "text-emerald-400"
+                          : selectedProgress.percentage > 0
+                            ? "text-blue-400"
+                            : "text-slate-500"
+                      }`}
+                    />
+                    <span>Bidding Documents Assembly Progress</span>
+                  </span>
+                  <div className="flex items-center gap-3">
+                    <span
+                      className={`font-bold ${
+                        selectedProgress.isComplete
+                          ? "text-emerald-400"
+                          : selectedProgress.percentage > 0
+                            ? "text-blue-400"
+                            : "text-slate-400"
+                      }`}
+                    >
+                      {selectedProgress.percentage}% (
+                      {selectedProgress.createdCount}/
+                      {selectedProgress.targetCount} Docs Ready)
+                    </span>
+                    <button
+                      onClick={() => {
+                        handleSetActiveWorkspaceProject(selectedProject);
+                        setActiveTab("vault");
+                      }}
+                      className="px-2.5 py-1 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-sans font-semibold transition cursor-pointer flex items-center gap-1 shadow-sm"
+                    >
+                      <span>Vault</span>
+                      <span>➔</span>
+                    </button>
+                  </div>
+                </div>
+                <div className="w-full bg-slate-900 h-2 rounded-full overflow-hidden p-0.5 border border-slate-800">
+                  <div
+                    className={`h-full rounded-full transition-all duration-500 ${
+                      selectedProgress.isComplete
+                        ? "bg-linear-to-r from-emerald-500 to-teal-400 shadow-[0_0_10px_rgba(16,185,129,0.5)]"
+                        : selectedProgress.percentage > 0
+                          ? "bg-linear-to-r from-blue-500 to-indigo-400 shadow-[0_0_8px_rgba(59,130,246,0.4)]"
+                          : "bg-slate-700"
+                    }`}
+                    style={{
+                      width: `${selectedProgress.percentage > 0 ? Math.max(5, selectedProgress.percentage) : 0}%`,
+                    }}
+                  />
+                </div>
+                <div className="mt-1 flex items-center justify-between text-[11px] text-slate-400 font-mono">
+                  <span>{selectedProgress.statusLabel}</span>
+                  {selectedProgress.hasMergedPackage && (
+                    <span className="text-emerald-400 font-semibold flex items-center gap-1">
+                      ✓ Merged Package Ready
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              )}
+
               {/* ═════════════════════════════════════════════════════════════ */}
               {/* TAB NAVIGATION: 6 REVISED TABS                                */}
               {/* ═════════════════════════════════════════════════════════════ */}
@@ -2831,7 +2717,7 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
                 {[
                   {
                     id: "general",
-                    label: "General & PhilGEPS",
+                    label: "General & PhilGEPS / mGEPS",
                     icon: Briefcase,
                   },
                   { id: "win_docs", label: "Win DOCs", icon: Award },
@@ -2847,7 +2733,7 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
                     label: "Statutory Documents",
                     icon: Building2,
                   },
-                ].map((tab) => {
+                ].filter((t) => !(isDirect && t.id === "bid_docs")).map((tab) => {
                   const Icon = tab.icon;
                   const isActive = activeTabSection === tab.id;
                   return (
@@ -2872,7 +2758,36 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
               {/* (Includes Procurement Details, Entity/BAC, ABC, Deadlines,   */}
               {/* Bidding Team & Printable Summary Sheet)                       */}
               {/* ═════════════════════════════════════════════════════════════ */}
-              {activeTabSection === "general" && (
+              {activeTabSection === "general" && isDirect && (() => {
+                const d = directList.find((x) => x.id === selectedProject.id);
+                if (!d) return null;
+                const facts: [string, string][] = [
+                  ["Reference no.", d.refNo],
+                  ["Client / owner", d.client],
+                  ["Location", d.location || "—"],
+                  ["Contract amount", formatPhpCurrency(d.contractAmount)],
+                  ["Contract / award date", d.awardDate || "—"],
+                  ["Notice to proceed", d.ntpDate || "—"],
+                  ["Duration", d.durationDays ? `${d.durationDays} calendar days` : "—"],
+                  ["Source of funds", d.fundSource || "—"],
+                  ["Type of work", d.category],
+                  ["How awarded", "Direct / negotiated (not bid)"],
+                ];
+                return (
+                  <div className="space-y-4" data-testid="direct-details">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      {facts.map(([k, v]) => (
+                        <div key={k} className="p-3 bg-slate-950/70 border border-slate-800/90 rounded-xl space-y-1">
+                          <span className="text-[10px] font-mono uppercase text-slate-500 font-bold block">{k}</span>
+                          <p className="text-xs font-bold text-white break-words">{v}</p>
+                        </div>
+                      ))}
+                    </div>
+                    {d.notes && <p className="text-xs text-slate-300 bg-slate-950/70 border border-slate-800/90 rounded-xl p-3 whitespace-pre-wrap">{d.notes}</p>}
+                  </div>
+                );
+              })()}
+              {activeTabSection === "general" && !isDirect && (
                 <div className="space-y-6">
                   {/* Section A: Core PhilGEPS Identifiers */}
                   <div className="space-y-3">
@@ -2884,7 +2799,7 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                       <div className="p-3 bg-slate-950/70 border border-slate-800/90 rounded-xl space-y-1">
                         <span className="text-[10px] font-mono uppercase text-slate-500 font-bold block">
-                          PhilGEPS Ref Number
+                          PhilGEPS / mGEPS Ref Number
                         </span>
                         <p className="text-sm font-bold font-mono text-blue-400">
                           {selectedProject.philgepsRefNo}
@@ -2985,7 +2900,7 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
 
                       <div className="p-3 bg-slate-950/70 border border-slate-800/90 rounded-xl space-y-1">
                         <span className="text-[10px] font-mono uppercase text-cyan-400 font-bold block">
-                          PhilGEPS Liaison / BAC Secretariat
+                          PhilGEPS / mGEPS Liaison / BAC Secretariat
                         </span>
                         <p className="text-xs font-bold text-white">
                           {selectedProject.procuringEntityContactPerson ||
@@ -3193,7 +3108,7 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
                           </p>
                           <p className="text-[10px] font-mono text-slate-600">
                             TIN: {currentTenant?.tin || "000-000-000-000"} •
-                            PhilGEPS:{" "}
+                            PhilGEPS / mGEPS:{" "}
                             {currentTenant?.philgepsPlatinumNo ||
                               "PLATINUM-2026"}
                           </p>
@@ -3238,7 +3153,7 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
                           </tr>
                           <tr className="border-b border-slate-900">
                             <td className="p-1 font-bold bg-slate-100 border-r border-slate-900">
-                              PHILGEPS REF NO.:
+                              PHILGEPS / MGEPS REF NO.:
                             </td>
                             <td className="p-1 font-mono font-bold text-blue-900">
                               {selectedProject.philgepsRefNo}
@@ -4126,229 +4041,12 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
               {/* ═════════════════════════════════════════════════════════════ */}
               {/* TAB 4: EXPENSES (PROJECT BIDDING & EXECUTION TRACKER)          */}
               {/* ═════════════════════════════════════════════════════════════ */}
-              {activeTabSection === "expenses" && (
-                <div className="space-y-4">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3">
-                    <div>
-                      <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                        <Receipt className="w-4 h-4 text-cyan-400" />
-                        <span>Project Expenses & Financial Outlay Tracker</span>
-                      </h3>
-                      <p className="text-xs text-slate-400">
-                        Log and calculate all project-related expenditures with
-                        attached official receipts, bank deposit slips, and
-                        invoices.
-                      </p>
-                    </div>
-
-                    <button
-                      onClick={handleOpenNewExpenseModal}
-                      className="px-3.5 py-1.5 bg-linear-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition shadow-lg shadow-cyan-600/20 cursor-pointer"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>Log New Expense</span>
-                    </button>
-                  </div>
-
-                  {/* Expenses Metrics Banner */}
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    <div className="p-3.5 bg-slate-950/70 border border-slate-800 rounded-xl space-y-1">
-                      <span className="text-[10px] font-mono uppercase text-slate-400 font-bold block">
-                        Total Logged Expenses
-                      </span>
-                      <p className="text-xl font-bold font-mono text-cyan-300">
-                        {formatPhpCurrency(totalProjectExpenses)}
-                      </p>
-                    </div>
-
-                    <div className="p-3.5 bg-slate-950/70 border border-slate-800 rounded-xl space-y-1">
-                      <span className="text-[10px] font-mono uppercase text-slate-400 font-bold block">
-                        % of Approved Budget (ABC)
-                      </span>
-                      <p className="text-xl font-bold font-mono text-amber-300">
-                        {expenseAbcPercentage.toFixed(2)}%
-                      </p>
-                    </div>
-
-                    <div className="p-3.5 bg-slate-950/70 border border-slate-800 rounded-xl space-y-1">
-                      <span className="text-[10px] font-mono uppercase text-slate-400 font-bold block">
-                        Attached Receipts Verified
-                      </span>
-                      <div className="flex items-center gap-2">
-                        <p className="text-xl font-bold font-mono text-emerald-400">
-                          {expensesWithReceiptsCount}{" "}
-                          <span className="text-xs text-slate-500">
-                            / {expenses.length} Records
-                          </span>
-                        </p>
-                        {expenses.length > 0 && (
-                          <span className="px-2 py-0.5 bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-[10px] font-mono rounded-full font-bold">
-                            {Math.round(
-                              (expensesWithReceiptsCount / expenses.length) *
-                                100,
-                            )}
-                            % Verified
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Expenses Table */}
-                  <div className="border border-slate-800 rounded-xl overflow-hidden bg-slate-950/40">
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left text-xs">
-                        <thead className="bg-slate-900/90 text-[10px] font-mono uppercase text-slate-400 border-b border-slate-800">
-                          <tr>
-                            <th className="p-3">Date</th>
-                            <th className="p-3">Category</th>
-                            <th className="p-3">Description / Item</th>
-                            <th className="p-3">OR / Invoice #</th>
-                            <th className="p-3">Disbursed By</th>
-                            <th className="p-3 text-right">Amount (PHP)</th>
-                            <th className="p-3">Attached Receipt / Proof</th>
-                            <th className="p-3 text-center">Actions</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-800/60">
-                          {expenses.length === 0 ? (
-                            <tr>
-                              <td
-                                colSpan={8}
-                                className="p-8 text-center text-slate-500 text-xs"
-                              >
-                                No expense entries recorded for this project
-                                yet. Click "+ Log New Expense" to record
-                                expenditures and attach official receipts.
-                              </td>
-                            </tr>
-                          ) : (
-                            expenses.map((exp) => (
-                              <tr
-                                key={exp.id}
-                                className="hover:bg-slate-900/40 transition"
-                              >
-                                <td className="p-3 font-mono text-slate-300 whitespace-nowrap">
-                                  {exp.date}
-                                </td>
-                                <td className="p-3 whitespace-nowrap">
-                                  <span className="px-2 py-0.5 bg-slate-800 text-slate-300 text-[10px] font-mono rounded">
-                                    {exp.category}
-                                  </span>
-                                </td>
-                                <td className="p-3 font-medium text-white max-w-xs">
-                                  {exp.description}
-                                </td>
-                                <td className="p-3 font-mono text-slate-400 whitespace-nowrap">
-                                  {exp.orNumber}
-                                </td>
-                                <td className="p-3 text-slate-400 whitespace-nowrap">
-                                  {exp.paidBy || "Finance"}
-                                </td>
-                                <td className="p-3 font-mono font-bold text-emerald-400 text-right whitespace-nowrap">
-                                  {formatPhpCurrency(exp.amount)}
-                                </td>
-                                <td className="p-3">
-                                  {exp.receiptFileName ? (
-                                    <div className="flex items-center gap-1.5 flex-wrap">
-                                      <div
-                                        className="flex items-center gap-1 px-2 py-1 bg-emerald-500/10 border border-emerald-500/30 rounded-lg text-emerald-300 text-[11px] font-mono max-w-45 truncate"
-                                        title={exp.receiptFileName}
-                                      >
-                                        <Paperclip className="w-3 h-3 shrink-0 text-emerald-400" />
-                                        <span className="truncate">
-                                          {exp.receiptFileName}
-                                        </span>
-                                        {exp.receiptFileSizeBytes && (
-                                          <span className="text-[9px] text-emerald-400/70 shrink-0">
-                                            (
-                                            {formatBytes(
-                                              exp.receiptFileSizeBytes,
-                                            )}
-                                            )
-                                          </span>
-                                        )}
-                                      </div>
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          handleViewExpenseReceipt(exp)
-                                        }
-                                        className="p-1 bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white rounded-md transition cursor-pointer"
-                                        title="View Attached Receipt"
-                                      >
-                                        <Eye className="w-3.5 h-3.5" />
-                                      </button>
-                                      <label
-                                        className="p-1 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-md transition cursor-pointer"
-                                        title="Replace Attached Receipt"
-                                      >
-                                        <Upload className="w-3.5 h-3.5" />
-                                        <input
-                                          type="file"
-                                          accept=".pdf,image/png,image/jpeg,image/webp,image/jpg"
-                                          className="hidden"
-                                          onChange={(e) => {
-                                            const file = e.target.files?.[0];
-                                            if (file)
-                                              handleDirectUploadReceipt(
-                                                exp.id,
-                                                file,
-                                              );
-                                          }}
-                                        />
-                                      </label>
-                                    </div>
-                                  ) : (
-                                    <label className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-slate-200 border border-dashed border-slate-700 hover:border-slate-600 rounded-lg text-[11px] font-medium transition cursor-pointer">
-                                      <Paperclip className="w-3 h-3 text-cyan-400" />
-                                      <span>+ Attach Receipt</span>
-                                      <input
-                                        type="file"
-                                        accept=".pdf,image/png,image/jpeg,image/webp,image/jpg"
-                                        className="hidden"
-                                        onChange={(e) => {
-                                          const file = e.target.files?.[0];
-                                          if (file)
-                                            handleDirectUploadReceipt(
-                                              exp.id,
-                                              file,
-                                            );
-                                        }}
-                                      />
-                                    </label>
-                                  )}
-                                </td>
-                                <td className="p-3 text-center whitespace-nowrap">
-                                  <div className="flex items-center justify-center gap-1">
-                                    <button
-                                      onClick={() =>
-                                        handleOpenEditExpenseModal(exp)
-                                      }
-                                      className="p-1 text-slate-400 hover:text-cyan-300 transition cursor-pointer"
-                                      title="Edit Expense"
-                                    >
-                                      <Edit3 className="w-3.5 h-3.5" />
-                                    </button>
-                                    <button
-                                      onClick={() =>
-                                        handleDeleteExpense(exp.id)
-                                      }
-                                      className="p-1 text-slate-500 hover:text-red-400 transition cursor-pointer"
-                                      title="Delete Expense"
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                    </button>
-                                  </div>
-                                </td>
-                              </tr>
-                            ))
-                          )}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                </div>
+              {activeTabSection === "expenses" && selectedUnified && (
+                <ProjectLedgerPanel
+                  tenantId={tenantId}
+                  project={selectedUnified}
+                  openLedgerTab={() => setActiveTab("ledger")}
+                />
               )}
 
               {/* ═════════════════════════════════════════════════════════════ */}
@@ -4789,7 +4487,7 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
                       </button>
 
                       <span className="px-2.5 py-1 bg-emerald-950/80 text-emerald-300 border border-emerald-700/50 rounded-lg text-xs font-mono font-bold">
-                        {Object.keys(statutoryDocs).length} /{" "}
+                        {STATUTORY_DOCUMENT_SLOTS.filter((x) => statutoryDocs[x.key]).length} /{" "}
                         {STATUTORY_DOCUMENT_SLOTS.length} COMPLETED
                       </span>
                     </div>
@@ -4898,12 +4596,9 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
                                 </button>
                                 <button
                                   onClick={async () => {
-                                    let dataUrl = docMeta?.fileDataUrl;
-                                    if (!dataUrl) {
-                                      const docKey = `proj_statutory_${tenantId}_${projectScopeKey}_${slot.key}`;
-                                      dataUrl =
-                                        (await loadPdfData(docKey)) || "";
-                                    }
+                                    const dataUrl =
+                                      docMeta?.fileDataUrl ||
+                                      (await loadProjectDocBlob("STATUTORY", tenantId, projectScopeKey, slot.key));
                                     if (dataUrl) {
                                       const a = document.createElement("a");
                                       a.href = dataUrl;
@@ -5034,7 +4729,8 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
                 </div>
               )}
             </div>
-          ) : (
+            );
+          })() : (
             <div className="p-10 sm:p-12 text-center bg-slate-900/60 border border-slate-800/90 rounded-2xl space-y-4 shadow-2xl backdrop-blur-md relative overflow-hidden">
               <BorderBeam size={220} duration={14} delay={0} />
               <div className="p-4 bg-blue-500/10 border border-blue-500/30 text-blue-400 rounded-2xl w-16 h-16 mx-auto flex items-center justify-center shadow-lg">
@@ -5072,381 +4768,6 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
           )}
         </div>
       </div>
-
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {/* MODAL: ADD / EDIT EXPENSE                                           */}
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {showExpenseModal && (
-        <div className="fixed inset-0 z-100 bg-black/80 flex items-center justify-center p-4 backdrop-blur-sm">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-lg overflow-hidden shadow-2xl p-6 space-y-4 max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <div className="flex items-center gap-2">
-                <div className="p-2 bg-cyan-500/10 text-cyan-400 rounded-xl border border-cyan-500/20">
-                  <Receipt className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="text-sm font-bold text-white">
-                    {editingExpense
-                      ? "Edit Project Expense"
-                      : "Log Project Expense"}
-                  </h3>
-                  <p className="text-[11px] text-slate-400">
-                    Record expenditure details and attach official receipt or
-                    invoice proof.
-                  </p>
-                </div>
-              </div>
-              <button
-                onClick={() => setShowExpenseModal(false)}
-                className="text-slate-400 hover:text-white"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="space-y-3 text-xs">
-              <div>
-                <label className="block text-slate-400 mb-1 font-mono">
-                  EXPENSE CATEGORY *
-                </label>
-                <select
-                  value={expenseFormCategory}
-                  onChange={(e) => setExpenseFormCategory(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white font-medium"
-                >
-                  {EXPENSE_CATEGORIES.map((cat) => (
-                    <option key={cat} value={cat}>
-                      {cat}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-slate-400 mb-1 font-mono">
-                  DESCRIPTION / PARTICULARS *
-                </label>
-                <input
-                  type="text"
-                  value={expenseFormDesc}
-                  onChange={(e) => setExpenseFormDesc(e.target.value)}
-                  placeholder="e.g. Purchase of Official Standard Bidding Documents (ITB)"
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white font-medium"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-emerald-400 mb-1 font-mono font-bold">
-                    AMOUNT (PHP) *
-                  </label>
-                  <input
-                    type="text"
-                    value={expenseFormAmount}
-                    onChange={(e) => setExpenseFormAmount(e.target.value)}
-                    placeholder="5,000.00"
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono font-bold"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-400 mb-1 font-mono">
-                    OR / INVOICE NO.
-                  </label>
-                  <input
-                    type="text"
-                    value={expenseFormOr}
-                    onChange={(e) => setExpenseFormOr(e.target.value)}
-                    placeholder="OR-908123"
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-slate-400 mb-1 font-mono">
-                    DATE OF EXPENSE
-                  </label>
-                  <input
-                    type="date"
-                    value={expenseFormDate}
-                    onChange={(e) => setExpenseFormDate(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-400 mb-1 font-mono">
-                    DISBURSED / PAID BY
-                  </label>
-                  <input
-                    type="text"
-                    value={expenseFormPaidBy}
-                    onChange={(e) => setExpenseFormPaidBy(e.target.value)}
-                    placeholder="Finance Officer / Custodian"
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white"
-                  />
-                </div>
-              </div>
-
-              {/* ─────────────────────────────────────────────────────────── */}
-              {/* RECEIPT / PAYMENT PROOF UPLOAD SECTION                      */}
-              {/* ─────────────────────────────────────────────────────────── */}
-              <div className="p-3.5 bg-slate-950 rounded-xl border border-slate-800 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <label className="text-cyan-400 font-mono font-bold flex items-center gap-1.5 text-[11px] uppercase">
-                    <Paperclip className="w-3.5 h-3.5" />
-                    <span>Official Receipt / Proof of Payment</span>
-                  </label>
-                  {expenseFormReceiptName && (
-                    <span className="text-[10px] text-emerald-400 font-mono flex items-center gap-1">
-                      <CheckCircle2 className="w-3 h-3" />
-                      <span>Attached</span>
-                    </span>
-                  )}
-                </div>
-
-                {expenseFormReceiptName ? (
-                  <div className="p-3 bg-slate-900 border border-slate-700 rounded-xl flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <div className="p-2 bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 rounded-lg shrink-0">
-                        {expenseFormReceiptType?.includes("pdf") ? (
-                          <FileText className="w-4 h-4" />
-                        ) : (
-                          <ImageIcon className="w-4 h-4" />
-                        )}
-                      </div>
-                      <div className="min-w-0">
-                        <p className="text-xs font-bold text-white truncate">
-                          {expenseFormReceiptName}
-                        </p>
-                        <p className="text-[10px] text-slate-400 font-mono">
-                          {expenseFormReceiptSize
-                            ? formatBytes(expenseFormReceiptSize)
-                            : "File Attached"}{" "}
-                          •{" "}
-                          {expenseFormReceiptType?.includes("pdf")
-                            ? "PDF Document"
-                            : "Image Receipt"}
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-1 shrink-0">
-                      {expenseFormReceiptDataUrl && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setPreviewPdfModal({
-                              title: `Receipt Preview — ${expenseFormDesc || "Expense"}`,
-                              fileName: expenseFormReceiptName,
-                              dataUrl: expenseFormReceiptDataUrl,
-                            });
-                          }}
-                          className="p-1.5 bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white rounded-lg transition cursor-pointer"
-                          title="Preview Receipt"
-                        >
-                          <Eye className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                      <label
-                        className="p-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-lg transition cursor-pointer"
-                        title="Replace Receipt File"
-                      >
-                        <Upload className="w-3.5 h-3.5" />
-                        <input
-                          type="file"
-                          accept=".pdf,image/png,image/jpeg,image/webp,image/jpg"
-                          className="hidden"
-                          onChange={(e) => {
-                            const f = e.target.files?.[0];
-                            if (f) handleExpenseReceiptFileChange(f);
-                          }}
-                        />
-                      </label>
-                      <button
-                        type="button"
-                        onClick={handleRemoveReceiptInModal}
-                        className="p-1.5 bg-red-600/20 hover:bg-red-600 text-red-300 hover:text-white rounded-lg transition cursor-pointer"
-                        title="Remove Receipt"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <label className="border-2 border-dashed border-slate-700 hover:border-cyan-500/70 bg-slate-900/50 hover:bg-slate-900 rounded-xl p-4 flex flex-col items-center justify-center gap-1.5 text-center cursor-pointer transition">
-                    <div className="p-2 bg-cyan-500/10 text-cyan-400 rounded-xl">
-                      <UploadCloud className="w-5 h-5" />
-                    </div>
-                    <span className="text-xs font-semibold text-slate-200">
-                      Click to upload or drag & drop receipt
-                    </span>
-                    <span className="text-[10px] text-slate-400">
-                      Official Receipt (OR), Bank Deposit Slip, Cash Voucher, or
-                      Invoice (PDF, PNG, JPG, WEBP)
-                    </span>
-                    <input
-                      type="file"
-                      accept=".pdf,image/png,image/jpeg,image/webp,image/jpg"
-                      className="hidden"
-                      onChange={(e) => {
-                        const f = e.target.files?.[0];
-                        if (f) handleExpenseReceiptFileChange(f);
-                      }}
-                    />
-                  </label>
-                )}
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-800">
-              <button
-                type="button"
-                onClick={() => setShowExpenseModal(false)}
-                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-semibold cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={handleSaveExpense}
-                className="px-5 py-2 bg-linear-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white rounded-xl text-xs font-bold shadow-lg shadow-cyan-600/30 flex items-center gap-1.5 cursor-pointer"
-              >
-                <CheckCircle2 className="w-4 h-4" />
-                <span>
-                  {editingExpense ? "Update Expense" : "Save Expense"}
-                </span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {/* MODAL: ADD OTHER DOCUMENT                                           */}
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {showNewOtherDocModal && (
-        <div className="fixed inset-0 z-100 bg-black/80 flex items-center justify-center p-4 backdrop-blur-sm">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md overflow-hidden shadow-2xl p-6 space-y-4">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                <FileText className="w-4 h-4 text-blue-400" />
-                <span>Add Supplementary Document</span>
-              </h3>
-              <button
-                onClick={() => setShowNewOtherDocModal(false)}
-                className="text-slate-400 hover:text-white"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="space-y-3 text-xs">
-              <div>
-                <label className="block text-slate-400 mb-1">
-                  DOCUMENT TITLE *
-                </label>
-                <input
-                  type="text"
-                  value={newOtherDocTitle}
-                  onChange={(e) => setNewOtherDocTitle(e.target.value)}
-                  placeholder="e.g. Supplemental Bid Bulletin No. 1"
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white font-medium"
-                />
-              </div>
-
-              <div>
-                <label className="block text-slate-400 mb-1">
-                  SELECT PDF FILE *
-                </label>
-                <input
-                  type="file"
-                  accept=".pdf"
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (file) handleUploadOtherDoc(file);
-                  }}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2 text-white text-xs file:mr-2 file:py-1 file:px-2.5 file:rounded-lg file:border-0 file:bg-blue-600 file:text-white file:font-bold"
-                />
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end pt-3 border-t border-slate-800">
-              <button
-                type="button"
-                onClick={() => setShowNewOtherDocModal(false)}
-                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-semibold"
-              >
-                Cancel
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {/* MODAL: DOCUMENT & RECEIPT PREVIEW (PDF OR IMAGE)                   */}
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {previewPdfModal && (
-        <div className="fixed inset-0 z-200 bg-black/90 flex flex-col p-4 backdrop-blur-md">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl flex-1 flex flex-col overflow-hidden shadow-2xl max-w-6xl mx-auto w-full">
-            <div className="p-4 bg-slate-950 border-b border-slate-800 flex items-center justify-between shrink-0">
-              <div className="flex items-center gap-2">
-                <div className="p-2 bg-blue-500/10 text-blue-400 rounded-xl border border-blue-500/20">
-                  {previewPdfModal.dataUrl?.startsWith("data:image/") ? (
-                    <ImageIcon className="w-5 h-5 text-cyan-400" />
-                  ) : (
-                    <FileText className="w-5 h-5 text-blue-400" />
-                  )}
-                </div>
-                <div>
-                  <h3 className="text-sm font-bold text-white">
-                    {previewPdfModal.title}
-                  </h3>
-                  <p className="text-xs text-slate-400 font-mono">
-                    {previewPdfModal.fileName}
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <a
-                  href={previewPdfModal.dataUrl}
-                  download={previewPdfModal.fileName}
-                  className="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold flex items-center gap-1 transition shadow cursor-pointer"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Download</span>
-                </a>
-                <button
-                  onClick={() => setPreviewPdfModal(null)}
-                  className="p-1.5 text-slate-400 hover:text-white rounded-lg transition cursor-pointer"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-            </div>
-
-            <div className="flex-1 bg-slate-950 p-2 overflow-auto flex items-center justify-center">
-              {previewPdfModal.dataUrl?.startsWith("data:image/") ? (
-                <div className="max-w-full max-h-full flex items-center justify-center p-4">
-                  <img
-                    src={previewPdfModal.dataUrl}
-                    alt={previewPdfModal.title}
-                    className="max-h-[75vh] max-w-full object-contain rounded-xl shadow-2xl border border-slate-800"
-                  />
-                </div>
-              ) : (
-                <iframe
-                  src={previewPdfModal.dataUrl}
-                  title={previewPdfModal.title}
-                  className="w-full h-full border-none rounded-xl bg-white"
-                />
-              )}
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* ═══════════════════════════════════════════════════════════════════ */}
       {/* MODAL: CREATE / EDIT PROJECT PROFILE                                */}
@@ -5496,13 +4817,13 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-slate-400 font-mono mb-1">
-                    PHILGEPS REF NO. *
+                    PHILGEPS / MGEPS REF NO. *
                   </label>
                   <input
                     type="text"
                     value={formPhilgepsRefNo}
                     onChange={(e) => setFormPhilgepsRefNo(e.target.value)}
-                    placeholder="PhilGEPS-13207699"
+                    placeholder="PhilGEPS-13207699 or mGEPS-..."
                     className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono"
                   />
                 </div>
@@ -5782,6 +5103,23 @@ export const ProjectProfileView: React.FC<ProjectProfileViewProps> = ({
           }
           activeEnvelope="ENVELOPE_1"
           initialFolderCopy={mergedModalFolderCopy}
+        />
+      )}
+
+      {directModal && (
+        <DirectProjectModal
+          tenantId={tenantId}
+          actor={statusActor}
+          existing={directModal.existing}
+          onClose={() => setDirectModal(null)}
+          onSaved={(proj) => {
+            setDirectModal(null);
+            setDirectList(listDirectProjects(tenantId));
+            setSelectedProjectId(proj.id);
+            setKindFilter("ALL");
+            setStageFilter("ALL");
+            setTick((t) => t + 1);
+          }}
         />
       )}
 

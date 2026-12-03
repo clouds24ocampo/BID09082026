@@ -50,18 +50,6 @@ function pass(rule, message) {
   console.log(`${GREEN}✓ [${rule}]${RESET} ${message}`);
 }
 
-function checkLines(content, file, pattern, rule, errorMsg) {
-  const lines = content.split('\n');
-  let found = false;
-  lines.forEach((line, i) => {
-    if (pattern.test(line)) {
-      found = true;
-      fail(rule, file, `${errorMsg}\n  Found: ${line.trim()}`, i + 1);
-    }
-  });
-  return found;
-}
-
 console.log();
 console.log(`${BOLD}╔════════════════════════════════════════════════════════╗${RESET}`);
 console.log(`${BOLD}║  BiDOCS PDF Guard — Checking 5 critical rules...       ║${RESET}`);
@@ -75,10 +63,6 @@ const engineSrc = readFile(engineFile);
 if (!engineSrc) {
   fail('PDF-1', engineFile, 'pdfExportEngine.ts is MISSING. Do not delete this file.');
 } else {
-  // Find the function and check if it contains createObjectURL inside it
-  const fnMatch = engineSrc.match(
-    /async function buildMergedThreeLayerPdfDataUrl[\s\S]*?^}/m
-  );
   
   // Simpler: scan lines between the function declaration and the next export function
   const lines = engineSrc.split('\n');
@@ -124,11 +108,9 @@ if (!engineSrc) {
 
   // Check LEGAL_LANDSCAPE / LEGAL_PORTRAIT are module-scope (PDF-2)
   // Look for [936, 612] or [612, 936] inside function bodies (not at top level)
-  const fnBodyPattern = /(?:function|=>)\s*\{[\s\S]*?\[(?:936\s*,\s*612|612\s*,\s*936)\][\s\S]*?\}/g;
   const moduleLines = engineSrc.split('\n');
   let innerDeclViolations = [];
   let scopeDepth = 0;
-  let inModuleScope = true;
   
   for (let i = 0; i < moduleLines.length; i++) {
     const line = moduleLines[i];
@@ -193,8 +175,6 @@ if (!mergedModalSrc) {
   }
 
   // PDF-4: Check off-screen container uses left:-9999px, not overflow:hidden + left:0
-  const hasOverflowHiddenWithLeft0 = /style=\{[^}]*overflow[^}]*hidden[^}]*\}/.test(mergedModalSrc) &&
-    /style=\{[^}]*left[^}]*0[^}]*overflow[^}]*hidden[^}]*\}/.test(mergedModalSrc);
   
   // Simpler: look for the off-screen container comment + overflow:hidden pattern
   if (mergedModalSrc.includes('OFF-SCREEN') && /overflow.*hidden/.test(mergedModalSrc)) {

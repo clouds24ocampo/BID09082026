@@ -1,7 +1,8 @@
 import React from 'react';
-import { X, Download, CheckCircle2 } from 'lucide-react';
+import { X, Download, CheckCircle2, Lock, Unlock } from 'lucide-react';
 import VaultErrorBoundary from '../../common/VaultErrorBoundary';
 import type { Tenant } from '../../../types';
+import { effectiveAmount, parseMoney, resolveContractAmount, ResolvedAmount } from '../../../utils/paymentAmounts';
 
 /** Props every statutory template modal receives from StatutoryModalHost. */
 export interface PaymentFormProps {
@@ -41,6 +42,70 @@ export const Panel: React.FC<{ title: string; children: React.ReactNode }> = ({ 
 export const peso = (n: number): string =>
   '₱ ' + (Number.isFinite(n) ? n : 0).toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
+/**
+ * Contract amount for a payment form: the Financial Bid Form total (else Detailed Estimates / project record / ABC),
+ * with an explicit, flagged manual override. `legacy` is a contractAmount saved by an older version of the form:
+ * it is only honoured (as an override) when no bid-derived amount exists.
+ */
+export const useContractAmount = (tenantId: string, projectRef: string, fallbackAbc = 0, saved?: { override?: number | null; legacy?: number }) => {
+  const resolved: ResolvedAmount = React.useMemo(
+    () => resolveContractAmount(tenantId, projectRef, fallbackAbc), // eslint-disable-line react-hooks/exhaustive-deps
+    [tenantId, projectRef, fallbackAbc],
+  );
+  const initial = saved?.override != null ? saved.override : (resolved.source === 'abc' || resolved.source === 'none') && (saved?.legacy || 0) > 0 ? saved!.legacy! : null;
+  const [override, setOverride] = React.useState<number | null>(initial ?? null);
+  const [unlocked, setUnlocked] = React.useState<boolean>(initial != null);
+  const eff = effectiveAmount(resolved, override);
+  return {
+    resolved, override, unlocked,
+    unlock: () => { setUnlocked(true); setOverride((o) => (o == null ? resolved.amount : o)); },
+    relock: () => { setUnlocked(false); setOverride(null); },
+    setOverride: (v: number) => setOverride(parseMoney(v)),
+    ...eff,
+  };
+};
+export type ContractAmountState = ReturnType<typeof useContractAmount>;
+
+/** Visible "from Bid Form" indicator + explicit unlock-to-override control. */
+export const ContractAmountField: React.FC<{ amt: ContractAmountState; label?: string }> = ({ amt, label = 'Contract amount' }) => {
+  const fromBid = amt.resolved.source === 'bid_form';
+  const tone = amt.overridden ? 'bg-red-500/15 text-red-300 border-red-500/40'
+    : fromBid ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+    : amt.resolved.source === 'none' || amt.resolved.source === 'abc' ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+    : 'bg-blue-500/15 text-blue-300 border-blue-500/40';
+  return (
+    <div className="rounded-lg border border-slate-700 bg-slate-950 p-2.5" data-testid="contract-amount-field">
+      <div className="flex items-center justify-between gap-2">
+        <label className="text-[10px] font-semibold text-slate-400 uppercase">{label}</label>
+        <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${tone}`} data-testid="contract-amount-badge">
+          {amt.overridden ? 'MANUAL OVERRIDE' : amt.resolved.label.toUpperCase()}
+        </span>
+      </div>
+      {amt.unlocked ? (
+        <input
+          type="number" min={0} step="0.01" aria-label={label}
+          className="w-full mt-1 bg-slate-900 border border-red-500/50 rounded px-2 py-1 text-xs text-white font-mono"
+          value={amt.override ?? ''} onChange={(e) => amt.setOverride(Number(e.target.value))}
+        />
+      ) : (
+        <p className="mt-1 text-sm font-mono font-bold text-white">{peso(amt.amount)}</p>
+      )}
+      {amt.overridden && <p className="mt-1 text-[10px] text-red-300">Differs from the {amt.resolved.label.replace('From ', '')} value of {peso(amt.original)}. The override is flagged on the form.</p>}
+      {amt.resolved.source === 'abc' && !amt.overridden && <p className="mt-1 text-[10px] text-amber-300">Save the Financial Bid Form (or Detailed Estimates) to use the real contract amount.</p>}
+      <button
+        type="button" onClick={amt.unlocked ? amt.relock : amt.unlock}
+        className="mt-1.5 text-[10px] text-blue-400 hover:text-blue-300 flex items-center gap-1 cursor-pointer"
+      >
+        {amt.unlocked ? <><Lock className="w-3 h-3" /> Lock and use {amt.resolved.amount > 0 ? 'the source amount' : 'source'}</> : <><Unlock className="w-3 h-3" /> Unlock to edit (flagged as manual)</>}
+      </button>
+    </div>
+  );
+};
+
+/** Small note printed on the form when the amount was manually overridden. */
+export const OverrideNote: React.FC<{ amt: ContractAmountState }> = ({ amt }) =>
+  amt.overridden ? <p className="text-[9px] text-slate-500 italic">* Manually overridden; Financial Bid Form amount: {peso(amt.original)}</p> : null;
+
 /** One 816x1248px Legal sheet. `data-legal-page` is how the PDF step finds the pages. */
 export const LegalPage: React.FC<{ children: React.ReactNode; page: number; pages: number }> = ({ children, page, pages }) => (
   <div
@@ -69,9 +134,9 @@ interface ShellProps {
 
 export const FormShell: React.FC<ShellProps> = ({ title, subtitle, icon, isSaving, onDownload, onSave, onClose, controls, children }) => (
   <div className="flex flex-col h-full bg-slate-950 text-slate-100 font-sans">
-    <div className="flex items-center justify-between px-6 py-3.5 bg-slate-900 border-b border-slate-800 shrink-0">
-      <div className="flex items-center gap-2.5">
-        <div className="p-2 bg-blue-600/20 text-blue-400 rounded-lg border border-blue-500/30">{icon}</div>
+    <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-6 py-3.5 bg-slate-900 border-b border-slate-800 shrink-0">
+      <div className="flex items-center gap-2.5 min-w-0">
+        <div className="p-2 bg-blue-600/20 text-blue-400 rounded-lg border border-blue-500/30 shrink-0">{icon}</div>
         <div>
           <h2 className="text-sm font-bold text-white tracking-wide">{title}</h2>
           <p className="text-[11px] text-slate-400 font-mono">{subtitle}</p>
@@ -161,3 +226,43 @@ export const useLegalPdfActions = (
 
   return { isSaving, download, save };
 };
+
+// ── Prepared by / Approved by (name, position, date) ──────────────────────
+export interface Signoff { name: string; position: string; date: string }
+export interface SignoffPair { prepared: Signoff; approved: Signoff }
+export const emptySignoffs = (preparedName = '', preparedPosition = ''): SignoffPair => ({
+  prepared: { name: preparedName, position: preparedPosition, date: '' },
+  approved: { name: '', position: '', date: '' },
+});
+/** Merge a saved (possibly partial / absent) pair over the defaults. */
+export const mergeSignoffs = (saved: Partial<SignoffPair> | null | undefined, base: SignoffPair): SignoffPair => ({
+  prepared: { ...base.prepared, ...(saved?.prepared || {}) },
+  approved: { ...base.approved, ...(saved?.approved || {}) },
+});
+
+/** Printed block for the bottom of a sheet. */
+export const SignoffBlock: React.FC<{ value: SignoffPair }> = ({ value }) => (
+  <div className="grid grid-cols-2 gap-10 text-center text-[10.5px]" data-testid="signoff-block">
+    {([['Prepared by', value.prepared], ['Approved by', value.approved]] as const).map(([role, p]) => (
+      <div key={role}>
+        <p className="text-slate-500 text-left mb-7">{role}:</p>
+        <p className="border-t border-slate-900 pt-1 font-bold uppercase">{p.name || ' '}</p>
+        <p className="text-slate-600">{p.position || ' '}</p>
+        <p className="text-slate-500 text-left mt-1">Date: {p.date || '____________'}</p>
+      </div>
+    ))}
+  </div>
+);
+
+/** Editor for the two sign-offs. */
+export const SignoffControls: React.FC<{ value: SignoffPair; onChange: (v: SignoffPair) => void }> = ({ value, onChange }) => (
+  <Panel title="Prepared by / Approved by">
+    {([['prepared', 'Prepared by'], ['approved', 'Approved by']] as const).map(([k, label]) => (
+      <div key={k} className="grid grid-cols-3 gap-2">
+        <Field label={label}><input className={INPUT_CLS} value={value[k].name} onChange={(e) => onChange({ ...value, [k]: { ...value[k], name: e.target.value } })} /></Field>
+        <Field label="Position"><input className={INPUT_CLS} value={value[k].position} onChange={(e) => onChange({ ...value, [k]: { ...value[k], position: e.target.value } })} /></Field>
+        <Field label="Date"><input className={INPUT_CLS} type="date" value={value[k].date} onChange={(e) => onChange({ ...value, [k]: { ...value[k], date: e.target.value } })} /></Field>
+      </div>
+    ))}
+  </Panel>
+);

@@ -225,11 +225,11 @@ export const DocumentCoverPage: React.FC<DocumentCoverPageProps> = ({
       {/* Inner Elegant Border Frame */}
       <div className="absolute inset-2 border-2 border-black rounded-xl pointer-events-none print:inset-2" />
 
-      {/* TOP & MIDDLE SECTIONS */}
-      <div className="space-y-4 relative z-10 pt-1 sm:pt-2">
+      {/* TOP & MIDDLE SECTIONS (EXPANDED TO MAXIMIZE 8.5" x 13" PAPER) */}
+      <div className="flex-1 flex flex-col justify-between relative z-10 pt-1 sm:pt-2 h-full">
         
         {/* 1. Envelope & Section Banner (Lowered for Punch Hole Clearance, 15% Bigger) */}
-        <div className="flex items-center justify-between gap-3 bg-white text-black px-4 py-3 sm:px-5 sm:py-3.5 rounded-xl border-2 border-black shadow-sm">
+        <div className="shrink-0 flex items-center justify-between gap-3 bg-white text-black px-4 py-3 sm:px-5 sm:py-3.5 rounded-xl border-2 border-black shadow-sm">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
               <span className="w-2.5 h-2.5 rounded-full bg-black shrink-0" />
@@ -247,21 +247,21 @@ export const DocumentCoverPage: React.FC<DocumentCoverPageProps> = ({
           </span>
         </div>
 
-        {/* 2. DOCUMENT INFORMATION BLOCK (Centerpiece - 15% Bigger Title & Crisp Typography) */}
-        <div className="text-center bg-neutral-50 border-2 border-black p-4 sm:p-5 md:p-6 rounded-xl space-y-3 shadow-sm">
+        {/* 2. DOCUMENT INFORMATION BLOCK (Expanded Centerpiece to Maximize Sheet) */}
+        <div className="flex-1 flex flex-col justify-center items-center text-center bg-neutral-50 border-2 border-black p-5 sm:p-7 md:p-8 rounded-2xl space-y-3 sm:space-y-4 shadow-sm my-3 sm:my-4 min-h-[160px] sm:min-h-[200px]">
           <div className="flex items-center justify-center gap-2">
             <span className="text-[13.5px] sm:text-[15px] font-sans font-black uppercase tracking-wider px-5 py-1.5 rounded-full border-2 border-black bg-white text-black shadow-sm">
               {categoryTag}
             </span>
           </div>
 
-          <h2 className="text-[28px] sm:text-[34px] md:text-[39px] font-black text-black leading-tight uppercase tracking-tight px-2">
+          <h2 className="text-[28px] sm:text-[34px] md:text-[39px] font-black text-black leading-tight uppercase tracking-tight px-3">
             {resolvedDocName}
           </h2>
         </div>
 
         {/* 3. PROJECT & PROCUREMENT INFORMATION BLOCK (15% Bigger Text & High Contrast Readability) */}
-        <div className="p-4 sm:p-5 rounded-xl bg-neutral-50 border-2 border-black space-y-2.5 text-[14px] sm:text-[14.5px] md:text-[15px]">
+        <div className="shrink-0 p-4 sm:p-5 rounded-xl bg-neutral-50 border-2 border-black space-y-2.5 text-[14px] sm:text-[14.5px] md:text-[15px] my-1 sm:my-2">
           <div className="flex items-center gap-2 border-b-2 border-black pb-2 text-black font-black uppercase text-[14px] sm:text-[15.5px] tracking-wide">
             <Award className="w-5 h-5 text-black shrink-0" />
             <span>Project & Procurement Information</span>
@@ -303,8 +303,8 @@ export const DocumentCoverPage: React.FC<DocumentCoverPageProps> = ({
           </div>
         </div>
 
-        {/* 4. AUTHORIZED SIGNATORY ATTESTATION (15% Bigger Font & Crisp Readability) */}
-        <div className="mt-6 sm:mt-8 p-4 sm:p-4.5 rounded-xl bg-white border-2 border-black flex items-center justify-between gap-4 shadow-sm relative z-10">
+        {/* 4. AUTHORIZED SIGNATORY ATTESTATION (Anchored at Bottom of Sheet) */}
+        <div className="shrink-0 mt-auto p-4 sm:p-4.5 rounded-xl bg-white border-2 border-black flex items-center justify-between gap-4 shadow-sm relative z-10">
           <div className="space-y-1.5 text-left text-black">
             <span className="text-[13.5px] sm:text-[15px] font-sans font-black uppercase text-black block tracking-wide">
               CERTIFIED TRUE COPY — <span className="underline">{copyDisplay}</span>

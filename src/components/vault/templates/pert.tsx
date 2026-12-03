@@ -4,6 +4,7 @@ import { PDFDocument } from 'pdf-lib';
 import html2canvas from 'html2canvas';
 import { getOpportunityProjects, OpportunityProjectOption } from '../../../utils/opportunityProjects';
 import VaultErrorBoundary from '../../common/VaultErrorBoundary';
+import { buildActivities, computeCpm, IT_ACTIVITY_SEEDS, IT_DEFAULT_DURATION_DAYS, ProjectKind } from '../../../utils/pertCpm';
 import {
   X,
   Download,
@@ -78,6 +79,8 @@ export const PertModalContent: React.FC<PertModalProps> = ({
   const [contractDuration, setContractDuration] = useState<number>(180);
 
   const [activities, setActivities] = useState<PertActivity[]>(DEFAULT_ACTIVITIES);
+  // Project type: the construction schedule (default) or an IT / ICT deployment schedule. Same chart and computation.
+  const [projectKind, setProjectKind] = useState<ProjectKind>('CONSTRUCTION');
 
   // Signatory
   const [projectEngineer, setProjectEngineer] = useState<string>(tenant?.authorizedSignatory?.name || '');
@@ -108,6 +111,7 @@ export const PertModalContent: React.FC<PertModalProps> = ({
         if (parsed.procuringEntity) setProcuringEntity(parsed.procuringEntity);
         if (parsed.contractDuration !== undefined) setContractDuration(parsed.contractDuration);
         if (Array.isArray(parsed.activities) && parsed.activities.length > 0) setActivities(parsed.activities);
+        if (parsed.projectKind === 'IT' || parsed.projectKind === 'CONSTRUCTION') setProjectKind(parsed.projectKind);
         if (parsed.projectEngineer) setProjectEngineer(parsed.projectEngineer);
         if (parsed.peTitle) setPeTitle(parsed.peTitle);
         return;
@@ -138,6 +142,7 @@ export const PertModalContent: React.FC<PertModalProps> = ({
       procuringEntity,
       contractDuration,
       activities: newActivities || activities,
+      projectKind,
       projectEngineer,
       peTitle
     };
@@ -146,6 +151,29 @@ export const PertModalContent: React.FC<PertModalProps> = ({
     } catch (e) {
       console.error('[PERT] Save state error:', e);
     }
+  };
+
+  const sameAsPreset = (rows: PertActivity[], preset: PertActivity[]) =>
+    rows.length === preset.length && rows.every((r, i) => r.description === preset[i].description && r.durationDays === preset[i].durationDays);
+
+  const switchKind = (kind: ProjectKind) => {
+    if (kind === projectKind) return;
+    const itPreset = buildActivities(IT_ACTIVITY_SEEDS, 'it') as PertActivity[];
+    const current = projectKind === 'IT' ? itPreset : DEFAULT_ACTIVITIES;
+    const edited = !sameAsPreset(activities, current);
+    if (edited && !window.confirm('Replace the current activities with the ' + (kind === 'IT' ? 'IT / ICT' : 'construction') + ' template?')) return;
+    const next = kind === 'IT' ? itPreset : DEFAULT_ACTIVITIES;
+    setProjectKind(kind);
+    setActivities(next);
+    setContractDuration(kind === 'IT' ? IT_DEFAULT_DURATION_DAYS : 180);
+  };
+
+  // Recompute early/late dates, float and the critical path from durations and predecessors.
+  const recalcSchedule = () => {
+    const cpm = computeCpm(activities);
+    const updated = activities.map((a) => ({ ...a, ...cpm[a.id] }));
+    setActivities(updated);
+    handleSaveState(updated);
   };
 
   const handleAddActivity = () => {
@@ -260,9 +288,9 @@ export const PertModalContent: React.FC<PertModalProps> = ({
   return (
     <div className="flex flex-col h-full bg-slate-950 text-slate-100 font-sans">
       {/* Top Header */}
-      <div className="flex items-center justify-between px-6 py-3.5 bg-slate-900 border-b border-slate-800 shrink-0">
-        <div className="flex items-center gap-2.5">
-          <div className="p-2 bg-indigo-600/20 text-indigo-400 rounded-lg border border-indigo-500/30">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-6 py-3.5 bg-slate-900 border-b border-slate-800 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="p-2 bg-indigo-600/20 text-indigo-400 rounded-lg border border-indigo-500/30 shrink-0">
             <Activity className="w-5 h-5" />
           </div>
           <div>
@@ -352,6 +380,18 @@ export const PertModalContent: React.FC<PertModalProps> = ({
                 className="w-full mt-1 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white"
               />
             </div>
+          </div>
+
+          {/* Project type: construction or IT / ICT */}
+          <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl space-y-2">
+            <h3 className="text-xs font-bold text-blue-400 uppercase tracking-wider">Project Type</h3>
+            <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="Project type">
+              {([['CONSTRUCTION', 'Construction'], ['IT', 'Information Technology (ICT)']] as const).map(([k, label]) => (
+                <button key={k} type="button" aria-pressed={projectKind === k} onClick={() => switchKind(k)}
+                  className={`py-1.5 px-2 rounded-lg text-xs font-semibold cursor-pointer ${projectKind === k ? 'bg-blue-600 text-white' : 'bg-slate-950 text-slate-400 border border-slate-800 hover:text-slate-200'}`}>{label}</button>
+              ))}
+            </div>
+            <button type="button" onClick={recalcSchedule} className="text-[11px] text-blue-400 hover:text-blue-300 cursor-pointer">Recalculate dates, float and critical path from predecessors</button>
           </div>
 
           {/* Activities List */}
@@ -455,7 +495,7 @@ export const PertModalContent: React.FC<PertModalProps> = ({
               {/* Header */}
               <div className="text-center border-b-2 border-slate-900 pb-3 mb-4">
                 <h1 className="text-base font-black tracking-wide uppercase text-slate-900">{companyName || 'CONTRACTOR / FIRM NAME'}</h1>
-                <p className="text-[10px] text-slate-600 uppercase font-semibold">PERT / CPM NETWORK & ACTIVITY PROGRESS SCHEDULE</p>
+                <p className="text-[10px] text-slate-600 uppercase font-semibold">PERT / CPM NETWORK & ACTIVITY PROGRESS SCHEDULE{projectKind === 'IT' ? ' (INFORMATION TECHNOLOGY / ICT PROJECT)' : ''}</p>
                 <p className="text-[10px] text-blue-900 font-bold mt-0.5">Total Contract Time: {contractDuration} Calendar Days</p>
               </div>
 
@@ -521,7 +561,7 @@ export const PertModalContent: React.FC<PertModalProps> = ({
               <div className="p-3 bg-slate-50 border border-slate-300 rounded text-[10px] space-y-1 text-slate-700">
                 <p className="font-bold text-slate-900 uppercase">PERT/CPM SCHEDULE UNDERTAKING:</p>
                 <p>
-                  The critical path activities indicated above form the statutory baseline schedule for tracking project execution and determining any contractor or owner-attributable time delays in accordance with DPWH/RA 9184 contract guidelines.
+                  The critical path activities indicated above form the baseline schedule for tracking project execution and determining any contractor- or owner-attributable time delays under the Contract, RA 12009 and its IRR (or RA 9184 for contracts procured under it).
                 </p>
               </div>
             </div>

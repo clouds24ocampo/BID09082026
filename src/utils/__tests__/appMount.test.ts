@@ -41,6 +41,7 @@ import { PackagingCoversView } from '../../components/covers/PackagingCoversView
 import { TenantSettingsView } from '../../components/settings/TenantSettingsView';
 import { CompanyProfileView } from '../../components/profile/CompanyProfileView';
 import { ProjectProfileView } from '../../components/projects/ProjectProfileView';
+import { AuditTrailView } from '../../components/audit/AuditTrailView';
 import PowModal from '../../components/vault/templates/POW';
 
 describe('App Root Render Test', () => {
@@ -108,6 +109,7 @@ describe('App Root Render Test', () => {
     expect(renderWithAuth(React.createElement(FormsDirectoryView))).toBeDefined();
     expect(renderWithAuth(React.createElement(CompanyProfileView))).toBeDefined();
     expect(renderWithAuth(React.createElement(TenantSettingsView))).toBeDefined();
+    expect(renderWithAuth(React.createElement(AuditTrailView, { onNavigateTab: () => {} }))).toBeDefined();
     expect(renderWithAuth(React.createElement(PowModal, { tenant: mockTenant as any, setActiveTab: () => {} }))).toBeDefined();
   });
 });

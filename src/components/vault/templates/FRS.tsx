@@ -2,10 +2,12 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Calculator, Plus, Trash2 } from 'lucide-react';
 import { autoFitPageChunks, calculateRowHeight } from '../../../utils/autoFitEngine';
 import { legalPagesToPdfDataUrl } from '../../../utils/legalPagesPdf';
+import type { BsLike } from '../../../utils/paymentAmounts';
 import {
   emptyFrs, formStorageKey, FrsRecord, frsResult, MoneyRow, readFormState, readFrs, swaTotals,
 } from '../../../utils/paymentFormData';
-import { Field, FormModalFrame, FormShell, INPUT_CLS, LegalPage, Panel, PaymentFormProps, peso, useLegalPdfActions } from './paymentFormShell';
+import { applyBillingStatement, compareBsWithFrs, hasBilling } from '../../../utils/paymentAmounts';
+import { ContractAmountField, Field, FormModalFrame, FormShell, INPUT_CLS, LegalPage, OverrideNote, Panel, PaymentFormProps, peso, useContractAmount, useLegalPdfActions } from './paymentFormShell';
 
 const FRS_ROOT_ID = 'frs-print-root';
 
@@ -35,13 +37,19 @@ export const FrsModalContent: React.FC<PaymentFormProps> = ({
   tenant, activeProjectRefNo = '', activeProjectTitle = '', activeProcuringEntity = '', contractAmount = 0, onSaveAndComplete, onClose,
 }) => {
   const tenantId = tenant?.id || 'default';
+  // Contract price: Financial Bid Form total (centavo-exact), with a flagged manual override.
+  const savedFrs = React.useMemo(() => readFrs(tenantId, activeProjectRefNo), []); // eslint-disable-line react-hooks/exhaustive-deps
+  const amt = useContractAmount(tenantId, activeProjectRefNo, contractAmount, { override: (savedFrs as any)?.amountOverride, legacy: savedFrs?.originalPrice });
+  // The Billing Statement is the single input for this billing's gross, variation orders and price.
+  const [bs, setBs] = useState<BsLike | null>(() => readFormState<BsLike>('bs', tenantId, activeProjectRefNo));
   const [rec, setRec] = useState<FrsRecord>(() => {
-    const saved = readFrs(tenantId, activeProjectRefNo);
-    if (saved) return saved;
+    const saved = savedFrs;
+    const bsNow = readFormState<BsLike>('bs', tenantId, activeProjectRefNo);
+    if (saved) return saved.billingLinked !== false && hasBilling(bsNow) ? applyBillingStatement(saved, bsNow) : saved;
     const fresh = emptyFrs(contractAmount);
     fresh.finalValueOfWork = swaTotals(readFormState('swa', tenantId, activeProjectRefNo)).totalToDate;
     fresh.liquidatedDamages = Number(readFormState<any>('sote', tenantId, activeProjectRefNo)?.liquidatedDamages) || 0;
-    return fresh;
+    return hasBilling(bsNow) ? applyBillingStatement(fresh, bsNow) : fresh;
   });
   const [preparedBy, setPreparedBy] = useState(tenant?.authorizedSignatory?.name || '');
   const [preparedByTitle, setPreparedByTitle] = useState(tenant?.authorizedSignatory?.title || 'Authorized Representative');
@@ -51,10 +59,20 @@ export const FrsModalContent: React.FC<PaymentFormProps> = ({
   const set = <K extends keyof FrsRecord>(k: K, v: FrsRecord[K]) => setRec((r) => ({ ...r, [k]: v }));
   const out = useMemo(() => frsResult(rec), [rec]);
 
-  const persist = () => {
-    try { localStorage.setItem(formStorageKey('frs', tenantId, activeProjectRefNo), JSON.stringify(rec)); } catch (e) { console.error('[FRS] Save state error:', e); }
+  // Keep the original price equal to the contract amount (Bid Form, or the flagged override).
+  useEffect(() => { if (amt.amount > 0 && rec.originalPrice !== amt.amount) setRec((r) => ({ ...r, originalPrice: amt.amount })); }, [amt.amount]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const pullBilling = () => {
+    const fresh = readFormState<BsLike>('bs', tenantId, activeProjectRefNo);
+    setBs(fresh);
+    if (hasBilling(fresh)) setRec((r) => applyBillingStatement(r, fresh, amt.amount));
   };
-  useEffect(persist, [rec]); // keep downstream forms (FPL, BS) in sync
+  const compare = useMemo(() => compareBsWithFrs(rec, bs), [rec, bs]);
+
+  const persist = () => {
+    try { localStorage.setItem(formStorageKey('frs', tenantId, activeProjectRefNo), JSON.stringify({ ...rec, amountOverride: amt.override, contractAmountSource: amt.resolved.source })); } catch (e) { console.error('[FRS] Save state error:', e); }
+  };
+  useEffect(persist, [rec, amt.override]); // keep downstream forms (FPL, BS) in sync
 
   const fillFromSwa = () => set('finalValueOfWork', swaTotals(readFormState('swa', tenantId, activeProjectRefNo)).totalToDate);
   const fillFromSote = () => set('liquidatedDamages', Number(readFormState<any>('sote', tenantId, activeProjectRefNo)?.liquidatedDamages) || 0);
@@ -91,15 +109,38 @@ export const FrsModalContent: React.FC<PaymentFormProps> = ({
             <option value="RA_9184">RA 9184 (legacy)</option>
           </select>
         </Field>
-        <Field label="Original contract price (PHP)">
-          <input className={INPUT_CLS + ' font-mono'} type="number" min={0} value={rec.originalPrice || ''} onChange={(e) => set('originalPrice', Number(e.target.value))} />
-        </Field>
+        <ContractAmountField amt={amt} label="Original contract price (PHP)" />
         <Field label="Approved variation orders">
           <RowsEditor rows={rec.variationOrders} onChange={(r) => set('variationOrders', r)} placeholder="e.g. VO No. 1" />
         </Field>
         <Field label="Approved deductive change orders">
           <RowsEditor rows={rec.deductiveOrders} onChange={(r) => set('deductiveOrders', r)} placeholder="e.g. Deductive CO No. 1" />
         </Field>
+      </Panel>
+
+      <Panel title="Billing Statement (single input)">
+        <p className={`text-[11px] ${hasBilling(bs) ? 'text-emerald-300' : 'text-amber-300'}`} data-testid="frs-bs-status">
+          {hasBilling(bs)
+            ? `Pulled from the Billing Statement: gross billing ${peso(Number(bs!.grossAccomplishedThisPeriod) || 0)}, variation orders ${peso(Number(bs!.approvedVariationOrders) || 0)}.`
+            : 'No Billing Statement with a gross billing is saved yet. Fill the Billing Statement once; this sheet pulls it.'}
+        </p>
+        <label className="flex items-center gap-2 text-xs text-slate-300">
+          <input type="checkbox" checked={rec.billingLinked !== false} onChange={(e) => set('billingLinked', e.target.checked)} />
+          Keep in sync with the Billing Statement
+        </label>
+        <button type="button" onClick={pullBilling} className="text-[11px] font-bold text-blue-300 hover:text-blue-200 cursor-pointer text-left">Pull from Billing Statement now</button>
+        {compare.length > 0 && (
+          <table className="w-full text-[10px] font-mono" data-testid="frs-bs-compare">
+            <thead><tr className="text-slate-500 text-left"><th /><th className="text-right">FRS</th><th className="text-right">Billing Stmt</th></tr></thead>
+            <tbody>
+              {compare.map((c) => (
+                <tr key={c.label} className={c.ok ? 'text-slate-300' : 'text-red-300'}>
+                  <td>{c.ok ? '' : '! '}{c.label}</td><td className="text-right">{peso(c.frs)}</td><td className="text-right">{peso(c.bs)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
       </Panel>
 
       <Panel title="Work accomplished & previous payments">
@@ -187,7 +228,7 @@ export const FrsModalContent: React.FC<PaymentFormProps> = ({
 
           <table className="w-full text-[12px]">
             <tbody>
-              <Line label="ORIGINAL CONTRACT PRICE" value={rec.originalPrice} bold />
+              <Line label="ORIGINAL CONTRACT PRICE (per Financial Bid Form)" value={rec.originalPrice} bold />
               <Line label={`Approved variation orders (${rec.variationOrders.length})`} value={rec.variationOrders.reduce((a, r) => a + (Number(r.amount) || 0), 0)} indent />
               <Line label={`Approved deductive change orders (${rec.deductiveOrders.length})`} value={rec.deductiveOrders.reduce((a, r) => a + (Number(r.amount) || 0), 0)} minus indent />
               <Line label="FINAL CONTRACT PRICE" value={out.finalContractPrice} bold />
@@ -210,6 +251,7 @@ export const FrsModalContent: React.FC<PaymentFormProps> = ({
             </tbody>
           </table>
 
+          <OverrideNote amt={amt} />
           <p className="mt-4 text-[10.5px] text-slate-600">
             {rec.finalAcceptanceIssued
               ? 'Retention withheld on progress payments is due for release upon final acceptance, subject to the contract and applicable accounting and auditing rules.'

@@ -4,6 +4,7 @@ import { PDFDocument } from 'pdf-lib';
 import html2canvas from 'html2canvas';
 import { getOpportunityProjects, OpportunityProjectOption } from '../../../utils/opportunityProjects';
 import VaultErrorBoundary from '../../common/VaultErrorBoundary';
+import { emptySignoffs, mergeSignoffs, SignoffBlock, SignoffControls, SignoffPair } from './paymentFormShell';
 import {
   X,
   Download,
@@ -81,6 +82,8 @@ export const MpdsModalContent: React.FC<MpdsModalProps> = ({
   const [signatoryName, setSignatoryName] = useState<string>(tenant?.authorizedSignatory?.name || '');
   const [signatoryTitle, setSignatoryTitle] = useState<string>(tenant?.authorizedSignatory?.title || 'Authorized Managing Officer');
 
+  // Prepared by / Approved by (name, position, date) printed at the bottom of the sheet.
+  const [signoffs, setSignoffs] = useState<SignoffPair>(() => emptySignoffs(tenant?.authorizedSignatory?.name || '', tenant?.authorizedSignatory?.title || ''));
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const projectScopeKey = (projectRefNo || selectedOppId || activeProjectRefNo || 'default').replace(/[^a-zA-Z0-9]/g, '_');
 
@@ -112,6 +115,7 @@ export const MpdsModalContent: React.FC<MpdsModalProps> = ({
         if (parsed.procuringEntity) setProcuringEntity(parsed.procuringEntity);
         if (parsed.contractDuration) setContractDuration(parsed.contractDuration);
         if (Array.isArray(parsed.rows) && parsed.rows.length > 0) setRows(parsed.rows);
+        if (parsed.signoffs && typeof parsed.signoffs === 'object') setSignoffs((cur) => mergeSignoffs(parsed.signoffs, cur));
         if (parsed.signatoryName) setSignatoryName(parsed.signatoryName);
         if (parsed.signatoryTitle) setSignatoryTitle(parsed.signatoryTitle);
         return;
@@ -142,6 +146,7 @@ export const MpdsModalContent: React.FC<MpdsModalProps> = ({
       procuringEntity,
       contractDuration,
       rows: newRows || rows,
+      signoffs,
       signatoryName,
       signatoryTitle
     };
@@ -262,9 +267,9 @@ export const MpdsModalContent: React.FC<MpdsModalProps> = ({
   return (
     <div className="flex flex-col h-full bg-slate-950 text-slate-100 font-sans">
       {/* Top Header */}
-      <div className="flex items-center justify-between px-6 py-3.5 bg-slate-900 border-b border-slate-800 shrink-0">
-        <div className="flex items-center gap-2.5">
-          <div className="p-2 bg-blue-600/20 text-blue-400 rounded-lg border border-blue-500/30">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-6 py-3.5 bg-slate-900 border-b border-slate-800 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="p-2 bg-blue-600/20 text-blue-400 rounded-lg border border-blue-500/30 shrink-0">
             <Users className="w-5 h-5" />
           </div>
           <div>
@@ -424,6 +429,7 @@ export const MpdsModalContent: React.FC<MpdsModalProps> = ({
               ))}
             </div>
           </div>
+          <SignoffControls value={signoffs} onChange={setSignoffs} />
         </div>
 
         {/* Right Preview Sheet (7 cols) */}
@@ -510,6 +516,8 @@ export const MpdsModalContent: React.FC<MpdsModalProps> = ({
                   <p className="text-slate-600 text-[11px]">{signatoryTitle}</p>
                 </div>
               </div>
+
+              <div className="mt-5"><SignoffBlock value={signoffs} /></div>
 
               <div className="mt-4 pt-2 border-t border-slate-100 flex justify-end items-center text-[9px] text-slate-400 font-mono">
                 <span>Page 1 of 1</span>

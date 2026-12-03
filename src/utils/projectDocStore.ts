@@ -2,6 +2,8 @@
 // Same localStorage keys and IndexedDB blob keys the Project Status view already uses,
 // so both views read and write the same data.
 import { savePdfData, loadPdfData, deletePdfData } from './vaultIndexedDB';
+import { prepareUpload } from './fileCompression';
+import { recordAuditLog } from './auditStore';
 import type { ProjectDocAttachment } from '../components/projects/ProjectProfileView';
 
 export type ProjectDocCategory = 'WIN_DOCS' | 'FINAL_PAYMENT' | 'STATUTORY';
@@ -12,6 +14,28 @@ const META_PREFIX: Record<ProjectDocCategory, string> = {
   FINAL_PAYMENT: 'bidocs_final_payment_docs',
   STATUTORY: 'bidocs_statutory_docs',
 };
+
+/** Fired after any slot is saved or removed, so every open view (Project Status, Payment Documents) refreshes. */
+export const PROJECT_DOCS_EVENT = 'bidocs:project-docs-updated';
+const announce = (cat: ProjectDocCategory, tenantId: string, scope: string) => {
+  try {
+    if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(PROJECT_DOCS_EVENT, { detail: { cat, tenantId, scope } }));
+  } catch { /* no DOM */ }
+};
+
+/**
+ * The scope every document slot of a project is stored under. Project Status and Payment Documents must both call this,
+ * so one project is one set of slots. (Not sanitised on purpose: existing saved files are keyed by the raw reference.
+ * New direct projects get a sanitised reference at creation, see sanitizeProjectRef.)
+ */
+export const projectDocScope = (p: { projectReferenceNumber?: string; philgepsRefNo?: string; refNo?: string } | null | undefined): string =>
+  p ? p.projectReferenceNumber || p.philgepsRefNo || p.refNo || '' : '';
+
+export const loadAllProjectDocMetas = (tenantId: string, scope: string): Record<ProjectDocCategory, ProjectDocMeta> => ({
+  WIN_DOCS: loadProjectDocMeta('WIN_DOCS', tenantId, scope),
+  FINAL_PAYMENT: loadProjectDocMeta('FINAL_PAYMENT', tenantId, scope),
+  STATUTORY: loadProjectDocMeta('STATUTORY', tenantId, scope),
+});
 
 export const projectDocMetaKey = (cat: ProjectDocCategory, tenantId: string, scope: string) =>
   `${META_PREFIX[cat]}_${tenantId}_${scope}`;
@@ -54,6 +78,27 @@ export const saveProjectDoc = async (
     uploadedAt: new Date().toISOString(),
   };
   writeMeta(cat, tenantId, scope, meta);
+  announce(cat, tenantId, scope);
+
+  try {
+    recordAuditLog({
+      tenantId,
+      actor: { name: 'Authorized User' },
+      action: 'DOCUMENT_UPLOAD',
+      entityType: 'DOCUMENT',
+      entityId: `${scope}_${slotKey}`,
+      entityName: `${slotTitle} (${cat})`,
+      summary: `Project document uploaded: ${slotTitle} (${file.fileName}) for project ${scope}`,
+      details: {
+        category: cat,
+        scope,
+        slotKey,
+        fileName: file.fileName,
+        sizeBytes: file.sizeBytes,
+      },
+    });
+  } catch (_) {}
+
   return meta;
 };
 
@@ -69,6 +114,21 @@ export const deleteProjectDoc = async (
   const meta = loadProjectDocMeta(cat, tenantId, scope);
   delete meta[slotKey];
   writeMeta(cat, tenantId, scope, meta);
+  announce(cat, tenantId, scope);
+
+  try {
+    recordAuditLog({
+      tenantId,
+      actor: { name: 'Authorized User' },
+      action: 'DOCUMENT_DELETE',
+      entityType: 'DOCUMENT',
+      entityId: `${scope}_${slotKey}`,
+      entityName: `${slotKey} (${cat})`,
+      summary: `Project document deleted: slot ${slotKey} (${cat}) from project ${scope}`,
+      details: { category: cat, scope, slotKey },
+    });
+  } catch (_) {}
+
   return meta;
 };
 
@@ -85,10 +145,16 @@ export const loadProjectDocBlob = async (
   }
 };
 
-export const readFileAsDataUrl = (file: File): Promise<string> =>
-  new Promise((resolve, reject) => {
-    const r = new FileReader();
-    r.onload = () => resolve(r.result as string);
-    r.onerror = () => reject(r.error);
-    r.readAsDataURL(file);
-  });
+export const readFileAsDataUrl = async (file: File): Promise<string> => {
+  try {
+    const prepared = await prepareUpload(file);
+    return prepared.dataUrl;
+  } catch {
+    return new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(r.result as string);
+      r.onerror = () => reject(r.error);
+      r.readAsDataURL(file);
+    });
+  }
+};

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { prepareUpload } from '../../../utils/fileCompression';
 import { Tenant } from '../../../types';
 import { PDFDocument } from 'pdf-lib';
 import {
@@ -20,13 +21,52 @@ import html2canvas from 'html2canvas';
 export interface EquipmentItemRow {
   id: string;
   description: string;
+  /** Older saves kept model and capacity together here; new saves use `model` + `capacity`. */
   modelCapacity: string;
+  model?: string;
+  capacity?: string;
   serialNo: string;
   status: 'Owned' | 'Leased' | 'Under Purchase';
+  location?: string;
+  condition?: string;
   proofRef: string;
   attachedPdfId?: string;
   attachedPdfName?: string;
 }
+
+/** Textarea that grows with its content so wrapped text is never clipped (also in the exported PDF). */
+const AutoTextarea: React.FC<{
+  value: string;
+  onChange: (v: string) => void;
+  placeholder?: string;
+  className?: string;
+}> = ({ value, onChange, placeholder, className }) => {
+  const ref = React.useRef<HTMLTextAreaElement | null>(null);
+  React.useLayoutEffect(() => {
+    const el = ref.current;
+    if (el) {
+      el.style.height = 'auto';
+      el.style.height = `${el.scrollHeight}px`;
+    }
+  }, [value]);
+  return (
+    <textarea
+      ref={ref}
+      rows={1}
+      value={value}
+      placeholder={placeholder}
+      onChange={(e) => onChange(e.target.value)}
+      className={`${className ?? ''} resize-none overflow-hidden block`}
+    />
+  );
+};
+
+const formatSubmission = (raw: string): string => {
+  if (!raw) return '';
+  const d = new Date(raw);
+  if (!/^\d{4}-\d{2}-\d{2}/.test(raw) || isNaN(d.getTime())) return raw;
+  return d.toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true });
+};
 
 export interface PageRow {
   item: EquipmentItemRow;
@@ -147,7 +187,7 @@ export const ContractorsMajorEquipment: React.FC<ContractorsMajorEquipmentProps>
   const [projectRefNo, setProjectRefNo] = useState(activeProjectRefNo || '');
   const [projectTitle, setProjectTitle] = useState(activeProjectTitle || '');
   const [procuringEntity, setProcuringEntity] = useState(activeProcuringEntity || '');
-  const [, setSolicitationNumber] = useState(propSolicitationNumber || '');
+  const [solicitationNumber, setSolicitationNumber] = useState(propSolicitationNumber || '');
   const [dateTimeSubmitted, setDateTimeSubmitted] = useState(propDateTimeSubmitted || todayStr);
 
   const [signatoryName, setSignatoryName] = useState(tenant?.authorizedSignatory?.name || '');
@@ -167,8 +207,9 @@ export const ContractorsMajorEquipment: React.FC<ContractorsMajorEquipmentProps>
   useEffect(() => {
     const list = getOpportunityProjects(tenant?.id);
     setOppProjects(list);
-    if (list.length > 0 && !selectedOppId) {
-      const first = list[0];
+    // The project the template was opened for (never silently the first opportunity: data would be saved under the wrong project).
+    const first = activeProjectRefNo ? list.find((p) => p.refNo === activeProjectRefNo || p.id === activeProjectRefNo) : list[0];
+    if (first && !selectedOppId) {
       setSelectedOppId(first.id);
       setProjectRefNo(first.refNo);
       setProjectTitle(first.title);
@@ -213,14 +254,17 @@ export const ContractorsMajorEquipment: React.FC<ContractorsMajorEquipmentProps>
 
   // Add new equipment row directly after the last item row
   const handleAddNewEquipmentRow = () => {
-    const newRowNumber = items.length + 1;
     const newRow: EquipmentItemRow = {
-      id: `eq-${Date.now()}-${newRowNumber}`,
-      description: `New Equipment Unit Description ${newRowNumber}`,
-      modelCapacity: 'Model / Serial / Capacity Specification',
-      serialNo: `SN-${Date.now().toString().slice(-6)}`,
+      id: `eq-${Date.now()}-${items.length + 1}`,
+      description: '',
+      modelCapacity: '',
+      model: '',
+      capacity: '',
+      serialNo: '',
       status: 'Owned',
-      proofRef: 'Official Purchase Receipt / Certificate of Registration'
+      location: '',
+      condition: '',
+      proofRef: ''
     };
     saveItems([...items, newRow]);
   };
@@ -259,9 +303,8 @@ export const ContractorsMajorEquipment: React.FC<ContractorsMajorEquipmentProps>
 
     const targetId = activeUploadTarget;
 
-    const reader = new FileReader();
-    reader.onload = async () => {
-      const dataUrl = reader.result as string;
+    prepareUpload(file).then(async (prepared) => {
+      const dataUrl = prepared.dataUrl;
       if (dataUrl) {
         const pdfKey = `equip_proof_${targetId}_${Date.now()}`;
         try {
@@ -279,8 +322,7 @@ export const ContractorsMajorEquipment: React.FC<ContractorsMajorEquipmentProps>
           alert('Could not save PDF to browser storage.');
         }
       }
-    };
-    reader.readAsDataURL(file);
+    }).catch(() => alert('The file could not be read.'));
     e.target.value = '';
   };
 
@@ -312,8 +354,14 @@ export const ContractorsMajorEquipment: React.FC<ContractorsMajorEquipmentProps>
 
     const getRowHeight = (row: EquipmentItemRow) => {
       const desc = row.description || '';
-      const lines = Math.max(1, Math.ceil((desc.length || 1) / 45));
-      return Math.max(38, 16 + lines * 13);
+      const lines = Math.max(
+        1,
+        Math.ceil((desc.length || 1) / 26),
+        Math.ceil((row.proofRef || '').length / 24),
+        Math.ceil((row.model ?? row.modelCapacity ?? '').length / 16),
+        Math.ceil((row.location || '').length / 12),
+      );
+      return Math.max(38, 14 + lines * 11);
     };
 
     const rowHeights = items.map((it) => getRowHeight(it));
@@ -462,7 +510,6 @@ export const ContractorsMajorEquipment: React.FC<ContractorsMajorEquipmentProps>
       for (const it of items) {
         if (it.attachedPdfId) {
           try {
-            console.log(`[ContractorsMajorEquipment] Loading proof PDF for ${it.description} (key: ${it.attachedPdfId})`);
             const proofPdfData = await loadPdfData(it.attachedPdfId);
             if (proofPdfData) {
               let pdfBytes: Uint8Array;
@@ -484,7 +531,6 @@ export const ContractorsMajorEquipment: React.FC<ContractorsMajorEquipmentProps>
               const srcPdf = await PDFDocument.load(pdfBytes);
               const copiedPages = await pdfDoc.copyPages(srcPdf, srcPdf.getPageIndices());
               copiedPages.forEach(p => pdfDoc.addPage(p));
-              console.log(`[ContractorsMajorEquipment] Successfully appended ${copiedPages.length} proof pages for ${it.description}`);
             } else {
               console.warn(`[ContractorsMajorEquipment] No PDF data found for key ${it.attachedPdfId}`);
             }
@@ -517,6 +563,7 @@ export const ContractorsMajorEquipment: React.FC<ContractorsMajorEquipmentProps>
   const handleExportPdf = async () => {
     setIsProcessing(true);
     try {
+      if (items.length > 0) saveItems(items); // commit what is on screen so the merged bid package prints exactly this list
       const dataUrl = await generateEquipmentPdfDataUrl();
       if (dataUrl) {
         const cleanCode = item.code.replace(/[^a-zA-Z0-9]/g, '');
@@ -637,9 +684,9 @@ export const ContractorsMajorEquipment: React.FC<ContractorsMajorEquipmentProps>
       <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-[98vw] xl:max-w-[1100px] overflow-hidden shadow-2xl animate-scaleIn my-auto max-h-[96vh] flex flex-col print:border-none print:shadow-none print:max-h-none print:bg-white">
 
         {/* Modal Top Header Bar */}
-        <div className="p-3 sm:p-4 border-b border-slate-800 flex items-center justify-between bg-slate-900/95 sticky top-0 z-30 shrink-0 print:hidden no-export">
-          <div className="flex items-center gap-3">
-            <div className="p-2 bg-emerald-500/10 text-emerald-400 rounded-xl border border-emerald-500/20">
+        <div className="p-3 sm:p-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-900/95 sticky top-0 z-30 shrink-0 print:hidden no-export">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="p-2 bg-emerald-500/10 text-emerald-400 rounded-xl border border-emerald-500/20 shrink-0">
               <ShieldCheck className="w-5 h-5" />
             </div>
             <div>
@@ -767,11 +814,29 @@ export const ContractorsMajorEquipment: React.FC<ContractorsMajorEquipmentProps>
             {showMetadataInputs && (
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2 border-t border-slate-800/80 text-xs">
                 <div>
-                  <label className="block text-[10px] uppercase font-bold text-slate-400 mb-0.5">Project Ref No</label>
+                  <label className="block text-[10px] uppercase font-bold text-slate-400 mb-0.5">PhilGEPS / mGEPS Ref. No.</label>
                   <input
                     type="text"
                     value={projectRefNo}
                     onChange={(e) => setProjectRefNo(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-slate-200 font-mono text-xs focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] uppercase font-bold text-slate-400 mb-0.5">Solicitation No.</label>
+                  <input
+                    type="text"
+                    value={solicitationNumber}
+                    onChange={(e) => setSolicitationNumber(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-slate-200 font-mono text-xs focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] uppercase font-bold text-slate-400 mb-0.5">Date &amp; Time of Submission</label>
+                  <input
+                    type="datetime-local"
+                    value={/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(dateTimeSubmitted) ? dateTimeSubmitted.substring(0, 16) : ''}
+                    onChange={(e) => setDateTimeSubmitted(e.target.value)}
                     className="w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-slate-200 font-mono text-xs focus:outline-none focus:border-blue-500"
                   />
                 </div>
@@ -827,9 +892,10 @@ export const ContractorsMajorEquipment: React.FC<ContractorsMajorEquipmentProps>
                         <>
                           {/* Project Metadata Top Banner */}
                           <div className="border-b-2 border-slate-900 pb-1.5 space-y-0.5 font-mono text-[9px] text-slate-950 font-bold shrink-0">
-                            <div className="flex items-center justify-between">
-                              <span>PROJECT REF. NO: <strong className="text-blue-950">{projectRefNo}</strong></span>
-                              <span>DATE: <strong>{dateTimeSubmitted}</strong></span>
+                            <div className="flex items-center justify-between gap-2">
+                              <span>PHILGEPS REF. NO.: <strong className="text-blue-950">{projectRefNo}</strong></span>
+                              <span>SOLICITATION NO.: <strong className="text-blue-950">{solicitationNumber}</strong></span>
+                              <span>DATE &amp; TIME OF SUBMISSION: <strong>{formatSubmission(dateTimeSubmitted)}</strong></span>
                             </div>
                             <div className="truncate">
                               <span>NAME OF PROJECT: <strong className="text-slate-950">{projectTitle}</strong></span>
@@ -866,59 +932,90 @@ export const ContractorsMajorEquipment: React.FC<ContractorsMajorEquipmentProps>
                         </div>
                       )}
 
-                      {/* EQUIPMENT TABLE (PORTRAIT FIT) */}
+                      {/* EQUIPMENT TABLE (PORTRAIT FIT) - standard PBD "List of Contractor's Major Equipment Units" columns */}
                       <div className="overflow-hidden border-2 border-slate-900 rounded-lg">
-                        <table className="w-full border-collapse text-[9.5px]">
+                        <table className="w-full border-collapse text-[9px] table-fixed">
+                          <colgroup>
+                            <col style={{ width: '26px' }} />
+                            <col style={{ width: '150px' }} />
+                            <col style={{ width: '96px' }} />
+                            <col style={{ width: '86px' }} />
+                            <col style={{ width: '80px' }} />
+                            <col style={{ width: '56px' }} />
+                            <col style={{ width: '74px' }} />
+                            <col style={{ width: '60px' }} />
+                            <col style={{ width: '126px' }} />
+                            <col className="print:hidden no-export" style={{ width: '28px' }} />
+                          </colgroup>
                           <thead>
-                            <tr className="bg-slate-900 text-white font-mono font-bold text-center border-b-2 border-slate-900">
-                              <th className="py-1.5 px-1 border-r border-slate-700 w-8">#</th>
-                              <th className="py-1.5 px-1.5 border-r border-slate-700 w-[300px]">Equipment Description</th>
-                              <th className="py-1.5 px-1.5 border-r border-slate-700 w-[100px]">Capacity / Model / Serial No.</th>
-                              <th className="py-1.5 px-1.5 border-r border-slate-700 w-[60px]">Status</th>
-                              <th className="py-1.5 px-1.5 border-r border-slate-700 w-[100px]">Proof of Ownership / Reference</th>
-                              <th className="py-1.5 px-1 w-8 print:hidden no-export">Act</th>
+                            <tr className="bg-slate-900 text-white font-mono font-bold text-center border-b-2 border-slate-900 text-[8px] leading-tight">
+                              <th className="py-1.5 px-0.5 border-r border-slate-700">Item No.</th>
+                              <th className="py-1.5 px-1 border-r border-slate-700">Description / Equipment Name</th>
+                              <th className="py-1.5 px-1 border-r border-slate-700">Model / Type</th>
+                              <th className="py-1.5 px-1 border-r border-slate-700">Capacity / Size / Rated Power</th>
+                              <th className="py-1.5 px-1 border-r border-slate-700">Plate No. / Serial No.</th>
+                              <th className="py-1.5 px-1 border-r border-slate-700">Ownership</th>
+                              <th className="py-1.5 px-1 border-r border-slate-700">Location</th>
+                              <th className="py-1.5 px-1 border-r border-slate-700">Condition</th>
+                              <th className="py-1.5 px-1 border-r border-slate-700">Proof of Availability / Ownership</th>
+                              <th className="py-1.5 px-1 print:hidden no-export">Act</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-300">
                             {chunk.map(({ item: rowItem, index: itemIdx }) => {
+                              const cellCls = 'w-full bg-transparent border-none text-slate-950 focus:outline-none focus:bg-blue-50 font-serif text-[8.5px] py-0 leading-tight';
                               return (
-                                <tr key={rowItem.id} className="hover:bg-slate-50 transition">
-                                  <td className="py-1 px-1 border-r border-slate-300 text-center font-mono font-bold text-slate-950 text-[9px]">
+                                <tr key={rowItem.id} className="hover:bg-slate-50 transition align-top">
+                                  <td className="py-1 px-0.5 border-r border-slate-300 text-center font-mono font-bold text-slate-950 text-[9px]">
                                     {itemIdx + 1}
                                   </td>
 
-                                  {/* Equipment Description */}
-                                  <td className="py-1 px-1.5 border-r border-slate-300 font-serif">
-                                    <textarea
-                                      rows={1}
+                                  {/* Description / Equipment Name */}
+                                  <td className="py-1 px-1 border-r border-slate-300 font-serif">
+                                    <AutoTextarea
                                       value={rowItem.description}
-                                      onChange={(e) => handleUpdateItem(rowItem.id, 'description', e.target.value)}
-                                      className="w-full bg-transparent border-none text-slate-950 font-bold focus:outline-none focus:bg-blue-50 font-serif resize-none text-[9.5px] py-0 leading-tight"
+                                      onChange={(v) => handleUpdateItem(rowItem.id, 'description', v)}
+                                      placeholder="Equipment name"
+                                      className={`${cellCls} font-bold`}
                                     />
                                   </td>
 
-                                  {/* Capacity / Model / Serial No. */}
-                                  <td className="py-1 px-1.5 border-r border-slate-300 font-mono text-[8.5px]">
-                                    <input
-                                      type="text"
-                                      value={rowItem.modelCapacity}
-                                      onChange={(e) => handleUpdateItem(rowItem.id, 'modelCapacity', e.target.value)}
-                                      className="w-full bg-transparent border-none text-slate-950 font-bold focus:outline-none focus:bg-blue-50 font-mono text-[8.5px] py-0 leading-tight"
+                                  {/* Model / Type (older saves kept model and capacity in one field) */}
+                                  <td className="py-1 px-1 border-r border-slate-300">
+                                    <AutoTextarea
+                                      value={rowItem.model ?? rowItem.modelCapacity ?? ''}
+                                      onChange={(v) => handleUpdateItem(rowItem.id, 'model', v)}
+                                      placeholder="Model / type"
+                                      className={cellCls}
                                     />
-                                    <input
-                                      type="text"
+                                  </td>
+
+                                  {/* Capacity / Size / Rated Power */}
+                                  <td className="py-1 px-1 border-r border-slate-300">
+                                    <AutoTextarea
+                                      value={rowItem.capacity ?? ''}
+                                      onChange={(v) => handleUpdateItem(rowItem.id, 'capacity', v)}
+                                      placeholder="Capacity"
+                                      className={cellCls}
+                                    />
+                                  </td>
+
+                                  {/* Plate No. / Serial No. */}
+                                  <td className="py-1 px-1 border-r border-slate-300">
+                                    <AutoTextarea
                                       value={rowItem.serialNo}
-                                      onChange={(e) => handleUpdateItem(rowItem.id, 'serialNo', e.target.value)}
-                                      className="w-full bg-transparent border-none text-slate-600 focus:outline-none focus:bg-blue-50 font-mono text-[8px] py-0 leading-tight"
+                                      onChange={(v) => handleUpdateItem(rowItem.id, 'serialNo', v)}
+                                      placeholder="Plate / serial"
+                                      className={`${cellCls} font-mono`}
                                     />
                                   </td>
 
-                                  {/* Status (Owned / Leased / Under Purchase) */}
-                                  <td className="py-1 px-1 border-r border-slate-300 text-center align-middle">
+                                  {/* Ownership (Owned / Leased / Under Purchase) */}
+                                  <td className="py-1 px-0.5 border-r border-slate-300 text-center align-middle">
                                     <select
                                       value={rowItem.status}
                                       onChange={(e) => handleUpdateItem(rowItem.id, 'status', e.target.value as any)}
-                                      className="w-full bg-transparent border-0 border-none outline-none text-center font-bold font-serif text-[9px] text-slate-950 focus:bg-blue-50 cursor-pointer appearance-none py-0.5 tracking-wide"
+                                      className="w-full bg-transparent border-0 border-none outline-none text-center font-bold font-serif text-[8.5px] text-slate-950 focus:bg-blue-50 cursor-pointer appearance-none py-0.5"
                                     >
                                       <option value="Owned">Owned</option>
                                       <option value="Leased">Leased</option>
@@ -926,15 +1023,35 @@ export const ContractorsMajorEquipment: React.FC<ContractorsMajorEquipmentProps>
                                     </select>
                                   </td>
 
-                                  {/* Proof Document / PDF Attachment */}
-                                  <td className="py-1 px-1.5 border-r border-slate-300 font-mono text-[8px]">
-                                    <input
-                                      type="text"
-                                      value={rowItem.proofRef}
-                                      onChange={(e) => handleUpdateItem(rowItem.id, 'proofRef', e.target.value)}
-                                      className="w-full bg-transparent border-none text-slate-950 focus:outline-none focus:bg-blue-50 font-mono text-[8px] py-0"
+                                  {/* Location */}
+                                  <td className="py-1 px-1 border-r border-slate-300">
+                                    <AutoTextarea
+                                      value={rowItem.location ?? ''}
+                                      onChange={(v) => handleUpdateItem(rowItem.id, 'location', v)}
+                                      placeholder="Location"
+                                      className={cellCls}
                                     />
-                                    <div className="mt-0.5 flex items-center gap-1 print:hidden no-export">
+                                  </td>
+
+                                  {/* Condition */}
+                                  <td className="py-1 px-1 border-r border-slate-300">
+                                    <AutoTextarea
+                                      value={rowItem.condition ?? ''}
+                                      onChange={(v) => handleUpdateItem(rowItem.id, 'condition', v)}
+                                      placeholder="Condition"
+                                      className={cellCls}
+                                    />
+                                  </td>
+
+                                  {/* Proof of availability / ownership + PDF attachment */}
+                                  <td className="py-1 px-1 border-r border-slate-300">
+                                    <AutoTextarea
+                                      value={rowItem.proofRef}
+                                      onChange={(v) => handleUpdateItem(rowItem.id, 'proofRef', v)}
+                                      placeholder="OR/CR, lease, PO..."
+                                      className={`${cellCls} font-mono text-[8px]`}
+                                    />
+                                    <div className="mt-0.5 flex flex-wrap items-center gap-1 print:hidden no-export">
                                       <button
                                         type="button"
                                         onClick={() => {
@@ -956,7 +1073,7 @@ export const ContractorsMajorEquipment: React.FC<ContractorsMajorEquipmentProps>
                                             title={`View attached proof PDF: ${rowItem.attachedPdfName}`}
                                           >
                                             <CheckCircle2 className="w-2.5 h-2.5 text-emerald-600 shrink-0" />
-                                            <span className="truncate max-w-[90px]">{rowItem.attachedPdfName || 'Attached PDF'}</span>
+                                            <span className="truncate max-w-[60px]">{rowItem.attachedPdfName || 'Attached PDF'}</span>
                                           </button>
                                           <button
                                             type="button"
@@ -998,7 +1115,7 @@ export const ContractorsMajorEquipment: React.FC<ContractorsMajorEquipmentProps>
                             {/* ─── ADD EQUIPMENT ROW (ALWAYS DIRECTLY AFTER LAST ITEM ROW) ─── */}
                             {isLastPage && (
                               <tr className="bg-slate-50 hover:bg-blue-50/60 transition print:hidden no-export border-t-2 border-dashed border-blue-400">
-                                <td colSpan={6} className="py-2 px-3 text-center">
+                                <td colSpan={10} className="py-2 px-3 text-center">
                                   <button
                                     type="button"
                                     onClick={handleAddNewEquipmentRow}

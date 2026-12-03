@@ -1,5 +1,6 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useMemo } from 'react';
 import { Tenant } from '../../../types';
+import { loadDetailedEstimates, peso } from '../../../utils/projectFinancials';
 import { generateAndDownloadThreeLayerPdf, buildMergedThreeLayerPdfDataUrl } from '../../../utils/pdfExportEngine';
 import { getOpportunityProjects, OpportunityProjectOption } from '../../../utils/opportunityProjects';
 import { autoFitPageChunks, calculateRowHeight } from '../../../utils/autoFitEngine';
@@ -119,9 +120,11 @@ export const PriceScheduleModal: React.FC<PriceScheduleModalProps> = ({
                           (targetOppId && targetOppId !== 'default');
 
           if (isMatch) {
-            const laborCost = parseNumeric(parsed.totalLaborCost);
-            const logCost = parseNumeric(parsed.totalLogisticsCost);
-            const eqCost = parseNumeric(parsed.totalEquipmentCost);
+            // Totals recomputed from the Form L rows (centavo exact); other direct costs ride with the equipment lump.
+            const estSrc = loadDetailedEstimates({ tenantId, refNo: projectKey, oppId: targetOppId });
+            const laborCost = estSrc.found ? peso(estSrc.totals.laborCents) : parseNumeric(parsed.totalLaborCost);
+            const logCost = estSrc.found ? peso(estSrc.totals.logisticsCents) : parseNumeric(parsed.totalLogisticsCost);
+            const eqCost = estSrc.found ? peso(estSrc.totals.equipmentCents + estSrc.totals.otherCents) : parseNumeric(parsed.totalEquipmentCost);
 
             setLaborLumpSum(laborCost);
             setLogisticsLumpSum(logCost);
@@ -395,22 +398,39 @@ export const PriceScheduleModal: React.FC<PriceScheduleModalProps> = ({
   const totalProjectCost = materialsSubtotal + totalLumpSums;
 
   // Dynamic Auto-Fit Multi-Page Pagination Chunking for 13" x 8.5" Landscape Paper
+  // Real height of every rendered row (same on every page): the page breaks use these instead of a character-count guess,
+  // so no row is clipped by the fixed-size sheet.
+  const [rowH, setRowH] = useState<Record<string, number>>({});
+  const [headH, setHeadH] = useState(110); // real height of everything above the first row on page 1
+  useLayoutEffect(() => {
+    const next: Record<string, number> = {};
+    document.querySelectorAll('.priceschedule-paper tr[data-row]').forEach((tr) => { next[(tr as HTMLElement).dataset.row || ''] = Math.ceil(tr.getBoundingClientRect().height); });
+    setRowH((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
+    const first = document.querySelector('.priceschedule-paper tr[data-row]') as HTMLElement | null;
+    const paper = first?.closest('.priceschedule-paper') as HTMLElement | null;
+    if (first && paper) {
+      const hd = Math.max(110, Math.ceil(first.getBoundingClientRect().top - paper.getBoundingClientRect().top) - 20);
+      setHeadH((p) => (Math.abs(p - hd) > 2 ? hd : p));
+    }
+  });
+
   const pageChunks = useMemo(() => {
     const allRows = getAllDisplayRows();
     if (allRows.length === 0) return [[]];
 
     return autoFitPageChunks(
       allRows,
-      (row) => calculateRowHeight(row.description || '', 55, 13, 8, 22),
+      (row) => (rowH[row.id] ? rowH[row.id] + 1 : calculateRowHeight(row.description || '', 55, 13, 8, 22)),
       {
         orientation: 'landscape',
         columnCharWidth: 55,
-        headerHeightPx: 110,
+        headerHeightPx: headH,
         footerHeightPx: 180,
-        runningFooterPx: 30
+        runningFooterPx: 30,
+        safetyBufferPx: 30
       }
     );
-  }, [items, includeLumpSumsInTable, laborLumpSum, logisticsLumpSum, equipmentLumpSum, transpoPercent, taxPercent, servicesPercent]);
+  }, [items, includeLumpSumsInTable, laborLumpSum, logisticsLumpSum, equipmentLumpSum, transpoPercent, taxPercent, servicesPercent, rowH, headH]);
 
   const totalPagesCount = pageChunks.length;
 
@@ -984,7 +1004,7 @@ export const PriceScheduleModal: React.FC<PriceScheduleModalProps> = ({
                                     const isSplitCont = !!row.isSplitContinuation;
 
                                     return (
-                                      <tr key={row.id} className={`border-b border-black font-serif text-black hover:bg-slate-50/50 ${isLumpSumRow ? 'bg-purple-50/40 font-semibold' : ''} ${isSplitCont ? 'bg-slate-50/70 italic' : ''}`}>
+                                      <tr key={row.id} data-row={row.id} className={`border-b border-black font-serif text-black hover:bg-slate-50/50 ${isLumpSumRow ? 'bg-purple-50/40 font-semibold' : ''} ${isSplitCont ? 'bg-slate-50/70 italic' : ''}`}>
                                         <td className="border border-black p-1.5 text-center font-bold align-top font-mono text-[8pt]">
                                           {isSplitCont ? `${row.itemNo} (cont.)` : row.itemNo}
                                         </td>

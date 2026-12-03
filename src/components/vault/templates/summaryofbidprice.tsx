@@ -1,5 +1,6 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useMemo } from 'react';
 import { Tenant } from '../../../types';
+import { loadDetailedEstimates, peso } from '../../../utils/projectFinancials';
 import { generateAndDownloadThreeLayerPdf, buildMergedThreeLayerPdfDataUrl } from '../../../utils/pdfExportEngine';
 import { getOpportunityProjects, OpportunityProjectOption } from '../../../utils/opportunityProjects';
 import { autoFitPageChunks, calculateRowHeight } from '../../../utils/autoFitEngine';
@@ -159,9 +160,11 @@ export const SummaryOfBidPriceModal: React.FC<SummaryOfBidPriceModalProps> = ({
                           (targetOppId && targetOppId !== 'default');
 
           if (isMatch) {
-            const laborCost = parseNum(parsed.totalLaborCost);
-            const logCost = parseNum(parsed.totalLogisticsCost);
-            const eqCost = parseNum(parsed.totalEquipmentCost);
+            // Totals recomputed from the Form L rows (centavo exact); other direct costs ride with the equipment lump.
+            const estSrc = loadDetailedEstimates({ tenantId, refNo: projectKey, oppId: targetOppId });
+            const laborCost = estSrc.found ? peso(estSrc.totals.laborCents) : parseNum(parsed.totalLaborCost);
+            const logCost = estSrc.found ? peso(estSrc.totals.logisticsCents) : parseNum(parsed.totalLogisticsCost);
+            const eqCost = estSrc.found ? peso(estSrc.totals.equipmentCents + estSrc.totals.otherCents) : parseNum(parsed.totalEquipmentCost);
 
             setLaborLumpSum(laborCost);
             setLogisticsLumpSum(logCost);
@@ -349,6 +352,22 @@ export const SummaryOfBidPriceModal: React.FC<SummaryOfBidPriceModalProps> = ({
   };
 
   // Dynamic Auto-Fit Multi-Page Pagination Chunking for 13" x 8.5" Landscape Legal Paper
+  // Real height of every rendered row (same on every page): the page breaks use these instead of a character-count guess,
+  // so no row is clipped by the fixed-size sheet.
+  const [rowH, setRowH] = useState<Record<string, number>>({});
+  const [headH, setHeadH] = useState(110); // real height of everything above the first row on page 1
+  useLayoutEffect(() => {
+    const next: Record<string, number> = {};
+    document.querySelectorAll('.summarybid-paper tr[data-row]').forEach((tr) => { next[(tr as HTMLElement).dataset.row || ''] = Math.ceil(tr.getBoundingClientRect().height); });
+    setRowH((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
+    const first = document.querySelector('.summarybid-paper tr[data-row]') as HTMLElement | null;
+    const paper = first?.closest('.summarybid-paper') as HTMLElement | null;
+    if (first && paper) {
+      const hd = Math.max(110, Math.ceil(first.getBoundingClientRect().top - paper.getBoundingClientRect().top) - 20);
+      setHeadH((p) => (Math.abs(p - hd) > 2 ? hd : p));
+    }
+  });
+
   const pageChunks = useMemo(() => {
     const allRows = getAllDisplaySummaryRows();
     if (allRows.length === 0) return [[]];
@@ -356,6 +375,7 @@ export const SummaryOfBidPriceModal: React.FC<SummaryOfBidPriceModalProps> = ({
     return autoFitPageChunks(
       allRows,
       (row) => {
+        if (rowH[row.id]) return rowH[row.id] + 1;
         const itemH = calculateRowHeight(row.item || '', 45, 12, 6, 20);
         const partH = calculateRowHeight(row.particularsDescription || '', 80, 12, 6, 20);
         return Math.max(itemH, partH, 20);
@@ -363,12 +383,13 @@ export const SummaryOfBidPriceModal: React.FC<SummaryOfBidPriceModalProps> = ({
       {
         orientation: 'landscape',
         columnCharWidth: 80,
-        headerHeightPx: 110,
+        headerHeightPx: headH,
         footerHeightPx: 180,
-        runningFooterPx: 30
+        runningFooterPx: 30,
+        safetyBufferPx: 30
       }
     );
-  }, [items, includeLumpSumsInTable, laborLumpSum, logisticsLumpSum, equipmentLumpSum]);
+  }, [items, includeLumpSumsInTable, laborLumpSum, logisticsLumpSum, equipmentLumpSum, rowH, headH]);
 
   const totalPagesCount = pageChunks.length;
 
@@ -457,9 +478,9 @@ export const SummaryOfBidPriceModal: React.FC<SummaryOfBidPriceModalProps> = ({
       <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-7xl overflow-hidden shadow-2xl animate-scaleIn my-auto max-h-[96vh] flex flex-col">
         
         {/* Top Header Bar */}
-        <div className="p-4 border-b border-slate-800 flex items-center justify-between bg-slate-900/95 sticky top-0 z-20 shrink-0 no-print">
-          <div className="flex items-center gap-3">
-            <div className="p-2.5 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20">
+        <div className="p-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-900/95 sticky top-0 z-20 shrink-0 no-print">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="p-2.5 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20 shrink-0">
               <FileText className="w-5 h-5" />
             </div>
             <div>
@@ -735,7 +756,7 @@ export const SummaryOfBidPriceModal: React.FC<SummaryOfBidPriceModalProps> = ({
                             const isSplitCont = !!row.isSplitContinuation;
 
                             return (
-                              <tr key={row.id} className={`border-b border-black font-normal ${isLumpSum ? 'bg-purple-50/70 font-semibold' : ''} ${isSplitCont ? 'bg-slate-50/70 italic' : ''}`}>
+                              <tr key={row.id} data-row={row.id} className={`border-b border-black font-normal ${isLumpSum ? 'bg-purple-50/70 font-semibold' : ''} ${isSplitCont ? 'bg-slate-50/70 italic' : ''}`}>
                                 <td className="border border-black px-1.5 py-1 text-center font-bold font-mono align-top text-[8pt]">
                                   {isSplitCont ? `${row.itemNo} (cont.)` : row.itemNo}
                                 </td>

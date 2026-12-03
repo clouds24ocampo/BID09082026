@@ -5,6 +5,8 @@ import html2canvas from 'html2canvas';
 import { getOpportunityProjects, OpportunityProjectOption } from '../../../utils/opportunityProjects';
 import VaultErrorBoundary from '../../common/VaultErrorBoundary';
 import { frsResult, readFormState, readFrs, swaTotals } from '../../../utils/paymentFormData';
+import { ContractAmountField, OverrideNote, useContractAmount } from './paymentFormShell';
+import { numberToWords } from '../../../utils/numberToWords';
 import {
   X,
   Download,
@@ -64,7 +66,11 @@ export const FplModalContent: React.FC<FplModalProps> = ({
   const [letterDate, setLetterDate] = useState<string>(todayStr);
 
   // Financial Summary
-  const [contractAmount, setContractAmount] = useState<number>(propContractAmount || 0);
+  // Contract amount: Financial Bid Form total (centavo-exact), with a flagged manual override.
+  const savedFpl = React.useMemo(() => readFormState<any>('fpl', tenant?.id || 'default', activeProjectRefNo), []); // eslint-disable-line react-hooks/exhaustive-deps
+  const amt = useContractAmount(tenant?.id || 'default', activeProjectRefNo, propContractAmount, { override: savedFpl?.amountOverride, legacy: savedFpl?.contractAmount });
+  const contractAmount = amt.amount;
+  const [finalContractPrice, setFinalContractPrice] = useState<number>(0); // with approved variation orders (FRS)
   const [finalBillingAmount, setFinalBillingAmount] = useState<number>(0);
   const [retentionAmount, setRetentionAmount] = useState<number>(0);
   const [completionDate, setCompletionDate] = useState<string>(todayStr);
@@ -93,7 +99,7 @@ export const FplModalContent: React.FC<FplModalProps> = ({
     let found = false;
     if (rec && rec.finalValueOfWork > 0) {
       const out = frsResult(rec);
-      setContractAmount(out.finalContractPrice);
+      setFinalContractPrice(out.finalContractPrice);
       setGrossFinalBilling(out.currentGross);
       setFinalBillingAmount(out.netPayment);
       setFinalAcceptanceIssued(rec.finalAcceptanceIssued);
@@ -136,7 +142,6 @@ export const FplModalContent: React.FC<FplModalProps> = ({
         if (parsed.headOfEntity) setHeadOfEntity(parsed.headOfEntity);
         if (parsed.entityAddress) setEntityAddress(parsed.entityAddress);
         if (parsed.letterDate) setLetterDate(parsed.letterDate);
-        if (parsed.contractAmount) setContractAmount(parsed.contractAmount);
         if (parsed.finalBillingAmount) setFinalBillingAmount(parsed.finalBillingAmount);
         if (parsed.retentionAmount) setRetentionAmount(parsed.retentionAmount);
         if (parsed.completionDate) setCompletionDate(parsed.completionDate);
@@ -170,8 +175,6 @@ export const FplModalContent: React.FC<FplModalProps> = ({
           setHeadOfEntity(target.procuringEntityContactPerson);
         }
         if (target.procuringEntityAddress) setEntityAddress(target.procuringEntityAddress);
-        const amt = Number((target as any).abc || (target as any).contractAmount || 0);
-        if (amt > 0) setContractAmount(amt);
         fillFromChain(activeProjectRefNo || target.refNo);
       }
     }
@@ -190,6 +193,8 @@ export const FplModalContent: React.FC<FplModalProps> = ({
       entityAddress,
       letterDate,
       contractAmount,
+      contractAmountSource: amt.resolved.source,
+      amountOverride: amt.override,
       finalBillingAmount,
       retentionAmount,
       completionDate,
@@ -291,9 +296,9 @@ export const FplModalContent: React.FC<FplModalProps> = ({
   return (
     <div className="flex flex-col h-full bg-slate-950 text-slate-100 font-sans">
       {/* Top Header */}
-      <div className="flex items-center justify-between px-6 py-3.5 bg-slate-900 border-b border-slate-800 shrink-0">
-        <div className="flex items-center gap-2.5">
-          <div className="p-2 bg-blue-600/20 text-blue-400 rounded-lg border border-blue-500/30">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-6 py-3.5 bg-slate-900 border-b border-slate-800 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="p-2 bg-blue-600/20 text-blue-400 rounded-lg border border-blue-500/30 shrink-0">
             <FileCheck2 className="w-5 h-5" />
           </div>
           <div>
@@ -402,15 +407,7 @@ export const FplModalContent: React.FC<FplModalProps> = ({
             </h3>
 
             <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="text-[10px] font-semibold text-slate-400 uppercase">Contract Amount (₱)</label>
-                <input
-                  type="number"
-                  value={contractAmount || ''}
-                  onChange={(e) => setContractAmount(Number(e.target.value))}
-                  className="w-full mt-1 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
-                />
-              </div>
+              <ContractAmountField amt={amt} label="Contract Amount (₱)" />
               <div>
                 <label className="text-[10px] font-semibold text-slate-400 uppercase">Net Amount Due (₱)</label>
                 <input
@@ -495,7 +492,7 @@ export const FplModalContent: React.FC<FplModalProps> = ({
               <div className="text-center border-b-2 border-slate-900 pb-4 mb-6">
                 <h1 className="text-lg font-black tracking-wide uppercase text-slate-900">{companyName || 'CONTRACTOR / FIRM NAME'}</h1>
                 <p className="text-[11px] text-slate-600 uppercase tracking-wider">{companyAddress || 'Main Business Office Address, Philippines'}</p>
-                <p className="text-[11px] text-slate-500 font-mono">TIN: {tenant?.tin || 'N/A'} • PhilGEPS: {tenant?.philgepsPlatinumNo || 'N/A'}</p>
+                <p className="text-[11px] text-slate-500 font-mono">TIN: {tenant?.tin || 'N/A'} • PhilGEPS / mGEPS: {tenant?.philgepsPlatinumNo || 'N/A'}</p>
               </div>
 
               {/* Date & Addressee */}
@@ -543,6 +540,14 @@ export const FplModalContent: React.FC<FplModalProps> = ({
                     <span className="font-semibold text-slate-700">Contract Total Amount:</span>
                     <span className="font-bold font-mono text-slate-900">₱ {contractAmount.toLocaleString('en-PH', { minimumFractionDigits: 2 })}</span>
                   </div>
+                  <p className="text-[10px] text-slate-600 uppercase">{amt.words || numberToWords(contractAmount)}</p>
+                  {finalContractPrice > 0 && Math.abs(finalContractPrice - contractAmount) >= 0.005 && (
+                    <div className="flex justify-between border-b border-slate-200 pb-1">
+                      <span className="font-semibold text-slate-700">Final Contract Price (with approved variation orders):</span>
+                      <span className="font-bold font-mono text-slate-900">₱ {finalContractPrice.toLocaleString('en-PH', { minimumFractionDigits: 2 })}</span>
+                    </div>
+                  )}
+                  <OverrideNote amt={amt} />
                   <div className="flex justify-between border-b border-slate-200 pb-1">
                     <span className="font-semibold text-slate-700">Total Work Accomplished:</span>
                     <span className="font-bold font-mono text-blue-900">{physicalPercent.toFixed(2)}% Completed</span>

@@ -46,6 +46,7 @@ export default defineConfig({
     }
   ],
   build: {
+    sourcemap: false,
     chunkSizeWarningLimit: 1200,
     rollupOptions: {
       output: {
@@ -92,9 +93,6 @@ export default defineConfig({
             }
             return 'vault-templates';
           }
-          if (normalized.includes('src/components/covers/')) {
-            return 'packaging-covers';
-          }
           if (
             normalized.includes('src/utils/systemDocumentPdfGenerator') ||
             normalized.includes('src/utils/vectorPdfGenerator') ||
@@ -107,7 +105,7 @@ export default defineConfig({
     }
   },
   server: {
-    host: true,
+    host: process.env.VITE_HOST || '127.0.0.1',
     port: 3001,
     // Prefer 3001, but fall back to the next free port instead of crashing when it is taken
     // (e.g. a dev server left running in another terminal).
@@ -131,6 +129,17 @@ export default defineConfig({
   },
   test: {
     include: ['src/**/*.test.{ts,tsx}'],
-    exclude: ['**/.agents/**', '**/node_modules/**', '**/dist/**']
+    exclude: [
+      '**/node_modules/**',
+      '**/dist/**',
+      '**/.agents/**',
+      '**/.agent/**',
+      '**/.git/**',
+      '**/bidocs.worktrees/**',
+      'bidocs.worktrees/**',
+      '**/release/**',
+      '**/android/**',
+      '**/build/**'
+    ]
   }
 });

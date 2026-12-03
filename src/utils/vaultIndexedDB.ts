@@ -371,6 +371,7 @@ export async function savePdfData(itemId: string, dataUrl: string): Promise<void
   return new Promise((resolve, reject) => {
     tx.oncomplete = () => { syncHooks.blobSaved(itemId); resolve(); };
     tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error ?? new Error('Browser storage is full or blocked.'));
   });
 }
 
@@ -403,32 +404,6 @@ export async function loadPdfData(itemId: string): Promise<string | undefined> {
   });
 }
 
-/** Retrieve multiple PDF data URL blobs concurrently */
-export async function loadMultiplePdfData(itemIds: string[]): Promise<Record<string, string>> {
-  const result: Record<string, string> = {};
-  const toFetch: string[] = [];
-
-  for (const id of itemIds) {
-    const cached = memoryPdfCache.get(id);
-    if (cached) {
-      result[id] = cached;
-    } else {
-      toFetch.push(id);
-    }
-  }
-
-  if (toFetch.length === 0) return result;
-
-  await Promise.all(
-    toFetch.map(async (id) => {
-      const data = await loadPdfData(id);
-      if (data) result[id] = data;
-    })
-  );
-
-  return result;
-}
-
 /** Delete a specific PDF blob */
 export async function deletePdfData(itemId: string): Promise<void> {
   memoryPdfCache.delete(itemId);
@@ -444,42 +419,6 @@ export async function deletePdfData(itemId: string): Promise<void> {
 
   return new Promise((resolve, reject) => {
     tx.oncomplete = () => { syncHooks.blobDeleted(itemId); resolve(); };
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
-/** Clear all PDF blobs */
-export async function clearAllPdfData(): Promise<void> {
-  memoryPdfCache.clear();
-  memoryVaultItemsCache.clear();
-  if (typeof indexedDB === 'undefined') {
-    return;
-  }
-  const db = await openDB();
-  const tx = db.transaction(STORE_PDF_BLOBS, 'readwrite');
-  const store = tx.objectStore(STORE_PDF_BLOBS);
-  store.clear();
-
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
-/** Clear ALL vault data (items + PDFs) — destroys all tenants */
-export async function clearAllVaultData(): Promise<void> {
-  memoryPdfCache.clear();
-  memoryVaultItemsCache.clear();
-  if (typeof indexedDB === 'undefined') {
-    return;
-  }
-  const db = await openDB();
-  const tx = db.transaction([STORE_VAULT_ITEMS, STORE_PDF_BLOBS], 'readwrite');
-  tx.objectStore(STORE_VAULT_ITEMS).clear();
-  tx.objectStore(STORE_PDF_BLOBS).clear();
-
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
 }
@@ -554,7 +493,6 @@ export async function migrateFromLocalStorage(): Promise<any[]> {
     if (Array.isArray(items) && items.length > 0) {
       await saveVaultItems(items);
       localStorage.removeItem(key);
-      console.log(`[VaultDB] Migrated ${items.length} items from localStorage → IndexedDB`);
       return items;
     }
   } catch (e) {
@@ -565,11 +503,36 @@ export async function migrateFromLocalStorage(): Promise<any[]> {
 }
 
 /**
+ * Blob keys that carry no tenant id (completed forms, package attachments, key-personnel resumes, equipment proofs) but are
+ * referenced from this tenant's localStorage records. Must be read BEFORE those records are removed.
+ */
+export function collectUntenantedBlobKeys(tenantId: string): string[] {
+  const found = new Set<string>();
+  const visit = (v: unknown, depth = 0) => {
+    if (depth > 6 || v == null) return;
+    if (typeof v === 'string') {
+      if (/^(resume_|equip_proof_|pkg-|completed-|notarized-)/.test(v)) { found.add(v); found.add(v.replace(/^pkg-c[12]-/, '')); }
+    } else if (Array.isArray(v)) v.forEach((x) => visit(x, depth + 1));
+    else if (typeof v === 'object') Object.values(v as object).forEach((x) => visit(x, depth + 1));
+  };
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith('bidocs_') && key.includes(tenantId)) {
+        try { visit(JSON.parse(localStorage.getItem(key) || 'null')); } catch (_) {}
+      }
+    }
+  } catch (_) {}
+  return [...found];
+}
+
+/**
  * Permanently delete everything belonging to one tenant: vault items, their PDFs, and every
  * PDF blob whose key embeds the tenant id or one of the given opportunity ids. Other tenants are untouched.
  */
 export async function purgeTenantData(tenantId: string, opportunityIds: string[] = []): Promise<void> {
   if (!tenantId) return;
+  const untenanted = new Set(collectUntenantedBlobKeys(tenantId));
   await clearVaultDataForTenant(tenantId);
   if (typeof indexedDB === 'undefined') return;
 
@@ -582,7 +545,7 @@ export async function purgeTenantData(tenantId: string, opportunityIds: string[]
     const cursor = cursorReq.result;
     if (!cursor) return;
     const key = String(cursor.key);
-    if (key.includes(tenantId) || opPrefixes.some((p) => key.startsWith(p))) {
+    if (key.includes(tenantId) || untenanted.has(key) || opPrefixes.some((p) => key.startsWith(p))) {
       store.delete(cursor.key);
       memoryPdfCache.delete(key);
     }
@@ -603,5 +566,68 @@ export async function listPdfKeys(): Promise<string[]> {
   return new Promise((resolve, reject) => {
     req.onsuccess = () => resolve((req.result || []).map(String));
     req.onerror = () => reject(req.error);
+  });
+}
+
+/**
+ * True when a stored key (PDF blob key or `bidocs_` localStorage key) belongs to one project of one tenant.
+ * Project data is keyed `<prefix>_<tenantId>_<projectRef|projectId>[_<slot>]`; the boundary check keeps PH-1 from matching PH-10.
+ */
+export function isProjectScopedKey(key: string, tenantId: string, project: { id?: string; refs?: string[] }): boolean {
+  if (!tenantId) return false;
+  const raw = [project.id, ...(project.refs || [])].map((v) => (v || '').trim()).filter(Boolean);
+  for (const v of raw) {
+    for (const variant of new Set([v, v.toLowerCase(), v.replace(/[^a-zA-Z0-9_-]/g, '_')])) {
+      const suffix = `_${tenantId}_${variant}`;
+      if (key.endsWith(suffix) || key.includes(`${suffix}_`)) return true;
+    }
+  }
+  const id = (project.id || '').trim();
+  return !!id && (key === `op_pdf_${id}` || key.startsWith(`op_att_${id}_`));
+}
+
+/**
+ * Permanently delete one project's saved files and records for one tenant: win / final-payment / statutory / other documents,
+ * generated form PDFs, merged packages, opportunity attachments and vault forms tagged to the project. Corporate vault
+ * documents (DOC-1..DOC-15), other projects and other tenants are untouched.
+ */
+export async function purgeProjectData(tenantId: string, project: { id?: string; refs?: string[] }): Promise<void> {
+  if (!tenantId || (!project.id && !(project.refs || []).length)) return;
+  try {
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith('bidocs_') && isProjectScopedKey(key, tenantId, project)) localStorage.removeItem(key);
+    }
+  } catch (_) {}
+
+  try {
+    const refs = new Set((project.refs || []).map((r) => r.trim().toLowerCase()).filter(Boolean));
+    for (const item of await loadVaultItems(tenantId)) {
+      const corporate = /^DOC-\d+$/i.test(item.documentCode || '');
+      const tagged = (item.philgepsRefNo && refs.has(String(item.philgepsRefNo).trim().toLowerCase())) || (project.id && item.projectId === project.id);
+      if (tagged && !corporate) await deleteVaultItem(item.id, tenantId);
+    }
+  } catch (_) {}
+
+  if (typeof indexedDB === 'undefined') return;
+  const db = await openDB();
+  const tx = db.transaction(STORE_PDF_BLOBS, 'readwrite');
+  const store = tx.objectStore(STORE_PDF_BLOBS);
+  const removed: string[] = [];
+  const cursorReq = store.openKeyCursor();
+  cursorReq.onsuccess = () => {
+    const cursor = cursorReq.result;
+    if (!cursor) return;
+    const key = String(cursor.key);
+    if (isProjectScopedKey(key, tenantId, project)) {
+      store.delete(cursor.key);
+      memoryPdfCache.delete(key);
+      removed.push(key);
+    }
+    cursor.continue();
+  };
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => { removed.forEach((k) => syncHooks.blobDeleted(k)); resolve(); };
+    tx.onerror = () => reject(tx.error);
   });
 }

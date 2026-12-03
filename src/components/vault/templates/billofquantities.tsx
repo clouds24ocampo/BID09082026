@@ -1,9 +1,13 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { Tenant } from '../../../types';
 import { generateAndDownloadThreeLayerPdf, buildMergedThreeLayerPdfDataUrl } from '../../../utils/pdfExportEngine';
 import { getOpportunityProjects, OpportunityProjectOption } from '../../../utils/opportunityProjects';
-import { autoFitPageChunks, calculateRowHeight } from '../../../utils/autoFitEngine';
+import { calculateRowHeight } from '../../../utils/autoFitEngine';
+import { paginateFlow, type FlowUnit, type FlowPiece } from '../../../utils/flowPaginate';
 import { savePdfData } from '../../../utils/vaultIndexedDB';
+import { cleanSpecText } from '../../../utils/cleanSpecText';
+import { numberToWords } from '../../../utils/numberToWords';
+import { loadDetailedEstimates, peso } from '../../../utils/projectFinancials';
 import {
   X,
   Printer,
@@ -15,6 +19,10 @@ import {
   Lock
 } from 'lucide-react';
 
+/** Description column holds ~120 characters per line at 7.5pt; a row is capped so it always fits one landscape page. */
+const BOQ_CHARS_PER_LINE = 120;
+const BOQ_MAX_LINES_PER_ROW = 40;
+
 export interface BoqItemRow {
   id: string;
   itemNo: string;
@@ -23,7 +31,7 @@ export interface BoqItemRow {
   quantity: number | string;
   unitPrice: number | string;
   isLumpSum?: boolean;
-  lumpSumType?: 'LABOR' | 'LOGISTICS' | 'EQUIPMENT';
+  lumpSumType?: 'LABOR' | 'LOGISTICS' | 'EQUIPMENT' | 'OTHER';
   isSplitContinuation?: boolean;
 }
 
@@ -63,6 +71,7 @@ export const BillOfQuantitiesModal: React.FC<BillOfQuantitiesModalProps> = ({
   const [laborLumpSum, setLaborLumpSum] = useState<number>(0);
   const [logisticsLumpSum, setLogisticsLumpSum] = useState<number>(0);
   const [equipmentLumpSum, setEquipmentLumpSum] = useState<number>(0);
+  const [otherLumpSum, setOtherLumpSum] = useState<number>(0);
   const [isSyncedFromDetailedEstimates, setIsSyncedFromDetailedEstimates] = useState<boolean>(false);
   const [includeLumpSumsInTable] = useState<boolean>(true);
   const [isSaving, setIsSaving] = useState(false);
@@ -82,7 +91,7 @@ export const BillOfQuantitiesModal: React.FC<BillOfQuantitiesModalProps> = ({
       setBoqRows([]);
       setLaborLumpSum(0);
       setLogisticsLumpSum(0);
-      setEquipmentLumpSum(0);
+      setEquipmentLumpSum(0); setOtherLumpSum(0);
       setIsSyncedFromDetailedEstimates(false);
       return;
     }
@@ -113,9 +122,12 @@ export const BillOfQuantitiesModal: React.FC<BillOfQuantitiesModalProps> = ({
                           (targetOppId && targetOppId !== 'default');
 
           if (isMatch) {
-            const laborCost = parseNum(parsed.totalLaborCost);
-            const logCost = parseNum(parsed.totalLogisticsCost);
-            const eqCost = parseNum(parsed.totalEquipmentCost);
+            // Totals recomputed from the Form L rows (centavo exact): the BOQ total is the Form L total.
+            const estSrc = loadDetailedEstimates({ tenantId, refNo: projectKey, oppId: targetOppId });
+            const laborCost = estSrc.found ? peso(estSrc.totals.laborCents) : parseNum(parsed.totalLaborCost);
+            const logCost = estSrc.found ? peso(estSrc.totals.logisticsCents) : parseNum(parsed.totalLogisticsCost);
+            const eqCost = estSrc.found ? peso(estSrc.totals.equipmentCents) : parseNum(parsed.totalEquipmentCost);
+            setOtherLumpSum(estSrc.found ? peso(estSrc.totals.otherCents) : parseNum(parsed.totalOtherCost));
 
             setLaborLumpSum(laborCost);
             setLogisticsLumpSum(logCost);
@@ -146,7 +158,7 @@ export const BillOfQuantitiesModal: React.FC<BillOfQuantitiesModalProps> = ({
       setIsSyncedFromDetailedEstimates(false);
       setLaborLumpSum(0);
       setLogisticsLumpSum(0);
-      setEquipmentLumpSum(0);
+      setEquipmentLumpSum(0); setOtherLumpSum(0);
 
       const candidateSecViKeys = [
         projectKey && projectKey !== 'default' ? `bidocs_sec_vi_${tenantId}_${projectKey}` : '',
@@ -211,7 +223,7 @@ export const BillOfQuantitiesModal: React.FC<BillOfQuantitiesModalProps> = ({
       setBoqRows([]);
       setLaborLumpSum(0);
       setLogisticsLumpSum(0);
-      setEquipmentLumpSum(0);
+      setEquipmentLumpSum(0); setOtherLumpSum(0);
       setIsSyncedFromDetailedEstimates(false);
     }
   }, [tenant?.id, activeProjectRefNo, activeProjectTitle, activeProcuringEntity]);
@@ -235,7 +247,7 @@ export const BillOfQuantitiesModal: React.FC<BillOfQuantitiesModalProps> = ({
       setBoqRows([]);
       setLaborLumpSum(0);
       setLogisticsLumpSum(0);
-      setEquipmentLumpSum(0);
+      setEquipmentLumpSum(0); setOtherLumpSum(0);
       setIsSyncedFromDetailedEstimates(false);
     }
   };
@@ -249,12 +261,36 @@ export const BillOfQuantitiesModal: React.FC<BillOfQuantitiesModalProps> = ({
   const calculateRowAmount = (qty: number | string, unitPrice: number | string): number => {
     const q = parseNum(qty);
     const p = parseNum(unitPrice);
-    return q * p;
+    return Math.round(q * p * 100 + 1e-7) / 100;
   };
 
   // Generate complete display rows (Materials + Form L Lump Sum breakdown)
   const getAllDisplayBoqRows = (): BoqItemRow[] => {
-    const displayRows: BoqItemRow[] = [...boqRows];
+    // Clean pasted LaTeX/glued text, and split a description too tall for one page into continuation rows
+    // (a single oversized row would otherwise be clipped by the fixed-height sheet).
+    const displayRows: BoqItemRow[] = [];
+    for (const row of boqRows) {
+      const lines = cleanSpecText(row.description).split('\n').filter(Boolean);
+      const segments: string[][] = [[]];
+      let used = 0;
+      for (const line of lines) {
+        const h = Math.max(1, Math.ceil(line.length / BOQ_CHARS_PER_LINE));
+        if (used + h > BOQ_MAX_LINES_PER_ROW && segments[segments.length - 1].length > 0) {
+          segments.push([]);
+          used = 0;
+        }
+        segments[segments.length - 1].push(line);
+        used += h;
+      }
+      segments.forEach((seg, i) =>
+        displayRows.push({
+          ...row,
+          id: i === 0 ? row.id : `${row.id}-cont${i}`,
+          description: seg.join('\n') || row.description,
+          isSplitContinuation: i > 0
+        })
+      );
+    }
     let nextNum = boqRows.length + 1;
 
     if (includeLumpSumsInTable) {
@@ -298,36 +334,275 @@ export const BillOfQuantitiesModal: React.FC<BillOfQuantitiesModalProps> = ({
       }
     }
 
+    if (includeLumpSumsInTable && otherLumpSum > 0) {
+      displayRows.push({
+        id: 'row-boq-other',
+        itemNo: `LS-${nextNum++}`,
+        description: 'OTHER DIRECT COSTS (Permits, Insurance, Tools & Miscellaneous Items from Form L Detailed Estimates)',
+        unit: 'Lot',
+        quantity: 1,
+        unitPrice: otherLumpSum,
+        isLumpSum: true,
+        lumpSumType: 'OTHER'
+      });
+    }
+
     return displayRows;
   };
 
   // Subtotals and Grand Total
   const materialsSubtotal = boqRows.reduce((sum, row) => sum + calculateRowAmount(row.quantity, row.unitPrice), 0);
-  const totalLumpSums = (laborLumpSum || 0) + (logisticsLumpSum || 0) + (equipmentLumpSum || 0);
+  const totalLumpSums = (laborLumpSum || 0) + (logisticsLumpSum || 0) + (equipmentLumpSum || 0) + (otherLumpSum || 0);
   const grandTotal = materialsSubtotal + totalLumpSums;
 
-  // Dynamic Auto-Fit Multi-Page Pagination Chunking for 13" x 8.5" Landscape Paper
-  const pageChunks = useMemo(() => {
-    const allRows = getAllDisplayBoqRows();
-    if (allRows.length === 0) return [[]];
+  // Page breaks come from MEASURED row heights (rendered off-screen at the real width), so no row is ever clipped by the
+  // fixed-size sheet and every page is filled before the next starts.
+  const allRows = useMemo(() => getAllDisplayBoqRows(), [boqRows, includeLumpSumsInTable, laborLumpSum, logisticsLumpSum, equipmentLumpSum, otherLumpSum]);
+  interface BoqMetrics { head: number; contHead: number; rows: number[]; tail: number; closing: number; footer: number }
+  const [metrics, setMetrics] = useState<BoqMetrics | null>(null);
+  const measureRef = useRef<HTMLDivElement>(null);
+  const measure = () => {
+    const root = measureRef.current;
+    if (!root) return;
+    const h = (sel: string) => { const el = root.querySelector(sel) as HTMLElement | null; return el ? Math.ceil(el.getBoundingClientRect().height) : 0; };
+    const footer = h('[data-m="footer"]');
+    if (!footer) return;
+    const tbl = root.querySelector('[data-m="first"]') as HTMLElement | null;
+    if (!tbl) return;
+    const top = tbl.getBoundingClientRect().top;
+    const bottom = top + tbl.getBoundingClientRect().height;
+    const trs = Array.from(tbl.querySelectorAll('tr[data-row],tr[data-tail]')) as HTMLElement[];
+    const tops = trs.map((t) => t.getBoundingClientRect().top);
+    const tailIdx = trs.findIndex((t) => t.hasAttribute('data-tail'));
+    const dataEnd = tailIdx < 0 ? trs.length : tailIdx;
+    const rows: number[] = [];
+    for (let i = 0; i < dataEnd; i++) rows.push(Math.ceil((i + 1 < trs.length ? tops[i + 1] : bottom) - tops[i]));
+    const m: BoqMetrics = { head: trs.length ? Math.ceil(tops[0] - top) : 0, contHead: h('[data-m="cont"]'), rows, tail: tailIdx >= 0 ? Math.ceil(bottom - tops[tailIdx]) : 0, closing: h('[data-m="closing"]'), footer };
+    setMetrics((prev) => (prev && JSON.stringify(prev) === JSON.stringify(m) ? prev : m));
+  };
+  useLayoutEffect(measure);
+  useEffect(() => { const f = (document as any).fonts; if (f?.ready) f.ready.then(() => measure()).catch(() => undefined); }, []);
 
-    return autoFitPageChunks(
-      allRows,
-      (row) => calculateRowHeight(row.description || '', 120, 11, 2, 16),
-      {
-        orientation: 'landscape',
-        columnCharWidth: 120,
-        headerHeightPx: 85,
-        continuationTheadHeightPx: 24,
-        footerHeightPx: 45,
-        runningFooterPx: 16,
-        safetyBufferPx: 2,
-        strategy: 'greedy'
-      }
-    );
-  }, [boqRows, includeLumpSumsInTable, laborLumpSum, logisticsLumpSum, equipmentLumpSum]);
-
+  const PAGE_INNER_PX = 758; // 8.5in less padding and border
+  const pageChunks: FlowPiece[][] = useMemo(() => {
+    const rows = allRows.length ? allRows : [{ description: '' } as BoqItemRow];
+    const m: BoqMetrics = metrics && metrics.rows.length === rows.length ? metrics : {
+      head: 115, contHead: 42, rows: rows.map((r) => calculateRowHeight(r.description || '', BOQ_CHARS_PER_LINE, 11, 9, 20)), tail: 90, closing: 90, footer: 34,
+    };
+    const units: FlowUnit[] = [{ kind: 'head', table: 'boq', h: m.head, contH: m.contHead }];
+    m.rows.forEach((h, index) => units.push({ kind: 'row', table: 'boq', index, h }));
+    units.push({ kind: 'tail', table: 'boq', h: m.tail });
+    units.push({ kind: 'block', id: 'closing', h: m.closing, keepWithPrev: true });
+    return paginateFlow(units, { capacity: PAGE_INNER_PX - m.footer - 14, gap: 0 });
+  }, [metrics, allRows]);
+  const pages = pageChunks;
   const totalPagesCount = pageChunks.length;
+
+  // ---- page building blocks (rendered once for measuring and once per page) ----
+  const boqColgroup = (
+    <colgroup>
+      <col style={{ width: '4.5%' }} />
+      <col style={{ width: '54%' }} />
+      <col style={{ width: '6.5%' }} />
+      <col style={{ width: '6.5%' }} />
+      <col style={{ width: '13.5%' }} />
+      <col style={{ width: '15%' }} />
+    </colgroup>
+  );
+  const renderBoqThead = (isFirstPage: boolean) => (<>
+                          {isFirstPage ? (
+                            <>
+                              {/* Row 1: Document Title Header */}
+                              <tr className="border-b border-slate-950 bg-slate-100 text-center">
+                                <td colSpan={6} className="p-1 font-bold text-slate-950 uppercase tracking-widest text-[9.5pt]">
+                                  BILL OF QUANTITIES
+                                </td>
+                              </tr>
+
+                              {/* Row 2: Name / Location */}
+                              <tr>
+                                <td colSpan={6} className="border border-slate-950 p-1.5 text-left font-bold italic text-[8pt]">
+                                  Name: <span className="not-italic uppercase">{projectTitle || '____________________________________________________________________'}</span>
+                                  {contractLocation && (
+                                    <span className="ml-4 font-bold italic">
+                                      Location: <span className="not-italic uppercase">{contractLocation}</span>
+                                    </span>
+                                  )}
+                                </td>
+                              </tr>
+
+                              {/* Row 3: Name of Bidder (Left) & Project ID No. (Right) */}
+                              <tr>
+                                <td colSpan={4} className="border border-slate-950 p-1.5 text-left text-[9pt]">
+                                  <span className="font-semibold">Name of Bidder: </span>
+                                  <span className="font-bold uppercase">{companyName || ''}</span>
+                                </td>
+                                <td colSpan={2} className="border border-slate-950 p-1.5 text-left text-[9pt]">
+                                  <span className="font-medium">Project ID No. </span>
+                                  <span className="font-bold font-mono pl-1">{projectRefNo || 'N/A'}</span>
+                                </td>
+                              </tr>
+
+                              {/* Row 4: Column Number Headers (1, 2, 3, 4, 5, 6) */}
+                              <tr className="text-center font-semibold border-b border-slate-950 text-[8pt] bg-slate-100 font-mono">
+                                <td className="border border-slate-950 py-0.5 px-1">1</td>
+                                <td className="border border-slate-950 py-0.5 px-2">2</td>
+                                <td className="border border-slate-950 py-0.5 px-1">3</td>
+                                <td className="border border-slate-950 py-0.5 px-1">4</td>
+                                <td className="border border-slate-950 py-0.5 px-1">5</td>
+                                <td className="border border-slate-950 py-0.5 px-1">6</td>
+                              </tr>
+
+                              {/* Row 5: Column Title Headers */}
+                              <tr className="text-center font-bold border-b-2 border-slate-950 text-[7.5pt] uppercase bg-slate-50">
+                                <td className="border border-slate-950 p-1 italic">Item</td>
+                                <td className="border border-slate-950 p-1 italic text-left pl-2">Description</td>
+                                <td className="border border-slate-950 p-1">UNIT</td>
+                                <td className="border border-slate-950 p-1">QTY</td>
+                                <td className="border border-slate-950 p-1">
+                                  <div>UNIT PRICE</div>
+                                  <div className="text-[7pt] lowercase italic text-slate-700">(Pesos)</div>
+                                </td>
+                                <td className="border border-slate-950 p-1">
+                                  <div>AMOUNT</div>
+                                  <div className="text-[7pt] italic text-slate-700">(Pesos)</div>
+                                </td>
+                              </tr>
+                            </>
+                          ) : (
+                            <>
+                              <tr className="text-center font-semibold border-b border-slate-950 text-[7.5pt] bg-slate-100 font-mono">
+                                <td className="border border-slate-950 py-0.5 px-1">1</td>
+                                <td className="border border-slate-950 py-0.5 px-2">2</td>
+                                <td className="border border-slate-950 py-0.5 px-1">3</td>
+                                <td className="border border-slate-950 py-0.5 px-1">4</td>
+                                <td className="border border-slate-950 py-0.5 px-1">5</td>
+                                <td className="border border-slate-950 py-0.5 px-1">6</td>
+                              </tr>
+                              <tr className="text-center font-bold border-b-2 border-slate-950 text-[7pt] uppercase bg-slate-50">
+                                <td className="border border-slate-950 p-0.5 italic">Item</td>
+                                <td className="border border-slate-950 p-0.5 italic text-left pl-2">Description (Continuation)</td>
+                                <td className="border border-slate-950 p-0.5">UNIT</td>
+                                <td className="border border-slate-950 p-0.5">QTY</td>
+                                <td className="border border-slate-950 p-0.5">UNIT PRICE</td>
+                                <td className="border border-slate-950 p-0.5">AMOUNT</td>
+                              </tr>
+                            </>
+                          )}
+
+  </>);
+  const renderBoqRow = (row: BoqItemRow, idx: number) => {
+    const amount = calculateRowAmount(row.quantity, row.unitPrice);
+    const isLumpSum = !!row.isLumpSum;
+    const isSplitCont = !!row.isSplitContinuation;
+    return (
+<tr key={row.id} data-row={row.id} className={`text-[8pt] border-b border-slate-950 hover:bg-slate-50 transition ${isLumpSum ? 'bg-purple-50/50 font-semibold' : ''} ${isSplitCont ? 'bg-slate-50/70 italic' : ''}`}>
+                              <td className="border border-slate-950 py-1 px-1.5 text-center font-mono font-semibold align-top">
+                                {isSplitCont ? `${row.itemNo} (cont.)` : (row.itemNo || idx + 1)}
+                              </td>
+                              <td className="border border-slate-950 py-1 px-2 text-left font-normal leading-snug align-top break-words">
+                                {isLumpSum ? (
+                                  <strong className="text-slate-950 uppercase">{row.description}</strong>
+                                ) : (() => {
+                                  const lines = (row.description || '-').split('\n');
+                                  if (lines.length === 1) return lines[0];
+                                  return (
+                                    <div className="text-[7.5pt] leading-[1.25]">
+                                      {lines.map((ln, li) => (
+                                        <div key={li} className={li === 0 && !isSplitCont ? 'font-semibold not-italic' : 'pl-2.5 -indent-2.5'}>
+                                          {li === 0 && !isSplitCont ? ln : `• ${ln}`}
+                                        </div>
+                                      ))}
+                                    </div>
+                                  );
+                                })()}
+                              </td>
+                              <td className="border border-slate-950 py-1 px-1.5 text-center font-mono align-top">
+                                {isSplitCont ? <span className="text-slate-400 font-mono italic text-[7.5pt]">—</span> : (row.unit || 'Unit')}
+                              </td>
+                              <td className="border border-slate-950 py-1 px-1.5 text-center font-mono align-top">
+                                {isSplitCont ? <span className="text-slate-400 font-mono italic text-[7.5pt]">—</span> : (row.quantity !== '' ? row.quantity : '')}
+                              </td>
+                              <td className="border border-slate-950 py-1 px-2 text-right font-mono align-top whitespace-nowrap">
+                                {isSplitCont ? (
+                                  <span className="text-slate-400 font-mono italic text-[7.5pt]">—</span>
+                                ) : parseNum(row.unitPrice) > 0 ? (
+                                  parseNum(row.unitPrice).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+                                ) : (
+                                  '-'
+                                )}
+                              </td>
+                              <td className="border border-slate-950 py-1 px-2 text-right font-mono font-bold align-top whitespace-nowrap">
+                                {isSplitCont ? (
+                                  <span className="text-slate-400 font-mono italic text-[7.5pt] font-semibold">[Item {row.itemNo} Cont.]</span>
+                                ) : amount > 0 ? (
+                                  amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+                                ) : (
+                                  '-'
+                                )}
+                              </td>
+                            </tr>
+    );
+  };
+  const renderBoqTotals = () => (<>
+                            {/* Materials Subtotal Row */}
+                            <tr data-tail="1" className="border-t border-slate-950 text-[8pt] bg-slate-50">
+                              <td colSpan={4} className="border border-slate-950 py-1 px-2 text-right font-bold uppercase">
+                                SUBTOTAL - DIRECT MATERIALS & SUPPLY:
+                              </td>
+                              <td colSpan={2} className="border border-slate-950 py-1 px-2 text-right font-mono font-bold text-slate-950">
+                                ₱ {materialsSubtotal.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </td>
+                            </tr>
+
+                            {/* ONE Single Consolidated Lump Sum Row */}
+                            {totalLumpSums > 0 && (
+                              <tr data-tail="1" className="border-t border-slate-950 text-[8pt] bg-purple-50/60 font-bold">
+                                <td colSpan={4} className="border border-slate-950 py-1 px-2 text-right uppercase tracking-wider text-purple-950">
+                                  LUMP SUM - LABOR, LOGISTICS & EQUIPMENT (FROM FORM L):
+                                </td>
+                                <td colSpan={2} className="border border-slate-950 py-1 px-2 text-right font-mono font-bold text-purple-950">
+                                  ₱ {totalLumpSums.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                </td>
+                              </tr>
+                            )}
+
+                            {/* Final Grand Total Row */}
+                            <tr data-tail="1" className="border-t-2 border-slate-950 text-[8.5pt] font-bold bg-amber-100">
+                              <td colSpan={4} className="border-none py-1.5 px-2 text-right text-slate-950 font-black uppercase italic">
+                                {totalLabel || 'TOTAL CALCULATED BID PRICE (DELIVERED FINAL DESTINATION)'}
+                              </td>
+                              <td colSpan={2} className="border-2 border-slate-950 py-1.5 px-2 text-right font-mono text-sm font-black bg-amber-200 text-slate-950">
+                                ₱ {grandTotal.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </td>
+                            </tr>
+
+  </>);
+  const renderBoqClosing = () => (
+                      <div className="mt-1.5 text-[8pt] text-slate-950">
+                        <p className="font-bold italic">
+                          Amount in words: <span className="not-italic uppercase">{numberToWords(grandTotal)}</span>
+                        </p>
+                        <div className="mt-3 flex items-end justify-end">
+                          <div className="text-center min-w-[260px]">
+                            <div className="border-b border-slate-950 pb-0.5 font-bold uppercase text-[9pt]">
+                              {tenant?.authorizedSignatory?.name || ' '}
+                            </div>
+                            <div className="text-[7pt] italic">Name and Signature of Authorized Official</div>
+                            <div className="text-[7.5pt]">{tenant?.authorizedSignatory?.title || ''}</div>
+                            <div className="text-[8pt] font-bold uppercase">{companyName}</div>
+                          </div>
+                        </div>
+                      </div>
+  );
+  const renderBoqFooter = (n: number, total: number) => (
+    <div data-m="footer" className="pt-2 border-t border-slate-300 flex items-center justify-end text-[7.5pt] font-mono text-slate-700 mt-2">
+      <div className="text-right">
+        <span className="font-bold font-mono text-[8.5pt]">Page {n} of {total}</span>
+        <p className="text-[7pt] text-slate-500 uppercase">Statutory Bill of Quantities Financial Schedule</p>
+      </div>
+    </div>
+  );
 
   const fmtPeso = (val: number): string => {
     if (val === 0) return '-';
@@ -434,9 +709,9 @@ export const BillOfQuantitiesModal: React.FC<BillOfQuantitiesModalProps> = ({
       <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-6xl overflow-hidden shadow-2xl animate-scaleIn my-auto max-h-[96vh] flex flex-col">
         
         {/* Top Header Bar */}
-        <div className="p-4 border-b border-slate-800 flex items-center justify-between bg-slate-900/95 sticky top-0 z-20 shrink-0 no-print">
-          <div className="flex items-center gap-3">
-            <div className="p-2.5 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20">
+        <div className="p-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-900/95 sticky top-0 z-20 shrink-0 no-print">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="p-2.5 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20 shrink-0">
               <Table className="w-5 h-5" />
             </div>
             <div>
@@ -607,210 +882,37 @@ export const BillOfQuantitiesModal: React.FC<BillOfQuantitiesModalProps> = ({
 
           {/* MULTI-PAGE STATUTORY LEGAL LANDSCAPE PAPER SHEETS */}
           <div className="space-y-8 flex flex-col items-center">
-            {pageChunks.map((chunk, pageIdx) => {
-              const isFirstPage = pageIdx === 0;
-              const isLastPage = pageIdx === totalPagesCount - 1;
+            {pages.map((pg, pageIdx) => {
               const currentPageNum = pageIdx + 1;
 
               return (
                 <div
                   key={`boq-page-${pageIdx}`}
-                  className="boq-paper single-page-paper print-document-sheet w-[13in] min-w-[13in] max-w-[13in] h-[8.5in] max-h-[8.5in] bg-white text-slate-950 p-[0.28in] shadow-2xl font-sans text-[8.5pt] leading-snug flex flex-col justify-start mx-auto border-2 border-slate-950 box-border shrink-0 overflow-hidden"
+                  className="boq-paper single-page-paper print-document-sheet w-[13in] min-w-[13in] max-w-[13in] h-[8.5in] max-h-[8.5in] bg-white text-slate-950 p-[0.28in] shadow-2xl font-sans text-[8.5pt] leading-snug flex flex-col justify-between mx-auto border-2 border-slate-950 box-border shrink-0 overflow-hidden"
                 >
                   <div className="space-y-0">
-                    
-                    {/* TABLE GRID STRUCTURE */}
-                    <table className="w-full border-collapse border-2 border-slate-950 text-slate-900 table-fixed">
-                        <colgroup>
-                          <col style={{ width: '4.5%' }} />
-                          <col style={{ width: '54%' }} />
-                          <col style={{ width: '6.5%' }} />
-                          <col style={{ width: '6.5%' }} />
-                          <col style={{ width: '13.5%' }} />
-                          <col style={{ width: '15%' }} />
-                        </colgroup>
-                        <thead>
-                          {isFirstPage ? (
-                            <>
-                              {/* Row 1: Document Title Header */}
-                              <tr className="border-b border-slate-950 bg-slate-100 text-center">
-                                <td colSpan={6} className="p-1 font-bold text-slate-950 uppercase tracking-widest text-[9.5pt]">
-                                  BILL OF QUANTITIES
-                                </td>
-                              </tr>
-
-                              {/* Row 2: Name / Location */}
-                              <tr>
-                                <td colSpan={6} className="border border-slate-950 p-1.5 text-left font-bold italic text-[8pt]">
-                                  Name: <span className="not-italic uppercase">{projectTitle || '____________________________________________________________________'}</span>
-                                  {contractLocation && (
-                                    <span className="ml-4 font-bold italic">
-                                      Location: <span className="not-italic uppercase">{contractLocation}</span>
-                                    </span>
-                                  )}
-                                </td>
-                              </tr>
-
-                              {/* Row 3: Name of Bidder (Left) & Project ID No. (Right) */}
-                              <tr>
-                                <td colSpan={4} className="border border-slate-950 p-1.5 text-left text-[9pt]">
-                                  <span className="font-semibold">Name of Bidder: </span>
-                                  <span className="font-bold uppercase">{companyName || ''}</span>
-                                </td>
-                                <td colSpan={2} className="border border-slate-950 p-1.5 text-left text-[9pt]">
-                                  <span className="font-medium">Project ID No. </span>
-                                  <span className="font-bold font-mono pl-1">{projectRefNo || 'N/A'}</span>
-                                </td>
-                              </tr>
-
-                              {/* Row 4: Column Number Headers (1, 2, 3, 4, 5, 6) */}
-                              <tr className="text-center font-semibold border-b border-slate-950 text-[8pt] bg-slate-100 font-mono">
-                                <td className="border border-slate-950 py-0.5 px-1">1</td>
-                                <td className="border border-slate-950 py-0.5 px-2">2</td>
-                                <td className="border border-slate-950 py-0.5 px-1">3</td>
-                                <td className="border border-slate-950 py-0.5 px-1">4</td>
-                                <td className="border border-slate-950 py-0.5 px-1">5</td>
-                                <td className="border border-slate-950 py-0.5 px-1">6</td>
-                              </tr>
-
-                              {/* Row 5: Column Title Headers */}
-                              <tr className="text-center font-bold border-b-2 border-slate-950 text-[7.5pt] uppercase bg-slate-50">
-                                <td className="border border-slate-950 p-1 italic">Item</td>
-                                <td className="border border-slate-950 p-1 italic text-left pl-2">Description</td>
-                                <td className="border border-slate-950 p-1">UNIT</td>
-                                <td className="border border-slate-950 p-1">QTY</td>
-                                <td className="border border-slate-950 p-1">
-                                  <div>UNIT PRICE</div>
-                                  <div className="text-[7pt] lowercase italic text-slate-700">(Pesos)</div>
-                                </td>
-                                <td className="border border-slate-950 p-1">
-                                  <div>AMOUNT</div>
-                                  <div className="text-[7pt] italic text-slate-700">(Pesos)</div>
-                                </td>
-                              </tr>
-                            </>
-                          ) : (
-                            <>
-                              <tr className="text-center font-semibold border-b border-slate-950 text-[7.5pt] bg-slate-100 font-mono">
-                                <td className="border border-slate-950 py-0.5 px-1">1</td>
-                                <td className="border border-slate-950 py-0.5 px-2">2</td>
-                                <td className="border border-slate-950 py-0.5 px-1">3</td>
-                                <td className="border border-slate-950 py-0.5 px-1">4</td>
-                                <td className="border border-slate-950 py-0.5 px-1">5</td>
-                                <td className="border border-slate-950 py-0.5 px-1">6</td>
-                              </tr>
-                              <tr className="text-center font-bold border-b-2 border-slate-950 text-[7pt] uppercase bg-slate-50">
-                                <td className="border border-slate-950 p-0.5 italic">Item</td>
-                                <td className="border border-slate-950 p-0.5 italic text-left pl-2">Description (Continuation)</td>
-                                <td className="border border-slate-950 p-0.5">UNIT</td>
-                                <td className="border border-slate-950 p-0.5">QTY</td>
-                                <td className="border border-slate-950 p-0.5">UNIT PRICE</td>
-                                <td className="border border-slate-950 p-0.5">AMOUNT</td>
-                              </tr>
-                            </>
-                          )}
-                        </thead>
+                    {pg.map((piece, pi) => piece.kind === 'table' ? (
+                      <table key={`t${pi}`} className="w-full border-collapse border-2 border-slate-950 text-slate-900 table-fixed">
+                        {boqColgroup}
+                        <thead>{renderBoqThead(!piece.continued)}</thead>
                         <tbody>
-                        
-                        {/* BOQ Data Rows for Current Page Chunk */}
-                        {chunk.map((row, idx) => {
-                          const amount = calculateRowAmount(row.quantity, row.unitPrice);
-                          const isLumpSum = !!row.isLumpSum;
-                          const isSplitCont = !!row.isSplitContinuation;
-
-                          return (
-                            <tr key={row.id} className={`text-[8pt] border-b border-slate-950 hover:bg-slate-50 transition ${isLumpSum ? 'bg-purple-50/50 font-semibold' : ''} ${isSplitCont ? 'bg-slate-50/70 italic' : ''}`}>
-                              <td className="border border-slate-950 py-1 px-1.5 text-center font-mono font-semibold align-top">
-                                {isSplitCont ? `${row.itemNo} (cont.)` : (row.itemNo || idx + 1)}
-                              </td>
-                              <td className="border border-slate-950 py-1 px-2 text-left font-normal leading-snug align-top break-words">
-                                {isLumpSum ? (
-                                  <strong className="text-slate-950 uppercase">{row.description}</strong>
-                                ) : (
-                                  row.description || '-'
-                                )}
-                              </td>
-                              <td className="border border-slate-950 py-1 px-1.5 text-center font-mono align-top">
-                                {isSplitCont ? <span className="text-slate-400 font-mono italic text-[7.5pt]">—</span> : (row.unit || 'Unit')}
-                              </td>
-                              <td className="border border-slate-950 py-1 px-1.5 text-center font-mono align-top">
-                                {isSplitCont ? <span className="text-slate-400 font-mono italic text-[7.5pt]">—</span> : (row.quantity !== '' ? row.quantity : '')}
-                              </td>
-                              <td className="border border-slate-950 py-1 px-2 text-right font-mono align-top whitespace-nowrap">
-                                {isSplitCont ? (
-                                  <span className="text-slate-400 font-mono italic text-[7.5pt]">—</span>
-                                ) : parseNum(row.unitPrice) > 0 ? (
-                                  parseNum(row.unitPrice).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
-                                ) : (
-                                  '-'
-                                )}
-                              </td>
-                              <td className="border border-slate-950 py-1 px-2 text-right font-mono font-bold align-top whitespace-nowrap">
-                                {isSplitCont ? (
-                                  <span className="text-slate-400 font-mono italic text-[7.5pt] font-semibold">[Item {row.itemNo} Cont.]</span>
-                                ) : amount > 0 ? (
-                                  amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
-                                ) : (
-                                  '-'
-                                )}
-                              </td>
-                            </tr>
-                          );
-                        })}
-
-                        {/* Render Subtotals, Consolidated Lump Sum, and Grand Total ONLY on Final Page */}
-                        {isLastPage && (
-                          <>
-                            {/* Materials Subtotal Row */}
-                            <tr className="border-t border-slate-950 text-[8pt] bg-slate-50">
-                              <td colSpan={4} className="border border-slate-950 py-1 px-2 text-right font-bold uppercase">
-                                SUBTOTAL - DIRECT MATERIALS & SUPPLY:
-                              </td>
-                              <td colSpan={2} className="border border-slate-950 py-1 px-2 text-right font-mono font-bold text-slate-950">
-                                ₱ {materialsSubtotal.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                              </td>
-                            </tr>
-
-                            {/* ONE Single Consolidated Lump Sum Row */}
-                            {totalLumpSums > 0 && (
-                              <tr className="border-t border-slate-950 text-[8pt] bg-purple-50/60 font-bold">
-                                <td colSpan={4} className="border border-slate-950 py-1 px-2 text-right uppercase tracking-wider text-purple-950">
-                                  LUMP SUM - LABOR, LOGISTICS & EQUIPMENT (FROM FORM L):
-                                </td>
-                                <td colSpan={2} className="border border-slate-950 py-1 px-2 text-right font-mono font-bold text-purple-950">
-                                  ₱ {totalLumpSums.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                                </td>
-                              </tr>
-                            )}
-
-                            {/* Final Grand Total Row */}
-                            <tr className="border-t-2 border-slate-950 text-[8.5pt] font-bold bg-amber-100">
-                              <td colSpan={4} className="border-none py-1.5 px-2 text-right text-slate-950 font-black uppercase italic">
-                                {totalLabel || 'TOTAL CALCULATED BID PRICE (DELIVERED FINAL DESTINATION)'}
-                              </td>
-                              <td colSpan={2} className="border-2 border-slate-950 py-1.5 px-2 text-right font-mono text-sm font-black bg-amber-200 text-slate-950">
-                                ₱ {grandTotal.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                              </td>
-                            </tr>
-                          </>
-                        )}
-
-                      </tbody>
-                    </table>
-
+                          {allRows.slice(piece.from, piece.to).map((row, idx) => renderBoqRow(row, piece.from + idx))}
+                          {piece.tail && renderBoqTotals()}
+                        </tbody>
+                      </table>
+                    ) : (<React.Fragment key={`c${pi}`}>{renderBoqClosing()}</React.Fragment>))}
                   </div>
 
-                  {/* Document Footer on EVERY Page */}
-                  <div className="pt-2 border-t border-slate-300 flex items-center justify-end text-[7.5pt] font-mono text-slate-700 mt-2">
-                    <div className="text-right">
-                      <span className="font-bold font-mono text-[8.5pt]">Page {currentPageNum} of {totalPagesCount}</span>
-                      <p className="text-[7pt] text-slate-500 uppercase">Statutory Bill of Quantities Financial Schedule</p>
-                    </div>
-                  </div>
-
+                  {renderBoqFooter(currentPageNum, pages.length)}
                 </div>
               );
             })}
+          </div>
+          <div ref={measureRef} aria-hidden="true" className="font-sans text-[8.5pt] leading-snug text-slate-950" style={{ position: 'absolute', left: '-9999px', top: '0px', width: '1190px', zIndex: -1, pointerEvents: 'none' }}>
+            <table data-m="first" className="w-full border-collapse border-2 border-slate-950 text-slate-900 table-fixed">{boqColgroup}<thead>{renderBoqThead(true)}</thead><tbody>{allRows.map((row, idx) => renderBoqRow(row, idx))}{renderBoqTotals()}</tbody></table>
+            <table data-m="cont" className="w-full border-collapse border-2 border-slate-950 text-slate-900 table-fixed">{boqColgroup}<thead>{renderBoqThead(false)}</thead></table>
+            <div data-m="closing">{renderBoqClosing()}</div>
+            {renderBoqFooter(1, 1)}
           </div>
 
         </div>

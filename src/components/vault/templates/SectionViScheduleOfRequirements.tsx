@@ -26,7 +26,26 @@ import {
   Sparkles,
   ShieldCheck,
   Link2,
+  FolderInput,
+  Search,
+  Layers,
+  Calendar,
+  Check,
 } from "lucide-react";
+import {
+  listPowsForImport,
+  findPowByTrackingId,
+  PowImportRecord,
+} from "../../../utils/powRegistry";
+import { recordAuditLog } from "../../../utils/auditStore";
+import {
+  materialsCentsOf,
+  servicesCents,
+  parseQty,
+  parseCents,
+  peso,
+  isLaborOn as isLaborOnShared,
+} from "../../../utils/projectFinancials";
 
 export interface ScheduleItem {
   id: string;
@@ -81,13 +100,12 @@ const formatDateTimeDisplay = (raw: string): string => {
   }
 };
 
-const computeTotalAmount = (unitStr: string, qtyStr: string): string => {
+export const computeTotalAmount = (unitStr: string, qtyStr: string): string => {
   if (!unitStr || !qtyStr) return "";
-  const unitNum = parseFloat(unitStr.replace(/[^0-9.]/g, ""));
-  const qtyNum = parseFloat(qtyStr.replace(/[^0-9.]/g, ""));
-  if (isNaN(unitNum) || isNaN(qtyNum)) return "";
-  const total = unitNum * qtyNum;
-  return `PHP ${total.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const q = parseQty(qtyStr);
+  const u = parseCents(unitStr);
+  if (!(q > 0) || !(u > 0)) return "";
+  return `PHP ${peso(Math.round(q * u)).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 };
 
 /**
@@ -149,44 +167,12 @@ export const computeTotalUnitAmount = (itemList: ScheduleItem[]): string => {
 
 export const computeGrandTotalMaterials = (
   itemList: ScheduleItem[],
-): string => {
-  let grandTotal = 0;
-  let hasValid = false;
-  (itemList || []).forEach((it) => {
-    let amtNum = 0;
-    const computedStr = computeTotalAmount(it.unitAmount, it.quantity);
-    const targetStr = computedStr || it.total || "";
-    if (targetStr) {
-      const clean = parseFloat(targetStr.replace(/[^0-9.]/g, ""));
-      if (!isNaN(clean) && clean > 0) {
-        amtNum = clean;
-        hasValid = true;
-      }
-    }
-    grandTotal += amtNum;
-  });
-  if (!hasValid && grandTotal === 0) return "PHP 0.00";
-  return `PHP ${grandTotal.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-};
+): string =>
+  `PHP ${getNumericGrandTotalMaterials(itemList).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 export const getNumericGrandTotalMaterials = (
   itemList: ScheduleItem[],
-): number => {
-  let grandTotal = 0;
-  (itemList || []).forEach((it) => {
-    let amtNum = 0;
-    const computedStr = computeTotalAmount(it.unitAmount, it.quantity);
-    const targetStr = computedStr || it.total || "";
-    if (targetStr) {
-      const clean = parseFloat(targetStr.replace(/[^0-9.]/g, ""));
-      if (!isNaN(clean) && clean > 0) {
-        amtNum = clean;
-      }
-    }
-    grandTotal += amtNum;
-  });
-  return grandTotal;
-};
+): number => peso(materialsCentsOf(itemList || []));
 
 export const DEFAULT_SERVICES_DESCRIPTION =
   "Logistic, Delivery, Labor, Installation, Cable Pulling, Rough-ins, Cloud Service, Mobile Configuration and User Restriction, Commissioning, CCTV System (35% of Materials Cost) - All kinds of taxes included";
@@ -195,14 +181,7 @@ export const getServicesCostAmount = (
   itemList: ScheduleItem[],
   percentage: number = 35,
   customAmountStr?: string,
-): number => {
-  if (customAmountStr && customAmountStr.trim()) {
-    const clean = parseFloat(customAmountStr.replace(/[^0-9.]/g, ""));
-    if (!isNaN(clean) && clean >= 0) return clean;
-  }
-  const materialsCost = getNumericGrandTotalMaterials(itemList);
-  return materialsCost * ((percentage || 0) / 100);
-};
+): number => peso(servicesCents(itemList || [], percentage, customAmountStr));
 
 export const formatDescriptionText = (text: string): string => {
   if (!text) return "";
@@ -305,6 +284,35 @@ export const getGrandTotalWithServicesDisplay = (
   const services = getServicesCostAmount(itemList, percentage, customAmountStr);
   const grandTotal = materials + services;
   return `PHP ${grandTotal.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+};
+
+/** Labor/services line is ON when it has a percentage or a custom amount (OFF = removed from table and PDF). */
+export const isLaborOn = isLaborOnShared;
+
+/** Stored services record (bidocs_sec_vi_services_*). New fields are optional; old records stay valid. */
+export const buildServicesRecord = (
+  itemList: ScheduleItem[],
+  description: string,
+  percentage: number,
+  customAmount: string,
+  prev?: { percentage?: number; customAmount?: string },
+) => {
+  const on = isLaborOn(percentage, customAmount);
+  return {
+    description,
+    percentage,
+    customAmount,
+    computedAmount: on
+      ? getServicesCostAmount(itemList, percentage, customAmount)
+      : 0,
+    enabled: on,
+    ...(on
+      ? {}
+      : {
+          prevPercentage: prev?.percentage ?? 0,
+          prevCustomAmount: prev?.customAmount ?? "",
+        }),
+  };
 };
 
 const defaultDelivery = "30 Calendar Days upon receipt of NTP";
@@ -427,12 +435,174 @@ export const SectionViScheduleOfRequirements: React.FC<
   );
   const [servicesPercentage, setServicesPercentage] = useState<number>(35);
   const [servicesCustomAmount, setServicesCustomAmount] = useState<string>("");
+  // Values remembered while Labor is unchecked, so re-checking restores them
+  const [laborPrev, setLaborPrev] = useState<{
+    percentage: number;
+    customAmount: string;
+  }>({ percentage: 35, customAmount: "" });
+  const laborOn = isLaborOn(servicesPercentage, servicesCustomAmount);
 
   // Approved POW / Quotation Auto-Input Link State
   const [linkedPowIdentifier, setLinkedPowIdentifier] = useState<string>("");
   const [linkedPowApprovedAt, setLinkedPowApprovedAt] = useState<string>("");
   const [linkedPowDocMode, setLinkedPowDocMode] = useState<string>("");
   const [syncBannerMessage, setSyncBannerMessage] = useState<string>("");
+
+  // POW Import State
+  const [showImportPowModal, setShowImportPowModal] = useState<boolean>(false);
+  const [powSearchQuery, setPowSearchQuery] = useState<string>("");
+  const [selectedPowForImport, setSelectedPowForImport] = useState<PowImportRecord | null>(null);
+  const [powImportMode, setPowImportMode] = useState<"REPLACE" | "APPEND">("REPLACE");
+  const [availablePows, setAvailablePows] = useState<PowImportRecord[]>([]);
+
+  const openImportModal = () => {
+    const tenantKey = tenant?.id || "default";
+    const list = listPowsForImport(tenantKey);
+    setAvailablePows(list);
+    setPowSearchQuery("");
+    if (linkedPowIdentifier) {
+      const cleanLinked = linkedPowIdentifier.trim().toLowerCase().replace(/^(pow|rfq|quot)-?/i, "");
+      const match = list.find((p) => {
+        const trk = p.trackingNumber.trim().toLowerCase().replace(/^(pow|rfq|quot)-?/i, "");
+        const ref = p.refNo.trim().toLowerCase();
+        return trk === cleanLinked || ref === cleanLinked || p.scope.toLowerCase() === cleanLinked;
+      });
+      setSelectedPowForImport(match || list[0] || null);
+    } else if (projectRefNo) {
+      const match = list.find((p) => p.refNo === projectRefNo || p.scope === projectScopeKey);
+      setSelectedPowForImport(match || list[0] || null);
+    } else {
+      setSelectedPowForImport(list[0] || null);
+    }
+    setShowImportPowModal(true);
+  };
+
+  const filteredAvailablePows = useMemo(() => {
+    if (!powSearchQuery.trim()) return availablePows;
+    const q = powSearchQuery.trim().toLowerCase().replace(/^(pow|rfq|quot)-?/i, "");
+    return availablePows.filter((p) => {
+      const trk = p.trackingNumber.toLowerCase().replace(/^(pow|rfq|quot)-?/i, "");
+      const ref = p.refNo.toLowerCase();
+      const title = p.title.toLowerCase();
+      const scope = p.scope.toLowerCase();
+      return (
+        trk.includes(q) ||
+        ref.includes(q) ||
+        title.includes(q) ||
+        scope.includes(q)
+      );
+    });
+  }, [availablePows, powSearchQuery]);
+
+  const handleConfirmImportPow = () => {
+    if (!selectedPowForImport) return;
+
+    const importedItems: ScheduleItem[] = selectedPowForImport.items.map((it, idx) => ({
+      id: (idx + 1).toString(),
+      description: it.description,
+      quantity: it.quantity,
+      unitAmount: it.unitAmount,
+      total: it.total,
+      delivered: it.delivered || "30 Calendar Days upon receipt of NTP",
+    }));
+
+    if (importedItems.length === 0) {
+      alert("The selected Program of Work does not contain any deliverables.");
+      return;
+    }
+
+    let finalItems: ScheduleItem[];
+    if (powImportMode === "REPLACE" || items.length === 0) {
+      finalItems = importedItems;
+    } else {
+      const offset = items.length;
+      const renumbered = importedItems.map((it, idx) => ({
+        ...it,
+        id: (offset + idx + 1).toString(),
+      }));
+      finalItems = [...items, ...renumbered];
+    }
+
+    setItems(finalItems);
+    setLinkedPowIdentifier(selectedPowForImport.trackingNumber);
+    setLinkedPowDocMode(selectedPowForImport.docMode);
+    setLinkedPowApprovedAt(
+      selectedPowForImport.savedAt
+        ? new Date(selectedPowForImport.savedAt).toLocaleDateString("en-PH")
+        : "",
+    );
+
+    // Sync labor if present
+    if (selectedPowForImport.laborService) {
+      setServicesDescription(selectedPowForImport.laborService.description);
+      setServicesPercentage(selectedPowForImport.laborService.percentage);
+      setServicesCustomAmount(selectedPowForImport.laborService.customAmount);
+    }
+
+    // Persist immediately to active keys
+    const tenantKey = tenant?.id || "default";
+    const secViKeys = [
+      projectScopeKey ? `bidocs_sec_vi_${tenantKey}_${projectScopeKey}` : "",
+      selectedOppId ? `bidocs_sec_vi_${tenantKey}_${selectedOppId}` : "",
+      projectRefNo ? `bidocs_sec_vi_${tenantKey}_${projectRefNo}` : "",
+      `bidocs_sec_vi_${tenantKey}_${selectedPowForImport.trackingNumber}`,
+    ].filter(Boolean);
+
+    secViKeys.forEach((k) => {
+      try {
+        localStorage.setItem(k, JSON.stringify(finalItems));
+      } catch (e) {}
+    });
+
+    if (selectedPowForImport.laborService) {
+      const candidateServiceKeys = [
+        projectScopeKey ? `bidocs_sec_vi_services_${tenantKey}_${projectScopeKey}` : "",
+        selectedOppId ? `bidocs_sec_vi_services_${tenantKey}_${selectedOppId}` : "",
+        projectRefNo ? `bidocs_sec_vi_services_${tenantKey}_${projectRefNo}` : "",
+        `bidocs_sec_vi_services_${tenantKey}_${selectedPowForImport.trackingNumber}`,
+      ].filter(Boolean);
+
+      const svcPayload = {
+        description: selectedPowForImport.laborService.description,
+        percentage: selectedPowForImport.laborService.percentage,
+        customAmount: selectedPowForImport.laborService.customAmount,
+      };
+      candidateServiceKeys.forEach((k) => {
+        try {
+          localStorage.setItem(k, JSON.stringify(svcPayload));
+        } catch (e) {}
+      });
+    }
+
+    const fmtTotal = computeGrandTotalMaterials(finalItems);
+    setSyncBannerMessage(
+      `✨ Auto-Input Successful! Imported ${importedItems.length} deliverable item(s) from ${
+        selectedPowForImport.docMode === "QUOTATION" ? "Quotation" : "Program of Work"
+      } [Tracking ID: ${selectedPowForImport.trackingNumber}]. Total Amount: ${fmtTotal}.`,
+    );
+
+    // Audit Log
+    try {
+      recordAuditLog({
+        tenantId: tenantKey,
+        actor: { name: tenant?.authorizedSignatory?.name || "Authorized Estimator" },
+        action: "POW_IMPORT",
+        entityType: "POW",
+        entityId: selectedPowForImport.trackingNumber,
+        entityName: `Section VI: ${projectTitle || projectRefNo || "Schedule of Requirements"}`,
+        summary: `Imported ${importedItems.length} items from ${selectedPowForImport.docMode} [Tracking ID: ${selectedPowForImport.trackingNumber}] into Section VI. Total Amount: ${fmtTotal}.`,
+        details: {
+          trackingNumber: selectedPowForImport.trackingNumber,
+          powTitle: selectedPowForImport.title,
+          itemCount: importedItems.length,
+          totalAmount: fmtTotal,
+          projectRefNo,
+        },
+      });
+    } catch (_) {}
+
+    setShowImportPowModal(false);
+  };
 
   // Load real saved opportunity projects from Opportunity Finder
   useEffect(() => {
@@ -551,6 +721,10 @@ export const SectionViScheduleOfRequirements: React.FC<
             );
             setServicesPercentage(parsedSvc.percentage ?? 35);
             setServicesCustomAmount(parsedSvc.customAmount || "");
+            setLaborPrev({
+              percentage: parsedSvc.prevPercentage || 35,
+              customAmount: parsedSvc.prevCustomAmount || "",
+            });
             foundServices = true;
             break;
           }
@@ -561,6 +735,17 @@ export const SectionViScheduleOfRequirements: React.FC<
       setServicesDescription(DEFAULT_SERVICES_DESCRIPTION);
       setServicesPercentage(35);
       setServicesCustomAmount("");
+      setLaborPrev({ percentage: 35, customAmount: "" });
+      // Items exist but no labor record was ever saved: store what this screen shows (default labor line), so
+      // Section VII, the Framework Agreement List and Form L read exactly the same labor as Section VI.
+      if (foundItems && foundItems.length > 0) {
+        try {
+          const json = JSON.stringify(
+            buildServicesRecord(foundItems, DEFAULT_SERVICES_DESCRIPTION, 35, ""),
+          );
+          new Set(candidateServiceKeys).forEach((k) => localStorage.setItem(k, json));
+        } catch (_) {}
+      }
     }
 
     // Check Approved POW/Quotation Registry for this Project Scope
@@ -656,6 +841,10 @@ export const SectionViScheduleOfRequirements: React.FC<
               );
               setServicesPercentage(parsedSvc.percentage ?? 35);
               setServicesCustomAmount(parsedSvc.customAmount || "");
+              setLaborPrev({
+                percentage: parsedSvc.prevPercentage || 35,
+                customAmount: parsedSvc.prevCustomAmount || "",
+              });
               break;
             }
           } catch (err) {}
@@ -707,7 +896,12 @@ export const SectionViScheduleOfRequirements: React.FC<
     }
   };
 
-  const saveServicesData = (desc: string, pct: number, customAmt: string) => {
+  const saveServicesData = (
+    desc: string,
+    pct: number,
+    customAmt: string,
+    prev: { percentage?: number; customAmount?: string } = laborPrev,
+  ) => {
     setServicesDescription(desc);
     setServicesPercentage(pct);
     setServicesCustomAmount(customAmt);
@@ -721,16 +915,31 @@ export const SectionViScheduleOfRequirements: React.FC<
         : "",
       projectRefNo ? `bidocs_sec_vi_services_${tenantKey}_${projectRefNo}` : "",
     ]);
-    const computedAmt = getServicesCostAmount(items, pct, customAmt);
-    const json = JSON.stringify({
-      description: desc,
-      percentage: pct,
-      customAmount: customAmt,
-      computedAmount: computedAmt,
-    });
+    const json = JSON.stringify(
+      buildServicesRecord(items, desc, pct, customAmt, prev),
+    );
     keys.forEach((k) => {
       if (k) localStorage.setItem(k, json);
     });
+  };
+
+  /** Labor checkbox: unchecked removes the labor line (table + PDF); checked restores the previous values. */
+  const handleToggleLabor = (on: boolean) => {
+    if (on) {
+      const hasPrev = laborPrev.percentage > 0 || !!laborPrev.customAmount;
+      saveServicesData(
+        servicesDescription,
+        hasPrev ? laborPrev.percentage : 35,
+        laborPrev.customAmount,
+      );
+    } else {
+      const prev = {
+        percentage: servicesPercentage,
+        customAmount: servicesCustomAmount,
+      };
+      setLaborPrev(prev);
+      saveServicesData(servicesDescription, 0, "", prev);
+    }
   };
 
   const saveSharedItems = (newItems: ScheduleItem[]) => {
@@ -747,17 +956,15 @@ export const SectionViScheduleOfRequirements: React.FC<
     });
 
     // Automatically synchronize services computedAmount whenever material items change
-    const computedAmt = getServicesCostAmount(
-      newItems,
-      servicesPercentage,
-      servicesCustomAmount,
+    const svcJson = JSON.stringify(
+      buildServicesRecord(
+        newItems,
+        servicesDescription,
+        servicesPercentage,
+        servicesCustomAmount,
+        laborPrev,
+      ),
     );
-    const svcJson = JSON.stringify({
-      description: servicesDescription,
-      percentage: servicesPercentage,
-      customAmount: servicesCustomAmount,
-      computedAmount: computedAmt,
-    });
     const svcKeys = new Set([
       projectScopeKey
         ? `bidocs_sec_vi_services_${tenantKey}_${projectScopeKey}`
@@ -849,36 +1056,34 @@ export const SectionViScheduleOfRequirements: React.FC<
     window.print();
   };
 
+  const buildPdfData = () => {
+    const servicesCost = laborOn
+      ? getServicesCostAmount(items, servicesPercentage, servicesCustomAmount)
+      : 0;
+    return {
+      companyName,
+      companyAddress,
+      projectTitle,
+      projectRefNo,
+      solicitationNo: solicitationNumber,
+      procuringEntity,
+      dateTimeSubmitted,
+      signatoryName,
+      signatoryTitle,
+      items,
+      servicesDescription: laborOn ? servicesDescription : undefined,
+      servicesCost,
+      grandTotal: getNumericGrandTotalMaterials(items) + servicesCost,
+      totalMaterials: getNumericGrandTotalMaterials(items),
+      totalQuantity: computeTotalQuantity(items),
+    };
+  };
+
   const handleExportPdf = async () => {
     setIsExporting(true);
     try {
       const fileName = `${projectRefNo || "SEC-VI"}_Section_VI_Schedule_of_Requirements_${todayStr}.pdf`;
-      const pdfDataUrl = await generateSectionViVectorPdf({
-        companyName,
-        companyAddress,
-        projectTitle,
-        projectRefNo,
-        procuringEntity,
-        dateTimeSubmitted,
-        signatoryName,
-        signatoryTitle,
-        items,
-        servicesDescription,
-        servicesCost: getServicesCostAmount(
-          items,
-          servicesPercentage,
-          servicesCustomAmount,
-        ),
-        grandTotal:
-          getNumericGrandTotalMaterials(items) +
-          getServicesCostAmount(
-            items,
-            servicesPercentage,
-            servicesCustomAmount,
-          ),
-        totalMaterials: getNumericGrandTotalMaterials(items),
-        totalQuantity: computeTotalQuantity(items),
-      });
+      const pdfDataUrl = await generateSectionViVectorPdf(buildPdfData());
       const link = document.createElement("a");
       link.href = pdfDataUrl;
       link.setAttribute("download", fileName);
@@ -898,23 +1103,23 @@ export const SectionViScheduleOfRequirements: React.FC<
 
     let csvContent = "\uFEFF";
     csvContent += `"SECTION VI. SCHEDULE OF REQUIREMENTS"\n`;
-    csvContent += `"Company Name:","${companyName.replace(/"/g, '""')}"\n`;
-    csvContent += `"Company Address:","${companyAddress.replace(/"/g, '""')}"\n`;
-    csvContent += `"PhilGEPS Ref. No.:","${projectRefNo.replace(/"/g, '""')}"\n`;
-    csvContent += `"Solicitation No.:","${solicitationNumber.replace(/"/g, '""')}"\n`;
-    csvContent += `"Project Title:","${projectTitle.replace(/"/g, '""')}"\n`;
-    csvContent += `"Procuring Entity:","${procuringEntity.replace(/"/g, '""')}"\n`;
+    csvContent += `"Company Name:","${companyName.replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"\n`;
+    csvContent += `"Company Address:","${companyAddress.replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"\n`;
+    csvContent += `"PhilGEPS / mGEPS Ref. No.:","${projectRefNo.replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"\n`;
+    csvContent += `"Solicitation No.:","${solicitationNumber.replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"\n`;
+    csvContent += `"Project Title:","${projectTitle.replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"\n`;
+    csvContent += `"Procuring Entity:","${procuringEntity.replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"\n`;
     csvContent += `"Submission Date & Time:","${formatDateTimeDisplay(dateTimeSubmitted)}"\n\n`;
 
     csvContent += `"Item Number","Description","Quantity","Unit Amount","Total","Delivered, Weeks/Months"\n`;
 
     items.forEach((it, idx) => {
       const itemNum = `"${idx + 1}"`;
-      const desc = `"${(it.description || "").replace(/"/g, '""')}"`;
-      const qty = `"${(it.quantity || "").replace(/"/g, '""')}"`;
-      const unitAmt = `"${(it.unitAmount || "").replace(/"/g, '""')}"`;
-      const tot = `"${(it.total || computeTotalAmount(it.unitAmount, it.quantity) || "").replace(/"/g, '""')}"`;
-      const deliv = `"${(it.delivered || defaultDelivery).replace(/"/g, '""')}"`;
+      const desc = `"${(it.description || "").replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"`;
+      const qty = `"${(it.quantity || "").replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"`;
+      const unitAmt = `"${(it.unitAmount || "").replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"`;
+      const tot = `"${(it.total || computeTotalAmount(it.unitAmount, it.quantity) || "").replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"`;
+      const deliv = `"${(it.delivered || defaultDelivery).replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"`;
       csvContent += `${itemNum},${desc},${qty},${unitAmt},${tot},${deliv}\n`;
     });
 
@@ -932,8 +1137,10 @@ export const SectionViScheduleOfRequirements: React.FC<
     );
 
     csvContent += `"","TOTAL MATERIALS:","${totalQtyStr}","","${grandTotalStr}",""\n`;
-    csvContent += `"","${servicesDescription.replace(/"/g, '""')}","1 Lot","","${servicesCostStr}",""\n`;
-    csvContent += `"","GRAND TOTAL REQUIREMENTS (MATERIALS + SERVICES):","","","${overallGrandTotalStr}",""\n`;
+    if (laborOn) {
+      csvContent += `"","${servicesDescription.replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}","1 Lot","","${servicesCostStr}",""\n`;
+    }
+    csvContent += `"","GRAND TOTAL REQUIREMENTS${laborOn ? " (MATERIALS + SERVICES)" : ""}:","","","${overallGrandTotalStr}",""\n`;
 
     const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
@@ -948,32 +1155,7 @@ export const SectionViScheduleOfRequirements: React.FC<
   const handleSave = async () => {
     setIsExporting(true);
     try {
-      const pdfDataUrl = await generateSectionViVectorPdf({
-        companyName,
-        companyAddress,
-        projectTitle,
-        projectRefNo,
-        procuringEntity,
-        dateTimeSubmitted,
-        signatoryName,
-        signatoryTitle,
-        items,
-        servicesDescription,
-        servicesCost: getServicesCostAmount(
-          items,
-          servicesPercentage,
-          servicesCustomAmount,
-        ),
-        grandTotal:
-          getNumericGrandTotalMaterials(items) +
-          getServicesCostAmount(
-            items,
-            servicesPercentage,
-            servicesCustomAmount,
-          ),
-        totalMaterials: getNumericGrandTotalMaterials(items),
-        totalQuantity: computeTotalQuantity(items),
-      });
+      const pdfDataUrl = await generateSectionViVectorPdf(buildPdfData());
       if (onSaveAndComplete) {
         onSaveAndComplete(
           pdfDataUrl,
@@ -1121,6 +1303,24 @@ export const SectionViScheduleOfRequirements: React.FC<
                 <span className="font-bold">Submission Date & Time: </span>
                 <span className="font-mono font-semibold text-blue-950">
                   {formatDateTimeDisplay(dateTimeSubmitted)}
+                </span>
+              </div>
+              <div>
+                <span className="font-bold">Solicitation No.: </span>
+                {!isExporting ? (
+                  <input
+                    type="text"
+                    value={solicitationNumber}
+                    onChange={(e) => setSolicitationNumber(e.target.value)}
+                    placeholder="Solicitation No."
+                    aria-label="Solicitation No."
+                    className="print:hidden no-export bg-transparent outline-none font-mono font-semibold text-blue-950 border border-slate-200 hover:border-slate-400 focus:bg-amber-50/40 rounded px-1 w-44"
+                  />
+                ) : null}
+                <span
+                  className={`${!isExporting ? "hidden print:inline" : "inline"} font-mono font-semibold text-blue-950`}
+                >
+                  {solicitationNumber || "N/A"}
                 </span>
               </div>
             </div>
@@ -1438,6 +1638,21 @@ export const SectionViScheduleOfRequirements: React.FC<
                                 <span>Clear Rows</span>
                               </button>
                             )}
+                            <label
+                              className="no-export print:hidden inline-flex items-center gap-1 px-2 py-0.5 text-xs font-sans font-semibold text-blue-700 bg-blue-50 border border-blue-300 rounded cursor-pointer select-none"
+                              title="Check to include the Labor / services line; uncheck to remove it from the table and the PDF"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={laborOn}
+                                onChange={(e) =>
+                                  handleToggleLabor(e.target.checked)
+                                }
+                                aria-label="Labor"
+                                className="cursor-pointer"
+                              />
+                              <span>Labor</span>
+                            </label>
                           </div>
                         )}
                       </div>
@@ -1468,7 +1683,7 @@ export const SectionViScheduleOfRequirements: React.FC<
                 </tr>
 
                 {/* 2. Services & Logistics Layer Row (Only shown when percentage or custom amount is active) */}
-                {(servicesPercentage > 0 || !!servicesCustomAmount) && (
+                {laborOn && (
                   <tr className="border-b border-black bg-blue-50/40">
                     <td className="border border-black px-1 py-1 text-center font-serif font-bold text-xs text-slate-950 align-middle">
                       {items.length + 1}
@@ -1583,7 +1798,9 @@ export const SectionViScheduleOfRequirements: React.FC<
                     colSpan={2}
                     className="border border-black px-3 py-2 text-right uppercase tracking-wider text-black font-bold font-serif text-xs"
                   >
-                    GRAND TOTAL REQUIREMENTS (MATERIALS + SERVICES):
+                    {laborOn
+                      ? "GRAND TOTAL REQUIREMENTS (MATERIALS + SERVICES):"
+                      : "GRAND TOTAL REQUIREMENTS:"}
                   </td>
                   <td className="border border-black px-1 py-2 text-center text-xs font-serif text-slate-600">
                     —
@@ -1716,9 +1933,9 @@ export const SectionViScheduleOfRequirements: React.FC<
 
       <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-7xl overflow-hidden shadow-2xl animate-scaleIn my-auto max-h-[96vh] flex flex-col print:border-none print:shadow-none print:max-h-none print:bg-white">
         {/* Top Controls Header Bar */}
-        <div className="p-4 border-b border-slate-800 flex items-center justify-between bg-slate-900/95 sticky top-0 z-20 shrink-0 print:hidden no-export">
-          <div className="flex items-center gap-3">
-            <div className="p-2.5 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20">
+        <div className="p-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-900/95 sticky top-0 z-20 shrink-0 print:hidden no-export">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="p-2.5 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20 shrink-0">
               <FileSignature className="w-5 h-5" />
             </div>
             <div>
@@ -1736,6 +1953,15 @@ export const SectionViScheduleOfRequirements: React.FC<
           </div>
 
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={openImportModal}
+              className="px-3.5 py-1.5 rounded-xl text-xs font-semibold text-white bg-linear-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 transition shadow-md flex items-center gap-1.5 border border-indigo-400/40 cursor-pointer"
+              title="Import deliverables and total amount from a Program of Work by Tracking ID Number"
+            >
+              <FolderInput className="w-3.5 h-3.5 text-blue-200" />
+              <span>Import Program of Work</span>
+            </button>
             <button
               onClick={handleExportExcel}
               className="px-3.5 py-1.5 rounded-xl text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-600 transition shadow flex items-center gap-1.5 border border-emerald-500/40 cursor-pointer"
@@ -1782,6 +2008,15 @@ export const SectionViScheduleOfRequirements: React.FC<
                     <span>Target Bidding Project:</span>
                   </label>
                   <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={openImportModal}
+                      className="px-2.5 py-1 rounded-lg bg-linear-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-bold text-[11px] flex items-center gap-1.5 shadow transition cursor-pointer"
+                      title="Import deliverables and total amount from Program of Work by Tracking ID Number"
+                    >
+                      <FolderInput className="w-3.5 h-3.5 text-blue-200" />
+                      <span>Import POW by Tracking ID</span>
+                    </button>
                     {linkedPowIdentifier && (
                       <span className="text-[10px] text-blue-300 font-bold font-mono flex items-center gap-1 bg-blue-500/10 px-2 py-0.5 rounded border border-blue-500/30">
                         <Link2 className="w-3 h-3 text-blue-400" />
@@ -1980,6 +2215,253 @@ export const SectionViScheduleOfRequirements: React.FC<
             </button>
           </div>
         </div>
+
+        {/* 📥 IMPORT PROGRAM OF WORK (POW) BY TRACKING ID MODAL */}
+        {showImportPowModal && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-4 print:hidden">
+            <div className="bg-slate-900 border border-slate-700/80 rounded-2xl w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
+              {/* Modal Header */}
+              <div className="px-5 py-4 bg-linear-to-r from-slate-950 via-blue-950/40 to-slate-950 border-b border-slate-800 flex items-start sm:items-center justify-between gap-3 shrink-0">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-10 h-10 shrink-0 rounded-xl bg-blue-600/20 border border-blue-500/40 text-blue-400 flex items-center justify-center font-bold">
+                    <FolderInput className="w-5 h-5 text-blue-400" />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-bold text-white flex items-center gap-2">
+                      <span>Import Program of Work (POW) into Section VI</span>
+                      <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-blue-500/20 text-blue-300 border border-blue-500/30 font-semibold">
+                        Auto-Fill Deliverables &amp; Total
+                      </span>
+                    </h3>
+                    <p className="text-xs text-slate-400">
+                      Search by Tracking ID Number or select an existing POW to automatically input all deliverable items and calculate the total amount.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowImportPowModal(false)}
+                  className="p-1.5 shrink-0 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 cursor-pointer transition"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Modal Body */}
+              <div className="p-5 overflow-y-auto space-y-4 flex-1 text-xs">
+                {/* Search Bar */}
+                <div className="space-y-1.5">
+                  <label className="text-[11px] font-bold text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
+                    <Search className="w-3.5 h-3.5 text-blue-400" />
+                    <span>Search by Tracking ID Number or Project Reference</span>
+                  </label>
+                  <div className="relative">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                    <input
+                      type="text"
+                      value={powSearchQuery}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setPowSearchQuery(val);
+                        if (val.trim()) {
+                          const direct = findPowByTrackingId(tenant?.id || "default", val, localStorage);
+                          if (direct) setSelectedPowForImport(direct);
+                        }
+                      }}
+                      placeholder="e.g. 2026-11-19-0134-ABCD, POW-..., or project name..."
+                      className="w-full bg-slate-950 border border-slate-700 rounded-xl pl-9 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500 font-mono"
+                    />
+                  </div>
+                </div>
+
+                {/* Grid: Available POWs list (left) + Selected POW details & preview (right) */}
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+                  {/* Available POW list */}
+                  <div className="lg:col-span-5 space-y-2">
+                    <div className="flex items-center justify-between text-slate-400 font-mono text-[11px]">
+                      <span className="font-bold uppercase tracking-wider">Available Documents ({filteredAvailablePows.length})</span>
+                      <span>Click to Select</span>
+                    </div>
+
+                    <div className="max-h-72 overflow-y-auto space-y-2 pr-1 border border-slate-800 rounded-xl p-2 bg-slate-950/40">
+                      {filteredAvailablePows.length === 0 ? (
+                        <div className="py-8 text-center text-slate-500 space-y-2">
+                          <FolderInput className="w-8 h-8 mx-auto text-slate-600" />
+                          <p className="text-xs">No Program of Work matching search.</p>
+                          <p className="text-[11px] text-slate-600">Ensure a POW is saved or try another Tracking ID number.</p>
+                        </div>
+                      ) : (
+                        filteredAvailablePows.map((pow) => {
+                          const isSelected = selectedPowForImport?.key === pow.key;
+                          const fmtTotal = `PHP ${pow.grandTotal.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+                          return (
+                            <div
+                              key={pow.key}
+                              onClick={() => setSelectedPowForImport(pow)}
+                              className={`p-3 rounded-xl border cursor-pointer transition flex flex-col gap-1.5 ${
+                                isSelected
+                                  ? "bg-blue-950/60 border-blue-500/80 shadow-md shadow-blue-500/10 ring-1 ring-blue-500/40"
+                                  : "bg-slate-900/70 border-slate-800 hover:border-slate-700 hover:bg-slate-900"
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-blue-500/10 text-blue-300 border border-blue-500/20 font-bold truncate">
+                                  ID: {pow.trackingNumber}
+                                </span>
+                                <span className="text-[10px] font-mono text-emerald-400 font-bold shrink-0">
+                                  {fmtTotal}
+                                </span>
+                              </div>
+
+                              <p className="text-xs font-semibold text-white line-clamp-1">
+                                {pow.title}
+                              </p>
+
+                              <div className="flex items-center justify-between text-[10px] text-slate-400 font-mono pt-1 border-t border-slate-800/60">
+                                <span>{pow.refNo ? `Ref: ${pow.refNo}` : pow.docMode}</span>
+                                <span className="text-amber-400 font-bold">{pow.itemCount} Deliverables</span>
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Selected POW Preview (right) */}
+                  <div className="lg:col-span-7 space-y-3">
+                    {selectedPowForImport ? (
+                      <div className="space-y-3">
+                        {/* Summary Card */}
+                        <div className="p-3.5 rounded-xl bg-blue-950/30 border border-blue-500/40 space-y-2">
+                          <div className="flex items-center justify-between flex-wrap gap-2">
+                            <span className="text-[10px] font-bold font-mono px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/30 uppercase">
+                              Selected {selectedPowForImport.docMode}
+                            </span>
+                            <span className="text-xs font-mono font-bold text-blue-300">
+                              Tracking ID: {selectedPowForImport.trackingNumber}
+                            </span>
+                          </div>
+
+                          <div>
+                            <h4 className="text-sm font-bold text-white">{selectedPowForImport.title}</h4>
+                            {selectedPowForImport.refNo && (
+                              <p className="text-[11px] text-slate-400 font-mono">Project Ref: {selectedPowForImport.refNo}</p>
+                            )}
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2 pt-2 border-t border-blue-500/20 text-xs font-mono">
+                            <div>
+                              <span className="text-slate-400 text-[10px] block">Total Deliverables</span>
+                              <span className="text-white font-bold">{selectedPowForImport.items.length} Items</span>
+                            </div>
+                            <div>
+                              <span className="text-slate-400 text-[10px] block">Total Amount</span>
+                              <span className="text-emerald-400 font-bold text-sm">
+                                PHP {selectedPowForImport.grandTotal.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Items Preview Table */}
+                        <div className="space-y-1.5">
+                          <span className="text-[11px] font-bold text-slate-300 uppercase tracking-wider block">
+                            Deliverable Items to Auto-Input ({selectedPowForImport.items.length})
+                          </span>
+                          <div className="max-h-44 overflow-y-auto border border-slate-800 rounded-xl bg-slate-950">
+                            <table className="w-full text-left text-[11px]">
+                              <thead className="bg-slate-900 border-b border-slate-800 text-[10px] font-mono text-slate-400 uppercase sticky top-0">
+                                <tr>
+                                  <th className="p-2 w-10">#</th>
+                                  <th className="p-2">Description</th>
+                                  <th className="p-2 w-20">Qty</th>
+                                  <th className="p-2 w-28 text-right">Unit Price</th>
+                                  <th className="p-2 w-28 text-right">Total</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-800/60 font-mono">
+                                {selectedPowForImport.items.map((it, idx) => (
+                                  <tr key={idx} className="hover:bg-slate-900/40">
+                                    <td className="p-2 text-slate-500">{it.id || idx + 1}</td>
+                                    <td className="p-2 font-sans font-medium text-slate-200 truncate max-w-44" title={it.description}>
+                                      {it.description}
+                                    </td>
+                                    <td className="p-2 text-blue-300">{it.quantity}</td>
+                                    <td className="p-2 text-right text-slate-400">{it.unitAmount}</td>
+                                    <td className="p-2 text-right text-emerald-400 font-bold">{it.total}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+
+                        {/* Import Mode Options */}
+                        <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between text-xs">
+                          <span className="text-slate-400 font-medium">Import Mode:</span>
+                          <div className="flex items-center gap-4">
+                            <label className="flex items-center gap-1.5 cursor-pointer text-slate-200">
+                              <input
+                                type="radio"
+                                name="powImportMode"
+                                checked={powImportMode === "REPLACE"}
+                                onChange={() => setPowImportMode("REPLACE")}
+                                className="text-blue-600 focus:ring-blue-500"
+                              />
+                              <span>Replace current items ({selectedPowForImport.items.length} items)</span>
+                            </label>
+                            <label className="flex items-center gap-1.5 cursor-pointer text-slate-400 hover:text-slate-200">
+                              <input
+                                type="radio"
+                                name="powImportMode"
+                                checked={powImportMode === "APPEND"}
+                                onChange={() => setPowImportMode("APPEND")}
+                                className="text-blue-600 focus:ring-blue-500"
+                              />
+                              <span>Append to existing</span>
+                            </label>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="p-8 rounded-xl border border-dashed border-slate-800 text-center text-slate-500 space-y-2">
+                        <FolderInput className="w-8 h-8 mx-auto text-slate-600" />
+                        <p className="text-xs font-semibold">Select a Program of Work on the left</p>
+                        <p className="text-[11px] text-slate-600">Or type a Tracking ID Number in the search box above to view and import items.</p>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Modal Footer */}
+              <div className="px-5 py-3.5 bg-slate-950 border-t border-slate-800 flex items-center justify-between shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowImportPowModal(false)}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-400 hover:text-white transition cursor-pointer"
+                >
+                  Cancel
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleConfirmImportPow}
+                  disabled={!selectedPowForImport || selectedPowForImport.items.length === 0}
+                  className="px-5 py-2 rounded-xl text-xs font-bold text-white bg-linear-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-2 shadow-lg shadow-blue-600/30 cursor-pointer transition"
+                >
+                  <Check className="w-4 h-4" />
+                  <span>
+                    {selectedPowForImport
+                      ? `Import All Items & Set Total Amount (${selectedPowForImport.items.length} Items) ➔`
+                      : "Select a POW to Import"}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

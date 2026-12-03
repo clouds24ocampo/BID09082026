@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { prepareUpload } from '../../../utils/fileCompression';
 import { Tenant } from '../../../types';
 import { PDFDocument } from 'pdf-lib';
 import html2canvas from 'html2canvas';
@@ -143,9 +144,8 @@ export const ProgressphotoModalContent: React.FC<ProgressphotoModalProps> = ({
     if (!files || files.length === 0) return;
 
     Array.from(files).forEach((file) => {
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        const dataUrl = event.target?.result as string;
+      prepareUpload(file).then((prepared) => {
+        const dataUrl = prepared.dataUrl;
         const newPhoto: ProgressPhotoItem = {
           id: `photo-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           stage: 'DURING',
@@ -159,8 +159,7 @@ export const ProgressphotoModalContent: React.FC<ProgressphotoModalProps> = ({
           handleSaveState(updated);
           return updated;
         });
-      };
-      reader.readAsDataURL(file);
+      }).catch(() => undefined);
     });
     e.target.value = '';
   };
@@ -169,17 +168,15 @@ export const ProgressphotoModalContent: React.FC<ProgressphotoModalProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.onload = async (event) => {
-      const dataUrl = event.target?.result as string;
+    prepareUpload(file).then(async (prepared) => {
+      const dataUrl = prepared.dataUrl;
       setDirectPdfDataUrl(dataUrl);
       setDirectPdfFileName(file.name);
       const tenantId = tenant?.id || 'default';
       const pdfDbKey = `proj_progphoto_pdf_${tenantId}_${projectScopeKey}`;
       await savePdfData(pdfDbKey, dataUrl);
       handleSaveState(undefined, file.name);
-    };
-    reader.readAsDataURL(file);
+    }).catch(() => alert("The file could not be read."));
     e.target.value = '';
   };
 
@@ -280,9 +277,9 @@ export const ProgressphotoModalContent: React.FC<ProgressphotoModalProps> = ({
   return (
     <div className="flex flex-col h-full bg-slate-950 text-slate-100 font-sans">
       {/* Top Header */}
-      <div className="flex items-center justify-between px-6 py-3.5 bg-slate-900 border-b border-slate-800 shrink-0">
-        <div className="flex items-center gap-2.5">
-          <div className="p-2 bg-purple-600/20 text-purple-400 rounded-lg border border-purple-500/30">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-6 py-3.5 bg-slate-900 border-b border-slate-800 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="p-2 bg-purple-600/20 text-purple-400 rounded-lg border border-purple-500/30 shrink-0">
             <Camera className="w-5 h-5" />
           </div>
           <div>

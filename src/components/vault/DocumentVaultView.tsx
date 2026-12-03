@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { useAuth } from "../../context/AuthContext";
-import { DocumentVaultItem, DocCategory, DocumentVersion } from "../../types";
+import { DocumentVaultItem, DocCategory, DocumentVersion, canUserCreateDocs, canUserDeleteDocs } from "../../types";
 import { PdfPreviewModal } from "./PdfPreviewModal";
 import { MergedPdfViewerModal } from "./MergedPdfViewerModal";
 import { StatementOngoingContractsModal } from "./templates/StatementOngoingContractsModal";
@@ -30,6 +30,8 @@ import {
   clearVaultDataForTenant,
   migrateFromLocalStorage,
 } from "../../utils/vaultIndexedDB";
+import { recordAuditLog } from "../../utils/auditStore";
+import { prepareUpload, type PreparedUpload } from "../../utils/fileCompression";
 import {
   getOpportunityProjects,
   OpportunityProjectOption,
@@ -65,6 +67,7 @@ import { SpotlightCard } from "../common/SpotlightCard";
 import { BorderBeam } from "../common/BorderBeam";
 import { ShinyText } from "../common/ShinyText";
 import { CyberBadge } from "../common/CyberBadge";
+import PowLinkPicker from "./templates/PowLinkPicker";
 
 interface ClassAMasterItemDef {
   code: string;
@@ -79,7 +82,7 @@ interface ClassAMasterItemDef {
 const CLASS_A_MASTER_LIST: ClassAMasterItemDef[] = [
   {
     code: "DOC-1",
-    name: "PhilGEPS Certificate",
+    name: "PhilGEPS / mGEPS Certificate",
     requiresIssueDate: true,
     requiresExpiryDate: true,
     isOptional: false,
@@ -312,11 +315,42 @@ export const DocumentVaultView: React.FC = () => {
   const pdfDataCache = React.useRef<Record<string, string>>({});
   const [dbReady, setDbReady] = useState(false);
 
-  const storePdfData = async (itemId: string, dataUrl: string | undefined) => {
+  const storePdfData = async (
+    itemId: string,
+    dataUrl: string | undefined,
+    auditInfo?: {
+      docName: string;
+      action?: "DOCUMENT_CREATE" | "DOCUMENT_UPLOAD";
+      projectTitle?: string;
+      refNo?: string;
+    },
+  ) => {
     if (!dataUrl) return;
     pdfDataCache.current[itemId] = dataUrl;
     try {
       await savePdfData(itemId, dataUrl);
+      if (auditInfo && activeTenantId) {
+        try {
+          recordAuditLog({
+            tenantId: activeTenantId,
+            actor: {
+              name: currentUser?.fullName || "Authorized User",
+            },
+            action: auditInfo.action || "DOCUMENT_CREATE",
+            entityType: "DOCUMENT",
+            entityId: itemId,
+            entityName: auditInfo.docName,
+            summary: `${auditInfo.docName} ${auditInfo.action === "DOCUMENT_UPLOAD" ? "uploaded" : "generated and saved"} to Document Vault${auditInfo.projectTitle ? ` [${auditInfo.projectTitle}]` : ""}`,
+            details: {
+              itemId,
+              docName: auditInfo.docName,
+              projectRefNo: auditInfo.refNo,
+              projectTitle: auditInfo.projectTitle,
+              sizeBytes: dataUrl.length,
+            },
+          });
+        } catch (_) {}
+      }
     } catch (e) {
       console.error("[VaultDB] Failed to persist PDF data:", e);
     }
@@ -327,6 +361,8 @@ export const DocumentVaultView: React.FC = () => {
   };
 
   const activeTenantId = currentTenant?.id || "";
+  const allowCreateDocs = canUserCreateDocs(currentUser);
+  const allowDeleteDocs = canUserDeleteDocs(currentUser);
   const [vaultItems, setVaultItems] = useState<DocumentVaultItem[]>([]);
 
   // Helper to determine Project Type and styling colors for any saved vault document
@@ -495,24 +531,135 @@ export const DocumentVaultView: React.FC = () => {
 
   // Active Bidding Project Scoping State (Strict Project Isolation - 1 Project at a Time)
   const [oppProjects, setOppProjects] = useState<OpportunityProjectOption[]>(
-    [],
+    () => {
+      try {
+        return getOpportunityProjects(activeTenantId);
+      } catch (_) {
+        return [];
+      }
+    },
   );
-  const [activeProjectRefNo, setActiveProjectRefNo] = useState<string>(() => {
+
+  const getInitialActiveProject = () => {
     try {
-      return (
+      let savedRef =
         localStorage.getItem(`bidocs_active_vault_project_${activeTenantId}`) ||
-        ""
-      );
+        "";
+      let savedData: any = null;
+      try {
+        const raw = localStorage.getItem(
+          `bidocs_active_project_${activeTenantId}`,
+        );
+        if (raw) savedData = JSON.parse(raw);
+      } catch (_) {}
+      if (!savedRef && savedData?.refNo) {
+        savedRef = savedData.refNo;
+      }
+      return { refNo: savedRef, data: savedData };
     } catch (_) {
-      return "";
+      return { refNo: "", data: null };
     }
-  });
-  const [activeProjectTitle, setActiveProjectTitle] = useState<string>("");
-  const [activeProcuringEntity, setActiveProcuringEntity] =
-    useState<string>("");
+  };
+
+  const initialProjectInfo = React.useMemo(
+    () => getInitialActiveProject(),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeTenantId],
+  );
+
+  const [activeProjectRefNo, setActiveProjectRefNo] = useState<string>(
+    () => initialProjectInfo.refNo,
+  );
+  const [activeProjectTitle, setActiveProjectTitle] = useState<string>(
+    () => initialProjectInfo.data?.title || "",
+  );
+  const [activeProcuringEntity, setActiveProcuringEntity] = useState<string>(
+    () => initialProjectInfo.data?.procuringEntity || "",
+  );
   const activeProjectId =
     oppProjects.find((project) => project.refNo === activeProjectRefNo)?.id ||
     "";
+
+  const syncActiveProjectState = React.useCallback(
+    (targetRef?: string) => {
+      try {
+        const list = getOpportunityProjects(activeTenantId);
+        let refToUse =
+          targetRef ||
+          localStorage.getItem(
+            `bidocs_active_vault_project_${activeTenantId}`,
+          ) ||
+          "";
+        let savedData: any = null;
+        try {
+          const rawActive = localStorage.getItem(
+            `bidocs_active_project_${activeTenantId}`,
+          );
+          if (rawActive) savedData = JSON.parse(rawActive);
+        } catch (_) {}
+
+        if (!refToUse && savedData?.refNo) {
+          refToUse = savedData.refNo;
+        }
+
+        if (!refToUse) {
+          setOppProjects(list);
+          return;
+        }
+
+        const cleanRef = refToUse.trim().toLowerCase();
+        let match = list.find(
+          (p) =>
+            p.refNo.trim().toLowerCase() === cleanRef ||
+            (p.id && p.id === refToUse) ||
+            (savedData?.id && p.id === savedData.id) ||
+            (savedData?.title &&
+              p.title.trim().toLowerCase() ===
+                savedData.title.trim().toLowerCase()),
+        );
+
+        let workingList = [...list];
+        if (!match && savedData) {
+          const synthetic: OpportunityProjectOption = {
+            id: savedData.id || `proj-${refToUse}`,
+            refNo: savedData.refNo || refToUse,
+            solicitationNo: savedData.solicitationNo || "N/A",
+            title: savedData.title || refToUse,
+            procuringEntity: savedData.procuringEntity || "Government Agency",
+            location: savedData.location || "",
+            abc: savedData.abc || "₱0.00",
+            category: savedData.category || "General Procurement",
+            dateTimeSubmitted:
+              savedData.dateTimeSubmitted || new Date().toISOString(),
+          };
+          match = synthetic;
+          workingList = [
+            synthetic,
+            ...workingList.filter((p) => p.refNo !== synthetic.refNo),
+          ];
+        }
+
+        setOppProjects(workingList);
+        if (match) {
+          setActiveProjectRefNo(match.refNo);
+          setActiveProjectTitle(match.title);
+          setActiveProcuringEntity(match.procuringEntity);
+          localStorage.setItem(
+            `bidocs_active_vault_project_${activeTenantId}`,
+            match.refNo,
+          );
+        } else {
+          setActiveProjectRefNo(refToUse);
+          if (savedData?.title) setActiveProjectTitle(savedData.title);
+          if (savedData?.procuringEntity)
+            setActiveProcuringEntity(savedData.procuringEntity);
+        }
+      } catch (e) {
+        console.error("[DocumentVault] Error syncing active project:", e);
+      }
+    },
+    [activeTenantId],
+  );
 
   const handleSelectActiveProject = (selectedRef: string) => {
     setActiveProjectRefNo(selectedRef);
@@ -525,9 +672,27 @@ export const DocumentVaultView: React.FC = () => {
           `bidocs_active_vault_project_${activeTenantId}`,
           selectedRef,
         );
+        if (match) {
+          localStorage.setItem(
+            `bidocs_active_project_${activeTenantId}`,
+            JSON.stringify({
+              id: match.id,
+              refNo: match.refNo,
+              solicitationNo: match.solicitationNo,
+              title: match.title,
+              procuringEntity: match.procuringEntity,
+              category: match.category,
+              location: match.location,
+              abc: match.abc,
+            }),
+          );
+        }
       } else {
         localStorage.removeItem(
           `bidocs_active_vault_project_${activeTenantId}`,
+        );
+        localStorage.removeItem(
+          `bidocs_active_project_${activeTenantId}`,
         );
       }
     } catch (_) {}
@@ -539,37 +704,29 @@ export const DocumentVaultView: React.FC = () => {
     setActiveProcuringEntity("");
     try {
       localStorage.removeItem(`bidocs_active_vault_project_${activeTenantId}`);
+      localStorage.removeItem(`bidocs_active_project_${activeTenantId}`);
     } catch (_) {}
   };
 
   React.useEffect(() => {
-    const list = getOpportunityProjects(activeTenantId);
-    setOppProjects(list);
-    try {
-      let savedRef = localStorage.getItem(
-        `bidocs_active_vault_project_${activeTenantId}`,
+    syncActiveProjectState();
+
+    const handleProjectChanged = (e: any) => {
+      if (e?.detail?.tenantId && e.detail.tenantId !== activeTenantId) return;
+      syncActiveProjectState(e?.detail?.activeRef);
+    };
+
+    window.addEventListener(
+      "bidocs:active_project_changed",
+      handleProjectChanged,
+    );
+    return () => {
+      window.removeEventListener(
+        "bidocs:active_project_changed",
+        handleProjectChanged,
       );
-      if (!savedRef) {
-        try {
-          const rawActive = localStorage.getItem(
-            `bidocs_active_project_${activeTenantId}`,
-          );
-          if (rawActive) {
-            const parsed = JSON.parse(rawActive);
-            if (parsed.refNo) savedRef = parsed.refNo;
-          }
-        } catch (_) {}
-      }
-      if (savedRef) {
-        const match = list.find((p) => p.refNo === savedRef);
-        if (match) {
-          setActiveProjectRefNo(match.refNo);
-          setActiveProjectTitle(match.title);
-          setActiveProcuringEntity(match.procuringEntity);
-        }
-      }
-    } catch (_) {}
-  }, [activeTenantId]);
+    };
+  }, [activeTenantId, syncActiveProjectState]);
 
   // Active Bid Package Items tracking across projects for the tenant
   const [activePackageItems, setActivePackageItems] = useState<PackageItem[]>(
@@ -968,7 +1125,12 @@ export const DocumentVaultView: React.FC = () => {
       previousVersions: existingDoc?.previousVersions || [],
     };
 
-    storePdfData(docIdToUse, fileDataUrl);
+    storePdfData(docIdToUse, fileDataUrl, {
+      docName: newItem.documentName,
+      action: "DOCUMENT_CREATE",
+      projectTitle: title,
+      refNo,
+    });
     setVaultItems((prev) => [
       newItem,
       ...prev.filter((item) => item.id !== docIdToUse),
@@ -1048,7 +1210,12 @@ export const DocumentVaultView: React.FC = () => {
       previousVersions: existingDoc?.previousVersions || [],
     };
 
-    storePdfData(docIdToUse, fileDataUrl);
+    storePdfData(docIdToUse, fileDataUrl, {
+      docName: newItem.documentName,
+      action: "DOCUMENT_CREATE",
+      projectTitle: title,
+      refNo,
+    });
     setVaultItems((prev) => [
       newItem,
       ...prev.filter((item) => item.id !== docIdToUse),
@@ -1116,7 +1283,12 @@ export const DocumentVaultView: React.FC = () => {
       previousVersions: existingDoc?.previousVersions || [],
     };
 
-    storePdfData(docIdToUse, fileDataUrl);
+    storePdfData(docIdToUse, fileDataUrl, {
+      docName: newItem.documentName,
+      action: "DOCUMENT_CREATE",
+      projectTitle: title,
+      refNo,
+    });
     setVaultItems((prev) => [
       newItem,
       ...prev.filter((item) => item.id !== docIdToUse),
@@ -1186,7 +1358,12 @@ export const DocumentVaultView: React.FC = () => {
       previousVersions: existingDoc?.previousVersions || [],
     };
 
-    storePdfData(docIdToUse, fileDataUrl);
+    storePdfData(docIdToUse, fileDataUrl, {
+      docName: newItem.documentName,
+      action: "DOCUMENT_CREATE",
+      projectTitle: title,
+      refNo,
+    });
     setVaultItems((prev) => [
       newItem,
       ...prev.filter((item) => item.id !== docIdToUse),
@@ -1258,7 +1435,12 @@ export const DocumentVaultView: React.FC = () => {
       previousVersions: existingDoc?.previousVersions || [],
     };
 
-    storePdfData(docIdToUse, fileDataUrl);
+    storePdfData(docIdToUse, fileDataUrl, {
+      docName: newItem.documentName,
+      action: "DOCUMENT_CREATE",
+      projectTitle: title,
+      refNo,
+    });
     setVaultItems((prev) => [
       newItem,
       ...prev.filter((item) => item.id !== docIdToUse),
@@ -1330,7 +1512,12 @@ export const DocumentVaultView: React.FC = () => {
       previousVersions: existingDoc?.previousVersions || [],
     };
 
-    storePdfData(docIdToUse, fileDataUrl);
+    storePdfData(docIdToUse, fileDataUrl, {
+      docName: newItem.documentName,
+      action: "DOCUMENT_CREATE",
+      projectTitle: title,
+      refNo,
+    });
     setVaultItems((prev) => [
       newItem,
       ...prev.filter((item) => item.id !== docIdToUse),
@@ -1488,17 +1675,19 @@ export const DocumentVaultView: React.FC = () => {
   const [expiryDate, setExpiryDate] = useState("");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [selectedFileDataUrl, setSelectedFileDataUrl] = useState<string>("");
+  // Size of what will be stored (smaller than the picked file when it was compressed).
+  const [selectedFileSize, setSelectedFileSize] = useState<number | undefined>(undefined);
+  const preparingFile = React.useRef<{ file: File; promise: Promise<PreparedUpload> } | null>(null);
   const [uploadError, setUploadError] = useState("");
   const [vaultNotification, setVaultNotification] =
     useState<VaultNotification | null>(null);
 
-  const readFileAsDataUrl = (file: File): Promise<string> => {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result as string);
-      reader.onerror = (err) => reject(err);
-      reader.readAsDataURL(file);
-    });
+  // Compressed read (shared with the selection step so the file is only processed once).
+  const readFileAsDataUrl = async (file: File): Promise<string> => {
+    const job = preparingFile.current?.file === file ? preparingFile.current.promise : prepareUpload(file);
+    const prepared = await job;
+    setSelectedFileSize(prepared.sizeBytes);
+    return prepared.dataUrl;
   };
 
   const notifySuccess = (title: string, message: string) => {
@@ -1716,7 +1905,12 @@ export const DocumentVaultView: React.FC = () => {
       previousVersions: existingDoc?.previousVersions || [],
     };
 
-    await storePdfData(newVaultDoc.id, fileDataUrl);
+    await storePdfData(newVaultDoc.id, fileDataUrl, {
+      docName: newVaultDoc.documentName,
+      action: "DOCUMENT_CREATE",
+      projectTitle: projectTitleToUse,
+      refNo: projectRefToUse,
+    });
     setVaultItems((prev) => [
       newVaultDoc,
       ...prev.filter((item) => item.id !== docIdToUse),
@@ -1746,6 +1940,40 @@ export const DocumentVaultView: React.FC = () => {
         console.error("[VaultDB] Failed to delete doc:", e),
       );
       await deletePdfData(docId).catch(() => {});
+
+      if (activeTenantId) {
+        try {
+          recordAuditLog({
+            tenantId: activeTenantId,
+            actor: {
+              name: currentUser?.fullName || "Authorized User",
+            },
+            action: "DOCUMENT_DELETE",
+            entityType: "DOCUMENT",
+            entityId: docId,
+            entityName: docName,
+            summary: `Deleted financial document: ${docName}`,
+            details: { docId, docName },
+          });
+        } catch (_) {}
+      }
+
+      if (activeTenantId) {
+        try {
+          recordAuditLog({
+            tenantId: activeTenantId,
+            actor: {
+              name: currentUser?.fullName || "Authorized User",
+            },
+            action: "DOCUMENT_DELETE",
+            entityType: "DOCUMENT",
+            entityId: docId,
+            entityName: docName,
+            summary: `Deleted completed technical document: ${docName}`,
+            details: { docId, docName },
+          });
+        } catch (_) {}
+      }
 
       // Clean up project-scoped storage keys if this was a template document
       if (activeProjectRefNo) {
@@ -1824,6 +2052,23 @@ export const DocumentVaultView: React.FC = () => {
       );
       await deletePdfData(docId).catch(() => {});
 
+      if (activeTenantId) {
+        try {
+          recordAuditLog({
+            tenantId: activeTenantId,
+            actor: {
+              name: currentUser?.fullName || "Authorized User",
+            },
+            action: "DOCUMENT_DELETE",
+            entityType: "DOCUMENT",
+            entityId: docId,
+            entityName: docName,
+            summary: `Deleted financial document: ${docName}`,
+            details: { docId, docName },
+          });
+        } catch (_) {}
+      }
+
       // Clean up project-scoped storage keys if this was a template document
       if (activeProjectRefNo) {
         const ref = activeProjectRefNo;
@@ -1894,6 +2139,23 @@ export const DocumentVaultView: React.FC = () => {
         console.error("[VaultDB] Failed to delete doc:", e),
       );
       await deletePdfData(item.id).catch(() => {});
+
+      if (activeTenantId) {
+        try {
+          recordAuditLog({
+            tenantId: activeTenantId,
+            actor: {
+              name: currentUser?.fullName || "Authorized User",
+            },
+            action: "DOCUMENT_DELETE",
+            entityType: "DOCUMENT",
+            entityId: item.id,
+            entityName: item.documentName,
+            summary: `Deleted statutory Class A document: ${item.documentName}`,
+            details: { docId: item.id, docName: item.documentName },
+          });
+        } catch (_) {}
+      }
       notifySuccess(
         "Document Deleted",
         `"${item.documentName}" has been removed and the slot is now ready for re-upload.`,
@@ -1939,14 +2201,19 @@ export const DocumentVaultView: React.FC = () => {
     }
 
     setSelectedFile(file);
+    setSelectedFileSize(undefined);
     setUploadError("");
 
-    // Read PDF file into Base64 Data URL for rendering directly in PDF viewer
-    const reader = new FileReader();
-    reader.onload = () => {
-      setSelectedFileDataUrl(reader.result as string);
-    };
-    reader.readAsDataURL(file);
+    // Read the PDF as a Base64 data URL (compressed when it is a scan) for the viewer and for storage
+    const promise = prepareUpload(file);
+    preparingFile.current = { file, promise };
+    promise
+      .then((prepared) => {
+        if (preparingFile.current?.file !== file) return; // another file was picked meanwhile
+        setSelectedFileDataUrl(prepared.dataUrl);
+        setSelectedFileSize(prepared.sizeBytes);
+      })
+      .catch(() => undefined);
   };
 
   const handleUploadSubmit = async (e: React.FormEvent) => {
@@ -2045,7 +2312,7 @@ export const DocumentVaultView: React.FC = () => {
       fileHash: Array.from({ length: 64 }, () =>
         Math.floor(Math.random() * 16).toString(16),
       ).join(""),
-      fileSizeBytes: selectedFile.size,
+      fileSizeBytes: selectedFileSize ?? selectedFile.size,
       fileName: selectedFile.name,
       fileDataUrl: fileDataUrl,
       issuedDate: reqIssue ? issuedDate : undefined,
@@ -2064,7 +2331,10 @@ export const DocumentVaultView: React.FC = () => {
       previousVersions: [],
     };
 
-    await storePdfData(newItem.id, fileDataUrl);
+    await storePdfData(newItem.id, fileDataUrl, {
+      docName: newItem.documentName,
+      action: "DOCUMENT_UPLOAD",
+    });
     setVaultItems((prev) => [
       newItem,
       ...prev.filter((item) => item.id !== newItem.id),
@@ -2138,7 +2408,7 @@ export const DocumentVaultView: React.FC = () => {
       fileHash: Array.from({ length: 64 }, () =>
         Math.floor(Math.random() * 16).toString(16),
       ).join(""),
-      fileSizeBytes: selectedFile.size,
+      fileSizeBytes: selectedFileSize ?? selectedFile.size,
       fileName: selectedFile.name,
       fileDataUrl: fileDataUrl,
       issuedDate: issuedDate || undefined,
@@ -2156,7 +2426,10 @@ export const DocumentVaultView: React.FC = () => {
       previousVersions: [],
     };
 
-    await storePdfData(newItem.id, fileDataUrl);
+    await storePdfData(newItem.id, fileDataUrl, {
+      docName: newItem.documentName,
+      action: "DOCUMENT_UPLOAD",
+    });
     setVaultItems((prev) => [newItem, ...prev]);
     setShowCustomUploadModal(false);
     resetFormState();
@@ -2219,7 +2492,7 @@ export const DocumentVaultView: React.FC = () => {
       fileHash: Array.from({ length: 64 }, () =>
         Math.floor(Math.random() * 16).toString(16),
       ).join(""),
-      fileSizeBytes: selectedFile.size,
+      fileSizeBytes: selectedFileSize ?? selectedFile.size,
       fileName: selectedFile.name,
       fileDataUrl: fileDataUrl || replaceTargetItem.fileDataUrl,
       issuedDate: replaceTargetItem.requiresIssueDate
@@ -2244,6 +2517,10 @@ export const DocumentVaultView: React.FC = () => {
     await storePdfData(
       updatedItem.id,
       fileDataUrl || replaceTargetItem.fileDataUrl,
+      {
+        docName: updatedItem.documentName,
+        action: "DOCUMENT_UPLOAD",
+      },
     );
     setVaultItems((prev) =>
       prev.map((item) =>
@@ -2364,7 +2641,7 @@ export const DocumentVaultView: React.FC = () => {
             <div>
               <div className="flex items-center gap-3">
                 <span
-                  className="w-3.5 h-3.5 rounded-full ring-4 ring-blue-500/20"
+                  className="w-3.5 h-3.5 shrink-0 rounded-full ring-4 ring-blue-500/20"
                   style={{
                     backgroundColor: currentTenant?.brandColor || "#1e40af",
                   }}
@@ -2411,21 +2688,23 @@ export const DocumentVaultView: React.FC = () => {
                 </button>
               )}
 
-              <button
-                onClick={() => {
-                  resetFormState();
-                  setCustomUploadCategory("ELIGIBILITY_CLASS_A");
-                  setShowCustomUploadModal(true);
-                }}
-                className="px-4 py-2 rounded-xl text-xs font-bold text-white shadow-lg shadow-blue-600/25 transition-all flex items-center gap-2 hover:scale-[1.02] active:scale-[0.98] shrink-0 cursor-pointer"
-                style={{
-                  backgroundColor: currentTenant?.brandColor || "#1e40af",
-                }}
-                title="Add custom or project-specific legal document to vault"
-              >
-                <Plus className="w-4 h-4 text-blue-200" />
-                <span>+ Add Legal Document</span>
-              </button>
+              {allowCreateDocs && (
+                <button
+                  onClick={() => {
+                    resetFormState();
+                    setCustomUploadCategory("ELIGIBILITY_CLASS_A");
+                    setShowCustomUploadModal(true);
+                  }}
+                  className="px-4 py-2 rounded-xl text-xs font-bold text-white shadow-lg shadow-blue-600/25 transition-all flex items-center gap-2 hover:scale-[1.02] active:scale-[0.98] shrink-0 cursor-pointer"
+                  style={{
+                    backgroundColor: currentTenant?.brandColor || "#1e40af",
+                  }}
+                  title="Add custom or project-specific legal document to vault"
+                >
+                  <Plus className="w-4 h-4 text-blue-200" />
+                  <span>+ Add Legal Document</span>
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -2552,14 +2831,16 @@ export const DocumentVaultView: React.FC = () => {
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
-                <button
-                  onClick={handleClearAllClassAUploads}
-                  className="px-3.5 py-1.5 rounded-xl text-xs font-semibold text-red-400 bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 transition flex items-center gap-1.5 shadow-sm"
-                  title="Remove all uploaded Class A documents to re-upload from scratch"
-                >
-                  <Trash2 className="w-3.5 h-3.5 text-red-400" />
-                  <span>Remove All Uploaded Documents</span>
-                </button>
+                {allowDeleteDocs && (
+                  <button
+                    onClick={handleClearAllClassAUploads}
+                    className="px-3.5 py-1.5 rounded-xl text-xs font-semibold text-red-400 bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 transition flex items-center gap-1.5 shadow-sm"
+                    title="Remove all uploaded Class A documents to re-upload from scratch"
+                  >
+                    <Trash2 className="w-3.5 h-3.5 text-red-400" />
+                    <span>Remove All Uploaded Documents</span>
+                  </button>
+                )}
                 <span className="text-xs font-mono font-bold bg-slate-900 text-white px-3 py-1.5 rounded-xl border border-slate-800">
                   10 Mandatory • 3 Optional
                 </span>
@@ -2574,26 +2855,30 @@ export const DocumentVaultView: React.FC = () => {
                   A)
                 </h3>
                 <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => {
-                      resetFormState();
-                      setCustomUploadCategory("ELIGIBILITY_CLASS_A");
-                      setShowCustomUploadModal(true);
-                    }}
-                    className="px-3.5 py-1.5 rounded-xl text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 shadow transition flex items-center gap-1.5"
-                    title="Add custom or project-specific legal document to Class A Eligibility"
-                  >
-                    <Plus className="w-4 h-4 text-blue-200" />
-                    <span>+ Add Additional Legal Document</span>
-                  </button>
-                  <button
-                    onClick={handleClearAllClassAUploads}
-                    className="px-3.5 py-1.5 rounded-xl text-xs font-semibold text-red-400 bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 transition flex items-center gap-1.5"
-                    title="Clear all Class A documents and start fresh"
-                  >
-                    <Trash2 className="w-3.5 h-3.5 text-red-400" />
-                    <span>Remove All Uploads</span>
-                  </button>
+                  {allowCreateDocs && (
+                    <button
+                      onClick={() => {
+                        resetFormState();
+                        setCustomUploadCategory("ELIGIBILITY_CLASS_A");
+                        setShowCustomUploadModal(true);
+                      }}
+                      className="px-3.5 py-1.5 rounded-xl text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 shadow transition flex items-center gap-1.5"
+                      title="Add custom or project-specific legal document to Class A Eligibility"
+                    >
+                      <Plus className="w-4 h-4 text-blue-200" />
+                      <span>+ Add Additional Legal Document</span>
+                    </button>
+                  )}
+                  {allowDeleteDocs && (
+                    <button
+                      onClick={handleClearAllClassAUploads}
+                      className="px-3.5 py-1.5 rounded-xl text-xs font-semibold text-red-400 bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 transition flex items-center gap-1.5"
+                      title="Clear all Class A documents and start fresh"
+                    >
+                      <Trash2 className="w-3.5 h-3.5 text-red-400" />
+                      <span>Remove All Uploads</span>
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -2781,7 +3066,7 @@ export const DocumentVaultView: React.FC = () => {
                                     <span>Delete</span>
                                   </button>
                                 </>
-                              ) : (
+                              ) : allowCreateDocs ? (
                                 <button
                                   onClick={() => {
                                     setUploadTargetDef(def);
@@ -2796,6 +3081,8 @@ export const DocumentVaultView: React.FC = () => {
                                   <Upload className="w-3.5 h-3.5" />
                                   <span>Upload Document</span>
                                 </button>
+                              ) : (
+                                <span className="text-[11px] text-slate-500 italic px-2 py-1">View Only</span>
                               )}
                             </div>
                           </td>
@@ -2956,6 +3243,14 @@ export const DocumentVaultView: React.FC = () => {
               </span>
             </div>
 
+            {activeProjectRefNo && (
+              <PowLinkPicker
+                tenantId={activeTenantId}
+                projectRef={activeProjectRefNo}
+                onLinked={() => setOppProjects((cur) => [...cur])}
+              />
+            )}
+
             {oppProjects.length > 0 && (
               <div className="p-4 rounded-2xl border border-slate-800 bg-slate-950/80 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
@@ -3002,6 +3297,12 @@ export const DocumentVaultView: React.FC = () => {
                           [{project.refNo}] {project.title}
                         </option>
                       ))}
+                      {activeProjectRefNo &&
+                        !oppProjects.some((p) => p.refNo === activeProjectRefNo) && (
+                          <option value={activeProjectRefNo}>
+                            [{activeProjectRefNo}] {activeProjectTitle || "Active Bidding Project"}
+                          </option>
+                        )}
                     </select>
                   </div>
                   {activeProjectRefNo && (
@@ -3573,9 +3874,9 @@ export const DocumentVaultView: React.FC = () => {
             <div className="space-y-6">
               {/* SECTION SEPARATOR BANNER FOR ORGANIZED VIEW */}
               {selectedCategory === "ALL" && (
-                <div className="p-4 rounded-2xl bg-linear-to-r from-slate-900 via-blue-950/40 to-slate-900 border border-blue-500/30 flex items-center justify-between flex-wrap gap-3 shadow-lg">
-                  <div className="flex items-center gap-3">
-                    <div className="p-2.5 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20">
+                <div className="p-4 rounded-2xl bg-linear-to-r from-slate-900 via-blue-950/40 to-slate-900 border border-blue-500/30 flex flex-wrap items-center justify-between gap-3 shadow-lg">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="p-2.5 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20 shrink-0">
                       <Layers className="w-5 h-5" />
                     </div>
                     <div>
@@ -3679,6 +3980,12 @@ export const DocumentVaultView: React.FC = () => {
                                 [{project.refNo}] {project.title}
                               </option>
                             ))}
+                            {activeProjectRefNo &&
+                              !oppProjects.some((p) => p.refNo === activeProjectRefNo) && (
+                                <option value={activeProjectRefNo}>
+                                  [{activeProjectRefNo}] {activeProjectTitle || "Active Bidding Project"}
+                                </option>
+                              )}
                           </select>
                         </div>
                         {activeProjectRefNo && (
@@ -4486,24 +4793,26 @@ export const DocumentVaultView: React.FC = () => {
                       or exhibits.
                     </p>
                   </div>
-                  <button
-                    onClick={() => {
-                      resetFormState();
-                      setCustomUploadCategory(
-                        selectedCategory === "ALL"
-                          ? "ELIGIBILITY_CLASS_B"
-                          : (selectedCategory as DocCategory),
-                      );
-                      setShowCustomUploadModal(true);
-                    }}
-                    className="px-4 py-2.5 rounded-xl text-xs font-semibold text-white shadow transition inline-flex items-center gap-2"
-                    style={{
-                      backgroundColor: currentTenant?.brandColor || "#1e40af",
-                    }}
-                  >
-                    <Upload className="w-4 h-4" />
-                    <span>Upload Vault Document</span>
-                  </button>
+                  {allowCreateDocs && (
+                    <button
+                      onClick={() => {
+                        resetFormState();
+                        setCustomUploadCategory(
+                          selectedCategory === "ALL"
+                            ? "ELIGIBILITY_CLASS_B"
+                            : (selectedCategory as DocCategory),
+                        );
+                        setShowCustomUploadModal(true);
+                      }}
+                      className="px-4 py-2.5 rounded-xl text-xs font-semibold text-white shadow transition inline-flex items-center gap-2"
+                      style={{
+                        backgroundColor: currentTenant?.brandColor || "#1e40af",
+                      }}
+                    >
+                      <Upload className="w-4 h-4" />
+                      <span>Upload Vault Document</span>
+                    </button>
+                  )}
                 </div>
               ) : filteredGridItems.length > 0 ? (
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -5597,7 +5906,12 @@ export const DocumentVaultView: React.FC = () => {
                 projectTitle: title || undefined,
                 previousVersions: existingDoc?.previousVersions || [],
               };
-              storePdfData(docIdToUse, pdfDataUrl);
+              storePdfData(docIdToUse, pdfDataUrl, {
+                docName: newItem.documentName,
+                action: "DOCUMENT_CREATE",
+                projectTitle: title,
+                refNo,
+              });
               setVaultItems((prev) => [
                 newItem,
                 ...prev.filter((item) => item.id !== docIdToUse),

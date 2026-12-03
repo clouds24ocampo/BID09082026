@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from "react";
+import { prepareUpload } from '../../../utils/fileCompression';
 import { Tenant } from "../../../types";
 import {
   buildMergedThreeLayerPdfDataUrl,
@@ -16,6 +17,7 @@ import {
   getAutoFitTypographyClass,
 } from "../../../utils/autoFitEngine";
 import { formatDescriptionText } from "./SectionViScheduleOfRequirements";
+import { loadSectionVi } from "../../../utils/projectFinancials";
 import { savePdfData, loadPdfData } from "../../../utils/vaultIndexedDB";
 import {
   X,
@@ -555,9 +557,8 @@ export const TechnicalSpecifications: React.FC<
     setBrochurePdfName(file.name);
     setBrochurePdfFile(file);
 
-    const reader = new FileReader();
-    reader.onload = async () => {
-      const dataUrl = reader.result as string;
+    prepareUpload(file).then(async (prepared) => {
+      const dataUrl = prepared.dataUrl;
       setBrochurePdfDataUrl(dataUrl);
       const tenantKey = tenant?.id || "default";
       try {
@@ -582,8 +583,7 @@ export const TechnicalSpecifications: React.FC<
       } catch (err) {
         console.warn("Failed to save brochure to IndexedDB:", err);
       }
-    };
-    reader.readAsDataURL(file);
+    }).catch(() => alert("The file could not be read."));
   };
 
   const handleDrawingPdfUpload = async (
@@ -598,9 +598,8 @@ export const TechnicalSpecifications: React.FC<
     setDrawingPdfName(file.name);
     setDrawingPdfFile(file);
 
-    const reader = new FileReader();
-    reader.onload = async () => {
-      const dataUrl = reader.result as string;
+    prepareUpload(file).then(async (prepared) => {
+      const dataUrl = prepared.dataUrl;
       setDrawingPdfDataUrl(dataUrl);
       const tenantKey = tenant?.id || "default";
       try {
@@ -625,8 +624,7 @@ export const TechnicalSpecifications: React.FC<
       } catch (err) {
         console.warn("Failed to save drawing to IndexedDB:", err);
       }
-    };
-    reader.readAsDataURL(file);
+    }).catch(() => alert("The file could not be read."));
   };
 
   const handleRemoveBrochurePdf = async () => {
@@ -685,17 +683,23 @@ export const TechnicalSpecifications: React.FC<
     window.print();
   };
 
+  // Labor / services line: read from Section VI itself (same record, same amount), never typed here.
+  const sectionVi = loadSectionVi({ tenantId: tenant?.id || "default", refNo: projectRefNo, oppId: selectedOppId, extra: [projectScopeKey] });
+
   const buildFinalPdfDataUrl = async (): Promise<string | undefined> => {
     const vectorPdfDataUrl = await generateSectionViiVectorPdf({
       companyName,
       companyAddress,
       projectTitle,
       projectRefNo: philgepsRefNo || projectRefNo,
+      solicitationNo: solicitationNumber,
       procuringEntity,
       dateTimeSubmitted,
       signatoryName,
       signatoryTitle,
       items,
+      servicesDescription: sectionVi.laborOn ? sectionVi.laborDescription : undefined,
+      servicesCost: sectionVi.laborOn ? sectionVi.laborCents / 100 : 0,
     });
 
     const bSource = brochurePdfFile || brochurePdfDataUrl;
@@ -780,15 +784,15 @@ export const TechnicalSpecifications: React.FC<
 
     let csvContent = "\uFEFF";
     csvContent += `"SECTION VII. TECHNICAL SPECIFICATIONS"\n`;
-    csvContent += `"Company Name:","${companyName.replace(/"/g, '""')}"\n`;
-    csvContent += `"Company Address:","${companyAddress.replace(/"/g, '""')}"\n`;
-    csvContent += `"PhilGEPS Ref. No.:","${(philgepsRefNo || projectRefNo).replace(/"/g, '""')}"\n`;
-    csvContent += `"Solicitation No.:","${solicitationNumber.replace(/"/g, '""')}"\n`;
-    csvContent += `"Project Title:","${projectTitle.replace(/"/g, '""')}"\n`;
-    csvContent += `"Procuring Entity:","${procuringEntity.replace(/"/g, '""')}"\n`;
+    csvContent += `"Company Name:","${companyName.replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"\n`;
+    csvContent += `"Company Address:","${companyAddress.replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"\n`;
+    csvContent += `"PhilGEPS / mGEPS Ref. No.:","${(philgepsRefNo || projectRefNo).replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"\n`;
+    csvContent += `"Solicitation No.:","${solicitationNumber.replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"\n`;
+    csvContent += `"Project Title:","${projectTitle.replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"\n`;
+    csvContent += `"Procuring Entity:","${procuringEntity.replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"\n`;
     csvContent += `"Submission Date & Time:","${formatDateTimeDisplay(dateTimeSubmitted)}"\n`;
     if (drawingPdfName) {
-      csvContent += `"Attached Drawing PDF:","${drawingPdfName.replace(/"/g, '""')}"\n`;
+      csvContent += `"Attached Drawing PDF:","${drawingPdfName.replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"\n`;
     }
     csvContent += `\n`;
 
@@ -796,10 +800,10 @@ export const TechnicalSpecifications: React.FC<
 
     items.forEach((it, idx) => {
       const itemNum = `"${idx + 1}"`;
-      const qty = `"${(it.quantity || "").replace(/"/g, '""')}"`;
-      const spec = `"${(it.specification || "").replace(/"/g, '""')}"`;
-      const bm = `"${(it.brandModel || "N/A").replace(/"/g, '""')}"`;
-      const compText = `"${formatFullComplianceText(it).replace(/"/g, '""')}"`;
+      const qty = `"${(it.quantity || "").replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"`;
+      const spec = `"${(it.specification || "").replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"`;
+      const bm = `"${(it.brandModel || "N/A").replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"`;
+      const compText = `"${formatFullComplianceText(it).replace(/^([=+\-@\t\r])/, "'$1").replace(/"/g, '""')}"`;
       csvContent += `${itemNum},${qty},${spec},${bm},${compText}\n`;
     });
 
@@ -989,6 +993,12 @@ export const TechnicalSpecifications: React.FC<
                   {formatDateTimeDisplay(dateTimeSubmitted)}
                 </span>
               </div>
+              <div>
+                <span className="font-bold">Solicitation No.: </span>
+                <span className="font-mono font-semibold text-blue-950">
+                  {solicitationNumber || "N/A"}
+                </span>
+              </div>
             </div>
           </div>
         ) : null}
@@ -1152,6 +1162,7 @@ export const TechnicalSpecifications: React.FC<
             {/* SUMMARY ROW (FINAL PAGE ONLY) */}
             {pIdx === totalPages - 1 && (
               <tfoot className="border-t-2 border-black font-serif bg-slate-100/90">
+                {sectionVi.laborOn && (<tr className="border-b border-black"><td colSpan={4} className="border border-black px-3 py-1.5 font-serif text-xs text-left italic">{formatDescriptionText(sectionVi.laborDescription)} - 1 Lot (Comply, as per Section VI)</td></tr>)}
                 <tr className="border-b border-black">
                   <td
                     colSpan={4}
@@ -1262,9 +1273,9 @@ export const TechnicalSpecifications: React.FC<
 
       <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-7xl overflow-hidden shadow-2xl animate-scaleIn my-auto max-h-[96vh] flex flex-col print:border-none print:shadow-none print:max-h-none print:bg-white">
         {/* Controls Bar */}
-        <div className="p-4 border-b border-slate-800 flex items-center justify-between bg-slate-900/95 sticky top-0 z-20 shrink-0 print:hidden no-export">
-          <div className="flex items-center gap-3">
-            <div className="p-2.5 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20">
+        <div className="p-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-900/95 sticky top-0 z-20 shrink-0 print:hidden no-export">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="p-2.5 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20 shrink-0">
               <FileSignature className="w-5 h-5" />
             </div>
             <div>

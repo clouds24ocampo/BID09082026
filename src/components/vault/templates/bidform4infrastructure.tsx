@@ -5,6 +5,7 @@ import { getOpportunityProjects, OpportunityProjectOption } from '../../../utils
 import { savePdfData } from '../../../utils/vaultIndexedDB';
 import VaultErrorBoundary from '../../common/VaultErrorBoundary';
 import { numberToWords } from '../../../utils/numberToWords';
+import { loadDetailedEstimates } from '../../../utils/projectFinancials';
 import {
   X,
   Printer,
@@ -103,6 +104,8 @@ export const BidFormForInfrastructureModalContent: React.FC<BidFormForInfrastruc
   // Financial Bid Amount
   const [totalBidAmountFigures, setTotalBidAmountFigures] = useState('0.00');
   const [totalBidAmountWords, setTotalBidAmountWords] = useState('ZERO PESOS ONLY');
+  // The total is derived from Detailed Estimates. A typed total is kept only when explicitly chosen (flagged).
+  const [totalOverride, setTotalOverride] = useState(false);
   const [bidBulletins, setBidBulletins] = useState('');
 
   // UI state
@@ -186,8 +189,10 @@ export const BidFormForInfrastructureModalContent: React.FC<BidFormForInfrastruc
               setCompletionCalendarDays(parsed.deliverySchedule.trim());
             }
 
-            let num = 0;
-            if (typeof parsed.totalEstimatedProjectCost === 'number' && parsed.totalEstimatedProjectCost > 0) {
+            let num = loadDetailedEstimates({ tenantId, refNo: targetRefNo, oppId: targetOppId }).total;
+            if (num > 0) {
+              // derived from Detailed Estimates
+            } else if (typeof parsed.totalEstimatedProjectCost === 'number' && parsed.totalEstimatedProjectCost > 0) {
               num = parsed.totalEstimatedProjectCost;
             } else if (typeof parsed.grandTotal === 'number' && parsed.grandTotal > 0) {
               num = parsed.grandTotal;
@@ -204,9 +209,10 @@ export const BidFormForInfrastructureModalContent: React.FC<BidFormForInfrastruc
 
             if (num > 0) {
               const formattedFig = num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-              const words = parsed.totalBidAmountWords || numberToWords(num);
+              const words = numberToWords(num);
               setTotalBidAmountFigures(formattedFig);
               setTotalBidAmountWords(words);
+              setTotalOverride(false);
               return;
             }
           }
@@ -274,7 +280,8 @@ export const BidFormForInfrastructureModalContent: React.FC<BidFormForInfrastruc
         if (saved.completionCalendarDays) setCompletionCalendarDays(saved.completionCalendarDays);
         if (saved.discountsOffered) setDiscountsOffered(saved.discountsOffered);
         if (saved.bidBulletins) setBidBulletins(saved.bidBulletins);
-        if (saved.totalBidAmountFigures && saved.totalBidAmountFigures !== '0.00') {
+        if (saved.totalOverride === true && saved.totalBidAmountFigures && saved.totalBidAmountFigures !== '0.00') {
+          setTotalOverride(true);
           setTotalBidAmountFigures(saved.totalBidAmountFigures);
           setTotalBidAmountWords(saved.totalBidAmountWords || numberToWords(parseNum(saved.totalBidAmountFigures)));
           return;
@@ -312,8 +319,9 @@ export const BidFormForInfrastructureModalContent: React.FC<BidFormForInfrastruc
           if (saved.completionCalendarDays) setCompletionCalendarDays(saved.completionCalendarDays);
           if (saved.discountsOffered) setDiscountsOffered(saved.discountsOffered);
           if (saved.bidBulletins) setBidBulletins(saved.bidBulletins);
-          if (saved.totalBidAmountFigures && saved.totalBidAmountFigures !== '0.00') {
-            setTotalBidAmountFigures(saved.totalBidAmountFigures);
+          if (saved.totalOverride === true && saved.totalBidAmountFigures && saved.totalBidAmountFigures !== '0.00') {
+            setTotalOverride(true);
+          setTotalBidAmountFigures(saved.totalBidAmountFigures);
             setTotalBidAmountWords(saved.totalBidAmountWords || numberToWords(parseNum(saved.totalBidAmountFigures)));
             return;
           }
@@ -363,6 +371,7 @@ export const BidFormForInfrastructureModalContent: React.FC<BidFormForInfrastruc
           completionCalendarDays,
           totalBidAmountFigures,
           totalBidAmountWords,
+          totalOverride,
           discountsOffered,
           bidBulletins
         };
@@ -440,9 +449,9 @@ export const BidFormForInfrastructureModalContent: React.FC<BidFormForInfrastruc
       `}</style>
 
       {/* Top Header Bar */}
-      <div className="p-3 sm:p-4 border-b border-slate-800 bg-slate-900 flex items-center justify-between print:hidden no-export shrink-0 shadow-lg z-50">
-        <div className="flex items-center gap-3">
-          <div className="p-2 rounded-xl border bg-amber-500/10 text-amber-400 border-amber-500/20">
+      <div className="p-3 sm:p-4 border-b border-slate-800 bg-slate-900 flex flex-wrap items-center justify-between gap-2 print:hidden no-export shrink-0 shadow-lg z-50">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="p-2 rounded-xl border bg-amber-500/10 text-amber-400 border-amber-500/20 shrink-0">
             <HardHat className="w-5 h-5" />
           </div>
           <div>
@@ -640,12 +649,14 @@ export const BidFormForInfrastructureModalContent: React.FC<BidFormForInfrastruc
               </div>
 
               <div>
-                <label className="block text-slate-400 font-semibold mb-1">Total Bid Price in Figures (PHP)</label>
+                <label className="block text-slate-400 font-semibold mb-1">Total Bid Price in Figures (PHP) <span className="ml-2 text-[10px] text-blue-300">{totalOverride ? 'OVERRIDE - differs from Detailed Estimates' : 'from Detailed Estimates'}</span></label>
+                <label className="flex items-center gap-1.5 text-[10px] text-amber-300 mb-1 cursor-pointer"><input type="checkbox" checked={totalOverride} onChange={(e) => { setTotalOverride(e.target.checked); if (!e.target.checked) syncFromDetailedEstimates(projectRefNo, selectedOppId); }} /> Override the total (flagged; not recommended)</label>
                 <div className="relative">
                   <span className="absolute left-3 top-2 text-slate-500 font-bold">₱</span>
                   <input
                     type="text"
                     value={totalBidAmountFigures}
+                    readOnly={!totalOverride}
                     onChange={(e) => {
                       const val = e.target.value;
                       setTotalBidAmountFigures(val);

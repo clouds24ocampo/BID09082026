@@ -9,6 +9,7 @@ import {
   Building2,
   FileSignature
 } from 'lucide-react';
+import { NotaryDocketInputs, NotaryDocketLines, blankDocket } from './NotaryDocket';
 
 export interface OmnibusSwornStatementModalProps {
   tenant?: Tenant | null;
@@ -39,6 +40,7 @@ export const OmnibusSwornStatementModal: React.FC<OmnibusSwornStatementModalProp
   const [govIdType, setGovIdType] = useState('Passport / Driver\'s License');
   const [govIdNumber, setGovIdNumber] = useState('P-109283029A');
   const [notaryPlace, setNotaryPlace] = useState('');
+  const [docket, setDocket] = useState(blankDocket);
   const [jurisdictionType, setJurisdictionType] = useState<'CITY' | 'MUNICIPALITY' | 'BOTH'>('BOTH');
   const [entityType, setEntityType] = useState<'ALL' | 'CORPORATION' | 'SOLE PROPRIETORSHIP' | 'PARTNERSHIP' | 'JOINT VENTURE'>('ALL');
 
@@ -349,6 +351,8 @@ export const OmnibusSwornStatementModal: React.FC<OmnibusSwornStatementModalProp
                 />
               </div>
 
+              <NotaryDocketInputs value={docket} onChange={setDocket} />
+
               <div>
                 <label className="block text-slate-400 font-mono mb-1">Jurisdiction Type</label>
                 <select
@@ -498,10 +502,7 @@ export const OmnibusSwornStatementModal: React.FC<OmnibusSwornStatementModalProp
 
                   <div className="pt-3 flex items-start justify-between text-[9pt] font-mono text-slate-800">
                     <div className="space-y-0.5">
-                      <p>Doc. No. _________;</p>
-                      <p>Page No. _________;</p>
-                      <p>Book No. _________;</p>
-                      <p>Series of 2026.</p>
+                      <NotaryDocketLines value={docket} />
                     </div>
                     <div className="text-right space-y-0.5">
                       <p className="font-bold text-slate-950 uppercase text-[10pt]">NOTARY PUBLIC</p>

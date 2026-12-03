@@ -4,7 +4,8 @@ import { PDFDocument } from 'pdf-lib';
 import html2canvas from 'html2canvas';
 import { getOpportunityProjects, OpportunityProjectOption } from '../../../utils/opportunityProjects';
 import VaultErrorBoundary from '../../common/VaultErrorBoundary';
-import { frsResult, readFrs } from '../../../utils/paymentFormData';
+import { frsResult, readFormState, readFrs } from '../../../utils/paymentFormData';
+import { ContractAmountField, OverrideNote, useContractAmount } from './paymentFormShell';
 import {
   X,
   Download,
@@ -58,7 +59,10 @@ export const BsModalContent: React.FC<BsModalProps> = ({
   const [billingDate, setBillingDate] = useState<string>(todayStr);
 
   // Billing Figures
-  const [originalContractAmount, setOriginalContractAmount] = useState<number>(propContractAmount || 0);
+  // Original contract amount: Financial Bid Form total (centavo-exact), with a flagged manual override.
+  const savedBs = React.useMemo(() => readFormState<any>('bs', tenant?.id || 'default', activeProjectRefNo), []); // eslint-disable-line react-hooks/exhaustive-deps
+  const amt = useContractAmount(tenant?.id || 'default', activeProjectRefNo, propContractAmount, { override: savedBs?.amountOverride, legacy: savedBs?.originalContractAmount });
+  const originalContractAmount = amt.amount;
   const [approvedVariationOrders, setApprovedVariationOrders] = useState<number>(0);
   const [grossAccomplishedThisPeriod, setGrossAccomplishedThisPeriod] = useState<number>(0);
   const [lessAdvanceRecoupment, setLessAdvanceRecoupment] = useState<number>(0);
@@ -85,7 +89,6 @@ export const BsModalContent: React.FC<BsModalProps> = ({
     if (!rec || !(rec.finalValueOfWork > 0)) return false;
     const out = frsResult(rec);
     const sumRows = (rows: { amount: number }[]) => rows.reduce((a, r) => a + (Number(r?.amount) || 0), 0);
-    setOriginalContractAmount(rec.originalPrice);
     setApprovedVariationOrders(sumRows(rec.variationOrders) - sumRows(rec.deductiveOrders));
     setGrossAccomplishedThisPeriod(out.currentGross);
     setLessAdvanceRecoupment(out.recoupment);
@@ -124,7 +127,6 @@ export const BsModalContent: React.FC<BsModalProps> = ({
         if (parsed.procuringEntity) setProcuringEntity(parsed.procuringEntity);
         if (parsed.billingInvoiceNo) setBillingInvoiceNo(parsed.billingInvoiceNo);
         if (parsed.billingDate) setBillingDate(parsed.billingDate);
-        if (parsed.originalContractAmount) setOriginalContractAmount(parsed.originalContractAmount);
         if (parsed.approvedVariationOrders !== undefined) setApprovedVariationOrders(parsed.approvedVariationOrders);
         if (parsed.grossAccomplishedThisPeriod) setGrossAccomplishedThisPeriod(parsed.grossAccomplishedThisPeriod);
         if (parsed.lessAdvanceRecoupment !== undefined) setLessAdvanceRecoupment(parsed.lessAdvanceRecoupment);
@@ -148,8 +150,6 @@ export const BsModalContent: React.FC<BsModalProps> = ({
         setProjectTitle(target.title);
         setProjectRefNo(target.refNo);
         setProcuringEntity(target.procuringEntity);
-        const amt = Number((target as any).abc || (target as any).contractAmount || 0);
-        if (amt > 0) setOriginalContractAmount(amt);
         fillFromReconciliation(activeProjectRefNo || target.refNo);
       }
     }
@@ -169,6 +169,8 @@ export const BsModalContent: React.FC<BsModalProps> = ({
       billingInvoiceNo,
       billingDate,
       originalContractAmount,
+      amountOverride: amt.override,
+      contractAmountSource: amt.resolved.source,
       approvedVariationOrders,
       grossAccomplishedThisPeriod,
       lessAdvanceRecoupment,
@@ -269,9 +271,9 @@ export const BsModalContent: React.FC<BsModalProps> = ({
   return (
     <div className="flex flex-col h-full bg-slate-950 text-slate-100 font-sans">
       {/* Top Header */}
-      <div className="flex items-center justify-between px-6 py-3.5 bg-slate-900 border-b border-slate-800 shrink-0">
-        <div className="flex items-center gap-2.5">
-          <div className="p-2 bg-emerald-600/20 text-emerald-400 rounded-lg border border-emerald-500/30">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-6 py-3.5 bg-slate-900 border-b border-slate-800 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="p-2 bg-emerald-600/20 text-emerald-400 rounded-lg border border-emerald-500/30 shrink-0">
             <Receipt className="w-5 h-5" />
           </div>
           <div>
@@ -381,15 +383,7 @@ export const BsModalContent: React.FC<BsModalProps> = ({
             </h3>
 
             <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="text-[10px] font-semibold text-slate-400 uppercase">Original Contract (₱)</label>
-                <input
-                  type="number"
-                  value={originalContractAmount || ''}
-                  onChange={(e) => setOriginalContractAmount(Number(e.target.value))}
-                  className="w-full mt-1 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
-                />
-              </div>
+              <ContractAmountField amt={amt} label="Original Contract (₱)" />
               <div>
                 <div className="flex items-center justify-between">
                   <label className="text-[10px] font-semibold text-slate-400 uppercase">Gross Billing This Period (₱)</label>
@@ -494,7 +488,7 @@ export const BsModalContent: React.FC<BsModalProps> = ({
               <div className="text-center border-b-2 border-slate-900 pb-4 mb-6">
                 <h1 className="text-lg font-black tracking-wide uppercase text-slate-900">{companyName || 'CONTRACTOR / FIRM NAME'}</h1>
                 <p className="text-[11px] text-slate-600 uppercase tracking-wider">{companyAddress || 'Main Business Office Address, Philippines'}</p>
-                <p className="text-[11px] text-slate-500 font-mono">TIN: {companyTin} • PhilGEPS: {tenant?.philgepsPlatinumNo || 'N/A'}</p>
+                <p className="text-[11px] text-slate-500 font-mono">TIN: {companyTin} • PhilGEPS / mGEPS: {tenant?.philgepsPlatinumNo || 'N/A'}</p>
               </div>
 
               {/* Title & Metadata */}
@@ -504,8 +498,10 @@ export const BsModalContent: React.FC<BsModalProps> = ({
                   <p className="text-xs text-slate-600 mt-1">
                     <strong>Billed To:</strong> {procuringEntity || 'Procuring Entity'}<br />
                     <strong>Project:</strong> {projectTitle || 'Project Title'}<br />
-                    <strong>Contract / Ref No.:</strong> <span className="font-mono">{projectRefNo || 'N/A'}</span>
+                    <strong>Contract / Ref No.:</strong> <span className="font-mono">{projectRefNo || 'N/A'}</span><br />
+                    <strong>Contract Amount:</strong> <span className="font-mono">₱ {originalContractAmount.toLocaleString('en-PH', { minimumFractionDigits: 2 })}</span>
                   </p>
+                  <OverrideNote amt={amt} />
                 </div>
                 <div className="text-right text-xs space-y-1">
                   <p><strong>Invoice / Statement No.:</strong> <span className="font-mono font-bold text-blue-900">{billingInvoiceNo}</span></p>

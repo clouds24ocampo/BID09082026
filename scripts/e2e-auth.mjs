@@ -1,7 +1,6 @@
 import { chromium } from 'playwright-core';
 
 // Usage: npm run build && PORT=3999 node server.js  (then)  node scripts/e2e-auth.mjs
-import fs from 'fs';
 const BASE = process.env.BASE_URL || 'http://localhost:3999';
 const browser = await chromium.launch({
   executablePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',

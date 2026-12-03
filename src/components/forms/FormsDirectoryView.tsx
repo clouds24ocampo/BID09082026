@@ -16,6 +16,7 @@ import VaultErrorBoundary from "../common/VaultErrorBoundary";
 import {
   savePdfData,
   loadPdfData as loadPdfDataFromDB,
+  deletePdfData,
 } from "../../utils/vaultIndexedDB";
 import {
   ShieldCheck,
@@ -233,12 +234,24 @@ export const FormsDirectoryView: React.FC = () => {
       )
     ) {
       const tenantId = currentTenant?.id || "default";
+      deletePdfData(id).catch(() => {});
       setCompletedForms((prev) => {
         const updated = prev.filter((f) => f.id !== id);
-        localStorage.setItem(
-          `bidocs_completed_notarized_${tenantId}`,
-          JSON.stringify(updated),
-        );
+        const cleanForStorage = updated.map((f) => {
+          const { fileDataUrl: _fd, ...fRest } = f;
+          return fRest;
+        });
+        try {
+          localStorage.setItem(
+            `bidocs_completed_notarized_${tenantId}`,
+            JSON.stringify(cleanForStorage),
+          );
+        } catch (lsErr) {
+          console.warn(
+            "[FormsDirectoryView] Safely caught localStorage QuotaExceededError on delete:",
+            lsErr,
+          );
+        }
         return updated;
       });
     }
@@ -315,11 +328,11 @@ export const FormsDirectoryView: React.FC = () => {
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-800 pb-5">
           <div>
             <div className="flex items-center gap-2">
-              <div className="p-2 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20">
+              <div className="p-2 shrink-0 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20">
                 <ShieldCheck className="w-6 h-6" />
               </div>
               <div>
-                <h1 className="text-2xl font-bold text-white flex items-center gap-3">
+                <h1 className="text-2xl font-bold text-white flex flex-wrap items-center gap-x-3 gap-y-1">
                   <span>Notarized Documents & Legal Forms</span>
                   <span className="text-xs font-mono px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-bold">
                     Opportunity Finder Connected ⚡

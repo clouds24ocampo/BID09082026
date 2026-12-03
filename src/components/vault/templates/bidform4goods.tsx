@@ -4,6 +4,7 @@ import { generateAndDownloadThreeLayerPdf, buildMergedThreeLayerPdfDataUrl, Expo
 import { getOpportunityProjects, OpportunityProjectOption } from '../../../utils/opportunityProjects';
 import VaultErrorBoundary from '../../common/VaultErrorBoundary';
 import { numberToWords } from '../../../utils/numberToWords';
+import { loadDetailedEstimates } from '../../../utils/projectFinancials';
 import {
   X,
   Printer,
@@ -103,7 +104,7 @@ export const BidFormForGoodsModalContent: React.FC<BidFormForGoodsModalProps> = 
   // Goods Description & Bid Offer Parameters
   const [bidBulletins, setBidBulletins] = useState('Bid Bulletin No. 1');
   const [offerAction, setOfferAction] = useState<string>('supply, deliver, and perform');
-  const [totalBidAmountFigures, setTotalBidAmountFigures] = useState('1,250,000.00');
+  const [totalBidAmountFigures, setTotalBidAmountFigures] = useState('0.00');
   const [totalBidAmountWords, setTotalBidAmountWords] = useState('');
   const [commissionsText] = useState('None');
 
@@ -230,8 +231,11 @@ export const BidFormForGoodsModalContent: React.FC<BidFormForGoodsModalProps> = 
               setDeliverySchedule(parsed.deliverySchedule.trim());
             }
 
-            let num = 0;
-            if (typeof parsed.totalEstimatedProjectCost === 'number' && parsed.totalEstimatedProjectCost > 0) {
+            // The total is the Detailed Estimates total, recomputed from its rows (figures and words always agree).
+            let num = loadDetailedEstimates({ tenantId, refNo, oppId }).total;
+            if (num > 0) {
+              // derived
+            } else if (typeof parsed.totalEstimatedProjectCost === 'number' && parsed.totalEstimatedProjectCost > 0) {
               num = parsed.totalEstimatedProjectCost;
             } else if (parsed.totalBidAmountFigures) {
               num = parseFloat(`${parsed.totalBidAmountFigures}`.replace(/,/g, '')) || 0;
@@ -241,7 +245,7 @@ export const BidFormForGoodsModalContent: React.FC<BidFormForGoodsModalProps> = 
 
             if (num > 0) {
               const formattedFig = num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-              const words = parsed.totalBidAmountWords || numberToWords(num);
+              const words = numberToWords(num);
               setTotalBidAmountFigures(formattedFig);
               setTotalBidAmountWords(words);
               return true;
@@ -576,7 +580,7 @@ export const BidFormForGoodsModalContent: React.FC<BidFormForGoodsModalProps> = 
               {/* LOCKED PhilGEPS Ref No (Identical to selected project) */}
               <div>
                 <label className="block text-slate-400 font-mono text-[10px] mb-1 font-bold text-purple-300 flex items-center justify-between">
-                  <span>PhilGEPS Ref No.:</span>
+                  <span>PhilGEPS / mGEPS Ref No.:</span>
                   <span className="text-[9px] text-purple-400 font-bold flex items-center gap-0.5">
                     <Lock className="w-3 h-3" /> Locked
                   </span>

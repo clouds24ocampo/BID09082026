@@ -7,7 +7,8 @@ import {
   OpportunityPdfAttachment,
 } from "../../types";
 import VaultErrorBoundary from "../common/VaultErrorBoundary";
-import { savePdfData, loadPdfData } from "../../utils/vaultIndexedDB";
+import { savePdfData, loadPdfData, deletePdfData, purgeProjectData } from "../../utils/vaultIndexedDB";
+import { prepareUpload, type PreparedUpload } from "../../utils/fileCompression";
 import {
   Search,
   Building2,
@@ -24,12 +25,21 @@ import {
   RefreshCw,
   Lock,
   FileCheck,
+  FileStack,
 } from "lucide-react";
 import { SpotlightCard } from "../common/SpotlightCard";
 import { BorderBeam } from "../common/BorderBeam";
 import { ShinyText } from "../common/ShinyText";
-import { parseOpportunityList } from "../../utils/opportunityProjects";
+import {
+  parseOpportunityList,
+  validateOpportunityPdf,
+  computeProjectBidDocsProgress,
+  getOpportunityProjects,
+  invalidateOpportunityProjectsCache,
+} from "../../utils/opportunityProjects";
 import { CyberBadge } from "../common/CyberBadge";
+
+type PdfSlotKey = keyof NonNullable<PhilGEPSOpportunity["pdfAttachments"]>;
 
 const formatPhpCurrency = (val: number | string): string => {
   if (val === "" || val === null || val === undefined) return "";
@@ -53,14 +63,13 @@ const parsePhpCurrency = (val: string): number => {
   return isNaN(num) ? 0 : num;
 };
 
-const readFileAsDataUrl = (file: File): Promise<string> => {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as string);
-    reader.onerror = () => reject(new Error("Unable to read file"));
-    reader.readAsDataURL(file);
-  });
-};
+// Reads an upload as a data URL, compressed when it is a scan (see utils/fileCompression).
+const readFileAsDataUrl = async (file: File): Promise<string> =>
+  (await prepareUpload(file)).dataUrl;
+
+// After compression the picked File is replaced by the compressed one so every later file.size is the stored size.
+const compressedFile = (file: File, p: PreparedUpload) =>
+  p.result.method === "none" ? file : new File([p.result.blob], p.fileName, { type: p.mime });
 
 const downloadFile = (
   fileName: string,
@@ -143,6 +152,7 @@ export const OpportunityFinderView: React.FC<{
                 "supplementalDocs",
                 "procuringEntityDocs",
                 "receiptOfBidDocs",
+                "termsOfReference",
               ] as const) {
                 if (attsCopy[slotKey] && !attsCopy[slotKey]?.fileDataUrl) {
                   try {
@@ -237,7 +247,7 @@ export const OpportunityFinderView: React.FC<{
       localStorage.setItem(
         `bidocs_opportunities_${tenantId}`,
         JSON.stringify(cleanList),
-      );
+      );
     } catch (err) {
       console.warn("[OpportunityFinder] localStorage quota safe handle:", err);
     }
@@ -268,20 +278,48 @@ export const OpportunityFinderView: React.FC<{
 
   const handleWorkOnProject = (op: PhilGEPSOpportunity) => {
     try {
-      const activeRef = op.projectReferenceNumber || op.philgepsRefNo;
+      invalidateOpportunityProjectsCache();
+      const oppList = getOpportunityProjects(tenantId);
+      const matched = oppList.find(
+        (p) =>
+          p.id === op.id ||
+          (op.philgepsRefNo && p.refNo === op.philgepsRefNo) ||
+          (op.projectReferenceNumber && p.refNo === op.projectReferenceNumber) ||
+          (op.title && p.title.toLowerCase().trim() === op.title.toLowerCase().trim()),
+      );
+      const activeRef = matched
+        ? matched.refNo
+        : op.philgepsRefNo || op.projectReferenceNumber || op.id || "PRJ-ACTIVE";
       const activeData = {
+        id: op.id,
         refNo: activeRef,
+        solicitationNo: op.solicitationNumber || "N/A",
         title: op.title,
-        procuringEntity: op.procuringEntity,
+        procuringEntity:
+          typeof op.procuringEntity === "string"
+            ? op.procuringEntity
+            : (op.procuringEntity as any)?.name || "Government Agency",
+        category: op.procurementType || (op as any).category || "",
+        location: op.areaOfDelivery || op.location || "",
+        abc:
+          (op as any).approvedBudgetStr ||
+          (op.approvedBudget ? formatPhpCurrency(op.approvedBudget) : "₱0.00"),
       };
       localStorage.setItem(
         `bidocs_active_project_${tenantId}`,
         JSON.stringify(activeData),
-      );
+      );
       localStorage.setItem(
         `bidocs_active_vault_project_${tenantId}`,
         activeRef,
-      );
+      );
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("bidocs:active_project_changed", {
+            detail: { tenantId, activeRef, project: activeData },
+          }),
+        );
+      }
     } catch (e) {
       console.error("[OpportunityFinder] Error setting active project:", e);
     }
@@ -343,6 +381,7 @@ export const OpportunityFinderView: React.FC<{
     supplementalDocs?: OpportunityPdfAttachment;
     procuringEntityDocs?: OpportunityPdfAttachment;
     receiptOfBidDocs?: OpportunityPdfAttachment;
+    termsOfReference?: OpportunityPdfAttachment;
   }>({});
 
   // File & Currency
@@ -489,11 +528,12 @@ export const OpportunityFinderView: React.FC<{
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = () => {
-      setPdfFileDataUrl(reader.result as string);
-    };
-    reader.readAsDataURL(file);
+    prepareUpload(file)
+      .then((p) => {
+        setPdfFileDataUrl(p.dataUrl);
+        setPdfFile(compressedFile(file, p));
+      })
+      .catch(() => undefined);
 
     setPdfFile(file);
     setPdfFileName(file.name);
@@ -506,36 +546,21 @@ export const OpportunityFinderView: React.FC<{
 
   // Creation-flow PDF Slot Attachment Upload Handler
   const handleDraftSlotUpload = (
-    slotKey:
-      | "bidBulletin"
-      | "supplementalDocs"
-      | "procuringEntityDocs"
-      | "receiptOfBidDocs",
+    slotKey: PdfSlotKey,
     file: File | undefined,
   ) => {
     if (!file) return;
-
-    if (
-      !file.name.toLowerCase().endsWith(".pdf") &&
-      file.type !== "application/pdf"
-    ) {
-      alert("Only PDF files (.pdf) are accepted.");
+    const pdfError = validateOpportunityPdf(file);
+    if (pdfError) {
+      alert(pdfError);
       return;
     }
 
-    if (file.size > 100 * 1024 * 1024) {
-      alert(
-        `File size (${(file.size / (1024 * 1024)).toFixed(2)} MB) exceeds maximum allowed limit of 100 MB.`,
-      );
-      return;
-    }
-
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = reader.result as string;
+    prepareUpload(file).then((prepared) => {
+      const dataUrl = prepared.dataUrl;
       const attachmentObj: OpportunityPdfAttachment = {
         fileName: file.name,
-        fileSizeBytes: file.size,
+        fileSizeBytes: prepared.sizeBytes,
         uploadedAt: new Date().toLocaleString(),
         fileDataUrl: dataUrl,
       };
@@ -544,8 +569,7 @@ export const OpportunityFinderView: React.FC<{
         ...prev,
         [slotKey]: attachmentObj,
       }));
-    };
-    reader.readAsDataURL(file);
+    }).catch(() => alert("The file could not be read."));
   };
 
   const handleBudgetBlur = () => {
@@ -646,6 +670,12 @@ export const OpportunityFinderView: React.FC<{
         pdfAttachments: draftPdfAttachments,
       };
 
+      for (const k of Object.keys(editingItem.pdfAttachments || {})) {
+        if (!draftPdfAttachments[k as PdfSlotKey]) {
+          await deletePdfData(`op_att_${editingItem.id}_${k}`).catch(() => {});
+        }
+      }
+
       const updatedList = opportunities.map((o) =>
         o.id === editingItem.id ? updatedOp : o,
       );
@@ -708,7 +738,7 @@ export const OpportunityFinderView: React.FC<{
         localStorage.setItem(
           `bidocs_active_project_${tenantId}`,
           JSON.stringify(activeData),
-        );
+        );
       } catch (err) {
         console.error("[OpportunityFinder] Error setting active project:", err);
       }
@@ -723,6 +753,11 @@ export const OpportunityFinderView: React.FC<{
     const updated = opportunities.filter((o) => o.id !== deletingItem.id);
     setOpportunities(updated);
     await saveOpportunitiesSafely(updated);
+    // Remove the project's saved files too (unless another entry still uses the same reference number)
+    const delRefs = [deletingItem.projectReferenceNumber, deletingItem.philgepsRefNo].filter(Boolean) as string[];
+    if (!updated.some((o) => delRefs.includes(o.projectReferenceNumber) || delRefs.includes(o.philgepsRefNo))) {
+      await purgeProjectData(tenantId, { id: deletingItem.id, refs: delRefs }).catch(() => {});
+    }
 
     // If deleting the currently active project, remove its active markers
     try {
@@ -735,7 +770,7 @@ export const OpportunityFinderView: React.FC<{
           parsed.refNo === deletingItem.projectReferenceNumber ||
           parsed.refNo === deletingItem.philgepsRefNo
         ) {
-          localStorage.removeItem(`bidocs_active_project_${tenantId}`);
+          localStorage.removeItem(`bidocs_active_project_${tenantId}`);
         }
       }
     } catch (_) {}
@@ -747,37 +782,22 @@ export const OpportunityFinderView: React.FC<{
   // Slot Upload Handler for Detail View
   const handleSlotAttachmentUploadDetail = (
     opId: string,
-    slotKey:
-      | "bidBulletin"
-      | "supplementalDocs"
-      | "procuringEntityDocs"
-      | "receiptOfBidDocs",
+    slotKey: PdfSlotKey,
     file: File | undefined,
   ) => {
     if (!file) return;
-
-    if (
-      !file.name.toLowerCase().endsWith(".pdf") &&
-      file.type !== "application/pdf"
-    ) {
-      alert("Only PDF files (.pdf) are accepted.");
+    const pdfError = validateOpportunityPdf(file);
+    if (pdfError) {
+      alert(pdfError);
       return;
     }
 
-    if (file.size > 100 * 1024 * 1024) {
-      alert(
-        `File size (${(file.size / (1024 * 1024)).toFixed(2)} MB) exceeds 100 MB limit.`,
-      );
-      return;
-    }
-
-    const reader = new FileReader();
-    reader.onload = async () => {
-      const dataUrl = reader.result as string;
+    prepareUpload(file).then(async (prepared) => {
+      const dataUrl = prepared.dataUrl;
 
       const attachmentObj: OpportunityPdfAttachment = {
         fileName: file.name,
-        fileSizeBytes: file.size,
+        fileSizeBytes: prepared.sizeBytes,
         uploadedAt: new Date().toLocaleString(),
         fileDataUrl: dataUrl,
       };
@@ -797,8 +817,21 @@ export const OpportunityFinderView: React.FC<{
 
       setOpportunities(updatedOps);
       await saveOpportunitiesSafely(updatedOps);
-    };
-    reader.readAsDataURL(file);
+    }).catch(() => alert("The file could not be read."));
+  };
+
+  // Remove one attached PDF (metadata + IndexedDB blob) from a saved opportunity
+  const handleSlotRemoveDetail = async (opId: string, slotKey: PdfSlotKey) => {
+    await deletePdfData(`op_att_${opId}_${slotKey}`).catch(() => {});
+    const updatedOps = opportunities.map((op) => {
+      if (op.id !== opId) return op;
+      const { [slotKey]: _removed, ...rest } = op.pdfAttachments || {};
+      const updatedOp = { ...op, pdfAttachments: rest };
+      if (viewingItem?.id === opId) setViewingItem(updatedOp);
+      return updatedOp;
+    });
+    setOpportunities(updatedOps);
+    await saveOpportunitiesSafely(updatedOps);
   };
 
   return (
@@ -813,11 +846,11 @@ export const OpportunityFinderView: React.FC<{
             colorTo="#10b981"
           />
 
-          <div className="relative z-10 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             <div>
               <div className="flex items-center gap-3">
                 <span
-                  className="w-3.5 h-3.5 rounded-full ring-4 ring-blue-500/20"
+                  className="w-3.5 h-3.5 shrink-0 rounded-full ring-4 ring-blue-500/20"
                   style={{
                     backgroundColor: currentTenant?.brandColor || "#1e40af",
                   }}
@@ -831,7 +864,7 @@ export const OpportunityFinderView: React.FC<{
               </div>
               <p className="text-xs text-slate-400 mt-1.5 flex items-center gap-2">
                 <span>
-                  Real-time PhilGEPS bidding opportunities repository for
+                  Real-time PhilGEPS / mGEPS bidding opportunities repository for
                 </span>
                 <span className="text-slate-200 font-bold bg-slate-800/80 px-2 py-0.5 rounded-md border border-slate-700/60 font-mono">
                   {currentTenant?.companyName}
@@ -839,9 +872,9 @@ export const OpportunityFinderView: React.FC<{
               </p>
             </div>
 
-            <div className="flex items-center gap-3 shrink-0">
+            <div className="flex flex-wrap items-center gap-3 sm:shrink-0">
               <CyberBadge
-                label="PhilGEPS Sync Live"
+                label="PhilGEPS / mGEPS Live"
                 variant="blue"
                 telemetry={`${filteredOps.length} Projects`}
                 pulse={true}
@@ -900,173 +933,250 @@ export const OpportunityFinderView: React.FC<{
 
         {/* Opportunities List Grid — ReactBits SpotlightCards with 3D micro-tilt */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-          {filteredOps.map((op) => (
-            <SpotlightCard
-              key={op.id}
-              spotlightColor="rgba(59, 130, 246, 0.22)"
-              enableTilt={true}
-              className="p-5 rounded-2xl border border-slate-800/90 hover:border-blue-500/50 transition-all duration-300 space-y-4 flex flex-col justify-between group shadow-xl hover:shadow-blue-500/10"
-            >
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-mono font-bold px-2.5 py-1 rounded-lg bg-blue-950/80 text-blue-300 border border-blue-800/80 shadow-sm flex items-center gap-1.5">
-                    <span className="w-1.5 h-1.5 rounded-full bg-blue-400 animate-pulse" />
-                    {op.projectReferenceNumber}
-                  </span>
-                  <div className="flex items-center gap-1.5">
-                    {(op.projectReferenceNumber?.startsWith("POW-") ||
-                      op.projectReferenceNumber?.startsWith("RFQ-") ||
-                      /^\d{4}-\d{2}-\d{2}-\d{4}-[A-Z0-9]+/i.test(
-                        op.projectReferenceNumber || "",
-                      )) && (
+          {filteredOps.map((op) => {
+            const progress = computeProjectBidDocsProgress(tenantId, op);
+            return (
+              <SpotlightCard
+                key={op.id}
+                spotlightColor="rgba(59, 130, 246, 0.22)"
+                enableTilt={true}
+                className="p-5 rounded-2xl border border-slate-800/90 hover:border-blue-500/50 transition-all duration-300 space-y-4 flex flex-col justify-between group shadow-xl hover:shadow-blue-500/10"
+              >
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="text-[11px] font-mono font-bold px-2.5 py-1 whitespace-nowrap rounded-lg bg-blue-950/80 text-blue-300 border border-blue-800/80 shadow-sm flex items-center gap-1.5">
+                      <span className="w-1.5 h-1.5 rounded-full bg-blue-400 animate-pulse" />
+                      {op.projectReferenceNumber}
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {(op.projectReferenceNumber?.startsWith("POW-") ||
+                        op.projectReferenceNumber?.startsWith("RFQ-") ||
+                        /^\d{4}-\d{2}-\d{2}-\d{4}-[A-Z0-9]+/i.test(
+                          op.projectReferenceNumber || "",
+                        )) && (
+                        <span
+                          className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 font-bold border border-amber-500/40 flex items-center gap-1 shadow-sm"
+                          title="Originated from Program of Work / Quotation. Deliverables synced to Section VI."
+                        >
+                          <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
+                          POW Synced
+                        </span>
+                      )}
                       <span
-                        className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 font-bold border border-amber-500/40 flex items-center gap-1 shadow-sm"
-                        title="Originated from Program of Work / Quotation. Deliverables synced to Section VI."
+                        className={`text-[10px] font-mono px-2 py-0.5 rounded border ${getProcurementTypeBadgeStyle(op.procurementType)}`}
                       >
-                        <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
-                        POW Synced
+                        {op.procurementType}
                       </span>
-                    )}
-                    <span
-                      className={`text-[10px] font-mono px-2 py-0.5 rounded border ${getProcurementTypeBadgeStyle(op.procurementType)}`}
-                    >
-                      {op.procurementType}
-                    </span>
-                    <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800/80 text-slate-300 font-semibold border border-slate-700/60">
-                      {op.sector || "Government"}
-                    </span>
-                  </div>
-                </div>
-
-                <div>
-                  <h3 className="text-sm font-bold text-white group-hover:text-blue-300 transition-colors leading-snug">
-                    {op.title}
-                  </h3>
-                  <p className="text-xs text-slate-400 mt-1.5 flex items-center gap-1.5 font-mono">
-                    <Building2 className="w-3.5 h-3.5 text-blue-400 shrink-0" />
-                    <span className="truncate">{op.procuringEntity}</span>
-                  </p>
-                  <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono mt-2 pt-1.5 border-t border-slate-800/60">
-                    <span>
-                      PhilGEPS:{" "}
-                      <strong className="text-slate-200">
-                        {op.philgepsRefNo}
-                      </strong>
-                    </span>
-                    <span>
-                      Solicitation:{" "}
-                      <strong className="text-slate-200">
-                        {op.solicitationNumber}
-                      </strong>
-                    </span>
-                  </div>
-                </div>
-
-                <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800/80 space-y-2 text-xs font-mono backdrop-blur-sm">
-                  <div className="flex items-center justify-between text-slate-400">
-                    <span className="text-slate-400">
-                      Approved Budget (ABC)
-                    </span>
-                    <span className="text-emerald-400 font-extrabold tracking-tight drop-shadow-[0_0_8px_rgba(16,185,129,0.3)]">
-                      {formatPhpCurrency(op.approvedBudget)}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between text-slate-400 text-[11px]">
-                    <span>Project Type</span>
-                    <span
-                      className={`truncate max-w-45 font-semibold ${getProcurementTypeTextStyle(op.procurementType)}`}
-                    >
-                      {op.procurementType}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between text-slate-400 text-[11px]">
-                    <span>Area of Delivery</span>
-                    <span className="text-slate-200 truncate max-w-35">
-                      {op.areaOfDelivery || op.location}
-                    </span>
-                  </div>
-                  {op.submissionDeadlineDatetime && (
-                    <div className="flex items-center justify-between text-slate-400 text-[11px]">
-                      <span>Submission Deadline</span>
-                      <span className="text-amber-400 font-semibold">
-                        {new Date(
-                          op.submissionDeadlineDatetime,
-                        ).toLocaleDateString()}
+                      <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800/80 text-slate-300 font-semibold border border-slate-700/60">
+                        {op.sector || "Government"}
                       </span>
                     </div>
-                  )}
+                  </div>
+
+                  <div>
+                    <h3 className="text-sm font-bold text-white group-hover:text-blue-300 transition-colors leading-snug">
+                      {op.title}
+                    </h3>
+                    <p className="text-xs text-slate-400 mt-1.5 flex items-center gap-1.5 font-mono">
+                      <Building2 className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+                      <span className="truncate">{op.procuringEntity}</span>
+                    </p>
+                    <div className="flex flex-wrap items-center justify-between gap-x-3 text-[11px] text-slate-400 font-mono mt-2 pt-1.5 border-t border-slate-800/60">
+                      <span>
+                        PhilGEPS / mGEPS:{" "}
+                        <strong className="text-slate-200">
+                          {op.philgepsRefNo}
+                        </strong>
+                      </span>
+                      <span>
+                        Solicitation:{" "}
+                        <strong className="text-slate-200">
+                          {op.solicitationNumber}
+                        </strong>
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800/80 space-y-2 text-xs font-mono backdrop-blur-sm">
+                    <div className="flex items-center justify-between text-slate-400">
+                      <span className="text-slate-400">
+                        Approved Budget (ABC)
+                      </span>
+                      <span className="text-emerald-400 font-extrabold tracking-tight drop-shadow-[0_0_8px_rgba(16,185,129,0.3)]">
+                        {formatPhpCurrency(op.approvedBudget)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-slate-400 text-[11px]">
+                      <span>Project Type</span>
+                      <span
+                        className={`truncate max-w-45 font-semibold ${getProcurementTypeTextStyle(op.procurementType)}`}
+                      >
+                        {op.procurementType}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-slate-400 text-[11px]">
+                      <span>Area of Delivery</span>
+                      <span className="text-slate-200 truncate max-w-35">
+                        {op.areaOfDelivery || op.location}
+                      </span>
+                    </div>
+                    {op.submissionDeadlineDatetime && (
+                      <div className="flex items-center justify-between text-slate-400 text-[11px]">
+                        <span>Submission Deadline</span>
+                        <span className="text-amber-400 font-semibold">
+                          {new Date(
+                            op.submissionDeadlineDatetime,
+                          ).toLocaleDateString()}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Real-time Bid Documents Creation Progress Bar */}
+                  <div
+                    className={`p-2.5 rounded-xl border transition-all ${
+                      progress.isComplete
+                        ? "bg-emerald-950/30 border-emerald-500/40"
+                        : progress.percentage > 0
+                          ? "bg-blue-950/30 border-blue-500/40"
+                          : "bg-slate-950/60 border-slate-800/80"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between text-[11px] mb-1.5 font-mono">
+                      <span className="text-slate-300 font-medium flex items-center gap-1.5">
+                        <FileStack
+                          className={`w-3.5 h-3.5 ${
+                            progress.isComplete
+                              ? "text-emerald-400"
+                              : progress.percentage > 0
+                                ? "text-blue-400"
+                                : "text-slate-500"
+                          }`}
+                        />
+                        <span>Bid Docs Progress</span>
+                      </span>
+                      <span
+                        className={`font-bold ${
+                          progress.isComplete
+                            ? "text-emerald-400"
+                            : progress.percentage > 0
+                              ? "text-blue-400"
+                              : "text-slate-500"
+                        }`}
+                      >
+                        {progress.percentage}%
+                        {progress.createdCount > 0
+                          ? ` (${progress.createdCount}/${progress.targetCount} Docs)`
+                          : ""}
+                      </span>
+                    </div>
+                    <div className="w-full bg-slate-900 h-2 rounded-full overflow-hidden p-0.5 border border-slate-800">
+                      <div
+                        className={`h-full rounded-full transition-all duration-500 ${
+                          progress.isComplete
+                            ? "bg-gradient-to-r from-emerald-500 to-teal-400 shadow-[0_0_10px_rgba(16,185,129,0.5)]"
+                            : progress.percentage > 0
+                              ? "bg-gradient-to-r from-blue-500 to-indigo-400 shadow-[0_0_8px_rgba(59,130,246,0.4)]"
+                              : "bg-slate-700"
+                        }`}
+                        style={{
+                          width: `${progress.percentage > 0 ? Math.max(6, progress.percentage) : 0}%`,
+                        }}
+                      />
+                    </div>
+                    <div className="mt-1.5 flex items-center justify-between text-[10px] text-slate-400 font-mono">
+                      <span className="truncate max-w-[210px]">
+                        {progress.statusLabel}
+                      </span>
+                      {progress.hasMergedPackage && (
+                        <span className="text-emerald-400 font-semibold flex items-center gap-1 shrink-0">
+                          ✓ Merged
+                        </span>
+                      )}
+                    </div>
+                  </div>
                 </div>
-              </div>
 
-              <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 wrap flex-wrap">
-                  <button
-                    onClick={() => handleWorkOnProject(op)}
-                    className="px-2.5 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-500 transition-all text-xs font-bold flex items-center gap-1 shadow-md shadow-blue-600/30 hover:shadow-blue-500/50 cursor-pointer"
-                    title="Select project and open Document Vault to create 27 statutory bidding documents"
-                  >
-                    <FileCheck className="w-3.5 h-3.5" />
-                    <span>Create Bid Docs ➔</span>
-                  </button>
+                <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 wrap flex-wrap">
+                    <button
+                      onClick={() => handleWorkOnProject(op)}
+                      className={`px-2.5 py-1.5 rounded-lg transition-all text-xs font-bold flex items-center gap-1 shadow-md cursor-pointer ${
+                        progress.percentage > 0
+                          ? "bg-emerald-600 text-white hover:bg-emerald-500 shadow-emerald-600/30 hover:shadow-emerald-500/50"
+                          : "bg-blue-600 text-white hover:bg-blue-500 shadow-blue-600/30 hover:shadow-blue-500/50"
+                      }`}
+                      title="Select project and lock Document Vault to create 27 statutory bidding documents"
+                    >
+                      <FileCheck className="w-3.5 h-3.5" />
+                      <span>
+                        {progress.percentage >= 100
+                          ? "View Bid Docs (100%) ➔"
+                          : progress.percentage > 0
+                            ? `Continue Bid Docs (${progress.percentage}%) ➔`
+                            : "Create Bid Docs ➔"}
+                      </span>
+                    </button>
 
-                  <button
-                    onClick={() => setViewingItem(op)}
-                    className="px-2.5 py-1.5 rounded-lg bg-blue-600/20 text-blue-400 hover:bg-blue-600 hover:text-white transition text-xs font-semibold flex items-center gap-1 border border-blue-500/30 cursor-pointer"
-                  >
-                    <Eye className="w-3.5 h-3.5" />
-                    <span>View Details</span>
-                  </button>
+                    <button
+                      onClick={() => setViewingItem(op)}
+                      className="px-2.5 py-1.5 rounded-lg bg-blue-600/20 text-blue-400 hover:bg-blue-600 hover:text-white transition text-xs font-semibold flex items-center gap-1 border border-blue-500/30 cursor-pointer"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>View Details</span>
+                    </button>
 
-                  <button
-                    onClick={() =>
-                      setPreviewPdfSlot({
-                        title: "Official PhilGEPS PDF Notice Document",
-                        fileName:
+                    <button
+                      onClick={() =>
+                        setPreviewPdfSlot({
+                          title: "Official PhilGEPS / mGEPS PDF Notice Document",
+                          fileName:
+                            op.pdfFileName || `${op.philgepsRefNo}_Notice.pdf`,
+                          dataUrl: op.pdfFileDataUrl,
+                        })
+                      }
+                      className="px-2.5 py-1.5 rounded-lg bg-emerald-600/20 text-emerald-400 hover:bg-emerald-600 hover:text-white transition text-xs font-semibold flex items-center gap-1 border border-emerald-500/30 cursor-pointer"
+                      title="View Official PhilGEPS / mGEPS PDF Notice Document"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>View PhilGEPS / mGEPS PDF</span>
+                    </button>
+
+                    <button
+                      onClick={() =>
+                        downloadFile(
                           op.pdfFileName || `${op.philgepsRefNo}_Notice.pdf`,
-                        dataUrl: op.pdfFileDataUrl,
-                      })
-                    }
-                    className="px-2.5 py-1.5 rounded-lg bg-emerald-600/20 text-emerald-400 hover:bg-emerald-600 hover:text-white transition text-xs font-semibold flex items-center gap-1 border border-emerald-500/30 cursor-pointer"
-                    title="View Official PhilGEPS PDF Notice Document"
-                  >
-                    <FileText className="w-3.5 h-3.5" />
-                    <span>View PhilGEPS PDF</span>
-                  </button>
+                          op.pdfFileDataUrl,
+                        )
+                      }
+                      className="px-2.5 py-1.5 rounded-lg bg-slate-800 text-slate-200 hover:bg-slate-700 transition text-xs font-semibold flex items-center gap-1 border border-slate-700/80 cursor-pointer"
+                      title="Download Official PhilGEPS / mGEPS PDF Notice Document"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Download</span>
+                    </button>
+                  </div>
 
-                  <button
-                    onClick={() =>
-                      downloadFile(
-                        op.pdfFileName || `${op.philgepsRefNo}_Notice.pdf`,
-                        op.pdfFileDataUrl,
-                      )
-                    }
-                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 text-slate-200 hover:bg-slate-700 transition text-xs font-semibold flex items-center gap-1 border border-slate-700/80 cursor-pointer"
-                    title="Download Official PhilGEPS PDF Notice Document"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Download</span>
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      onClick={() => handleOpenEditModal(op)}
+                      className="p-1.5 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white transition cursor-pointer"
+                      title="Edit Opportunity"
+                    >
+                      <Edit3 className="w-4 h-4 text-amber-400" />
+                    </button>
+                    <button
+                      onClick={() => setDeletingItem(op)}
+                      className="p-1.5 rounded-lg bg-slate-800 text-slate-300 hover:bg-red-600 hover:text-white transition cursor-pointer"
+                      title="Delete Opportunity"
+                    >
+                      <Trash2 className="w-4 h-4 text-red-400" />
+                    </button>
+                  </div>
                 </div>
-
-                <div className="flex items-center gap-1.5">
-                  <button
-                    onClick={() => handleOpenEditModal(op)}
-                    className="p-1.5 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white transition cursor-pointer"
-                    title="Edit Opportunity"
-                  >
-                    <Edit3 className="w-4 h-4 text-amber-400" />
-                  </button>
-                  <button
-                    onClick={() => setDeletingItem(op)}
-                    className="p-1.5 rounded-lg bg-slate-800 text-slate-300 hover:bg-red-600 hover:text-white transition cursor-pointer"
-                    title="Delete Opportunity"
-                  >
-                    <Trash2 className="w-4 h-4 text-red-400" />
-                  </button>
-                </div>
-              </div>
-            </SpotlightCard>
-          ))}
+              </SpotlightCard>
+            );
+          })}
         </div>
 
         {/* DETAIL VIEW MODAL & 4 PDF ATTACHMENT SLOTS */}
@@ -1084,7 +1194,7 @@ export const OpportunityFinderView: React.FC<{
                       {viewingItem.title}
                     </h3>
                     <p className="text-xs text-slate-400 font-mono">
-                      PhilGEPS Ref: {viewingItem.philgepsRefNo} • Solicitation:{" "}
+                      PhilGEPS / mGEPS Ref: {viewingItem.philgepsRefNo} • Solicitation:{" "}
                       {viewingItem.solicitationNumber}
                     </p>
                   </div>
@@ -1251,7 +1361,7 @@ export const OpportunityFinderView: React.FC<{
                     </div>
                     <div>
                       <h4 className="text-sm font-bold text-white flex items-center gap-2">
-                        <span>Official PhilGEPS PDF Notice Document</span>
+                        <span>Official PhilGEPS / mGEPS PDF Notice Document</span>
                         <span className="text-[10px] font-mono bg-emerald-500/20 text-emerald-400 px-2 py-0.5 rounded border border-emerald-500/30">
                           Verified
                         </span>
@@ -1269,7 +1379,7 @@ export const OpportunityFinderView: React.FC<{
                   <button
                     onClick={() =>
                       setPreviewPdfSlot({
-                        title: "Official PhilGEPS PDF Notice Document",
+                        title: "Official PhilGEPS / mGEPS PDF Notice Document",
                         fileName:
                           viewingItem.pdfFileName ||
                           `${viewingItem.philgepsRefNo}_Notice.pdf`,
@@ -1279,7 +1389,7 @@ export const OpportunityFinderView: React.FC<{
                     className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs shadow-lg transition flex items-center justify-center gap-2 shrink-0"
                   >
                     <Eye className="w-4 h-4" />
-                    <span>View Official PhilGEPS PDF</span>
+                    <span>View Official PhilGEPS / mGEPS PDF</span>
                   </button>
 
                   <button
@@ -1302,7 +1412,7 @@ export const OpportunityFinderView: React.FC<{
                   <div className="flex items-center justify-between">
                     <h4 className="text-sm font-bold text-white uppercase tracking-wider flex items-center gap-2">
                       <FileText className="w-4 h-4 text-blue-400" />
-                      Additional Bidding PDF Documents (4 Dedicated Slots)
+                      Additional Bidding PDF Documents (5 Dedicated Slots)
                     </h4>
                     <span className="text-[11px] text-slate-400 font-mono">
                       Max 100 MB per PDF
@@ -1331,18 +1441,19 @@ export const OpportunityFinderView: React.FC<{
                         title: "4. Receipt of Bid Docs",
                         color: "border-purple-500/30",
                       },
+                      {
+                        key: "termsOfReference",
+                        title: "5. Terms of Reference (TOR)",
+                        color: "border-cyan-500/30",
+                      },
                     ].map((slot) => {
-                      const slotKey = slot.key as
-                        | "bidBulletin"
-                        | "supplementalDocs"
-                        | "procuringEntityDocs"
-                        | "receiptOfBidDocs";
+                      const slotKey = slot.key as PdfSlotKey;
                       const attachment = viewingItem.pdfAttachments?.[slotKey];
 
                       return (
                         <div
                           key={slot.key}
-                          className={`p-4 rounded-2xl bg-slate-950 border ${slot.color} space-y-3 flex flex-col justify-between`}
+                          className={`p-4 rounded-2xl bg-slate-950 border ${slot.color} space-y-3 flex flex-col justify-between ${slotKey === "termsOfReference" ? "sm:col-span-2" : ""}`}
                         >
                           <div>
                             <h5 className="font-bold text-white text-xs">
@@ -1371,7 +1482,7 @@ export const OpportunityFinderView: React.FC<{
                             )}
                           </div>
 
-                          <div className="pt-2 border-t border-slate-900 flex items-center justify-end gap-2">
+                          <div className="pt-2 border-t border-slate-900 flex flex-wrap items-center justify-end gap-2">
                             {attachment ? (
                               <>
                                 <button
@@ -1404,6 +1515,25 @@ export const OpportunityFinderView: React.FC<{
                                     className="hidden"
                                   />
                                 </label>
+
+                                <button
+                                  onClick={() => {
+                                    if (
+                                      window.confirm(
+                                        `Remove "${attachment.fileName}" from ${slot.title}?`,
+                                      )
+                                    ) {
+                                      handleSlotRemoveDetail(
+                                        viewingItem.id,
+                                        slotKey,
+                                      );
+                                    }
+                                  }}
+                                  className="px-2.5 py-1.5 rounded-lg bg-red-600/20 text-red-400 hover:bg-red-600 hover:text-white transition text-[11px] font-semibold flex items-center gap-1 border border-red-500/30"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  <span>Remove</span>
+                                </button>
                               </>
                             ) : (
                               <label className="px-3 py-1.5 rounded-lg text-white font-semibold text-[11px] bg-blue-600 hover:bg-blue-500 transition shadow flex items-center gap-1 cursor-pointer">
@@ -1529,7 +1659,7 @@ export const OpportunityFinderView: React.FC<{
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                     <div>
                       <label className="block text-slate-300 font-medium mb-1">
-                        PhilGEPS Ref. No.{" "}
+                        PhilGEPS / mGEPS Ref. No.{" "}
                         <span className="text-slate-500 font-mono text-[11px]">
                           (Auto-generated if blank)
                         </span>
@@ -1538,7 +1668,7 @@ export const OpportunityFinderView: React.FC<{
                         type="text"
                         value={philgepsRefNo}
                         onChange={(e) => setPhilgepsRefNo(e.target.value)}
-                        placeholder="e.g. 10928371"
+                        placeholder="e.g. 10928371 or mGEPS-2026-001"
                         className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-white font-mono focus:outline-none focus:border-blue-500"
                       />
                       {errors.philgepsRefNo && (
@@ -1730,7 +1860,7 @@ export const OpportunityFinderView: React.FC<{
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>
                         <label className="block text-slate-300 font-medium mb-1">
-                          BAC Contact Person (PhilGEPS Liaison)
+                          BAC Contact Person (PhilGEPS / mGEPS Liaison)
                         </label>
                         <input
                           type="text"
@@ -1860,7 +1990,7 @@ export const OpportunityFinderView: React.FC<{
                   {/* Main Notice PDF Upload */}
                   <div>
                     <label className="block text-slate-300 font-medium mb-1">
-                      Official PhilGEPS PDF Notice Document (Max 100 MB){" "}
+                      Official PhilGEPS / mGEPS PDF Notice Document (Max 100 MB){" "}
                       <span className="text-slate-500 font-mono text-[11px]">
                         (Optional)
                       </span>
@@ -1886,7 +2016,8 @@ export const OpportunityFinderView: React.FC<{
                           type="button"
                           onClick={() =>
                             setPreviewPdfSlot({
-                              title: "Official PhilGEPS PDF Notice Document",
+                              title:
+                                "Official PhilGEPS / mGEPS PDF Notice Document",
                               fileName: pdfFileName || "PhilGEPS_Notice.pdf",
                               dataUrl: pdfFileDataUrl,
                             })
@@ -1919,7 +2050,7 @@ export const OpportunityFinderView: React.FC<{
                     <div className="flex items-center justify-between">
                       <h4 className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-1.5">
                         <Upload className="w-4 h-4 text-blue-400" />
-                        Upload PDF Attachments During Creation / Edit
+                        Upload PDF Attachments (incl. Terms of Reference) During Creation / Edit
                       </h4>
                       <span className="text-[10px] text-slate-400 font-mono">
                         Max 100 MB per slot
@@ -1941,12 +2072,12 @@ export const OpportunityFinderView: React.FC<{
                           key: "receiptOfBidDocs",
                           label: "Receipt of Bid Docs",
                         },
+                        {
+                          key: "termsOfReference",
+                          label: "Terms of Reference (TOR)",
+                        },
                       ].map((s) => {
-                        const slotKey = s.key as
-                          | "bidBulletin"
-                          | "supplementalDocs"
-                          | "procuringEntityDocs"
-                          | "receiptOfBidDocs";
+                        const slotKey = s.key as PdfSlotKey;
                         const att = draftPdfAttachments[slotKey];
 
                         return (
@@ -1969,7 +2100,7 @@ export const OpportunityFinderView: React.FC<{
                               )}
                             </div>
 
-                            <div className="flex items-center gap-1 shrink-0">
+                            <div className="flex flex-wrap items-center justify-end gap-1 shrink-0">
                               {att && (
                                 <>
                                   <button
@@ -1997,6 +2128,20 @@ export const OpportunityFinderView: React.FC<{
                                     className="px-2 py-1 rounded bg-slate-800 text-slate-200 hover:bg-slate-700 text-[10px] font-bold transition flex items-center gap-0.5 border border-slate-700/80"
                                   >
                                     <Download className="w-3 h-3" /> Download
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setDraftPdfAttachments((prev) => {
+                                        const { [slotKey]: _removed, ...rest } =
+                                          prev;
+                                        return rest;
+                                      })
+                                    }
+                                    className="px-2 py-1 rounded bg-red-600/20 text-red-400 hover:bg-red-600 hover:text-white text-[10px] font-bold transition flex items-center gap-0.5 border border-red-500/30"
+                                  >
+                                    <Trash2 className="w-3 h-3" /> Remove
                                   </button>
                                 </>
                               )}

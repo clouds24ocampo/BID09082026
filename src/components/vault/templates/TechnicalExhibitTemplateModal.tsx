@@ -18,6 +18,7 @@ import {
   Move,
   RotateCcw
 } from 'lucide-react';
+import { NotaryDocketInputs, NotaryDocketLines, blankDocket } from './NotaryDocket';
 
 export interface TechnicalExhibitTemplateModalProps {
   item: { id: string; code: string; name: string };
@@ -378,6 +379,7 @@ export const TechnicalExhibitTemplateModal: React.FC<TechnicalExhibitTemplateMod
   // Notary Public State
   const [notaryCity, setNotaryCity] = useState('');
   const [seriesYear] = useState(new Date().getFullYear().toString());
+  const [docket, setDocket] = useState(blankDocket);
 
   // Load real saved opportunity projects
   useEffect(() => {
@@ -705,9 +707,9 @@ export const TechnicalExhibitTemplateModal: React.FC<TechnicalExhibitTemplateMod
       <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-[96vw] overflow-hidden shadow-2xl animate-scaleIn my-auto max-h-[96vh] flex flex-col print:border-none print:shadow-none print:max-h-none print:bg-white">
 
         {/* Top Controls Header Bar */}
-        <div className="p-4 border-b border-slate-800 flex items-center justify-between bg-slate-900/95 sticky top-0 z-20 shrink-0 print:hidden no-export">
-          <div className="flex items-center gap-3">
-            <div className="p-2.5 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20">
+        <div className="p-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-900/95 sticky top-0 z-20 shrink-0 print:hidden no-export">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="p-2.5 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20 shrink-0">
               <FileSignature className="w-5 h-5" />
             </div>
             <div>
@@ -976,6 +978,10 @@ export const TechnicalExhibitTemplateModal: React.FC<TechnicalExhibitTemplateMod
               </div>
             )}
 
+            {((item.code === '(e)' && securityType === 'BSD') || item.code === '(g)') && (
+              <div className="pt-2 border-t border-slate-800 text-xs"><NotaryDocketInputs value={docket} onChange={setDocket} /></div>
+            )}
+
             {item.code === '(g)' && (
               <div className="grid grid-cols-1 md:grid-cols-5 gap-4 text-xs pt-2 border-t border-slate-800">
                 <div>
@@ -1149,10 +1155,7 @@ export const TechnicalExhibitTemplateModal: React.FC<TechnicalExhibitTemplateMod
                       <p className="text-[10px] italic text-slate-600">
                       </p>
                       <div className="text-[11px] font-mono text-slate-700 space-y-1 pt-1">
-                        <p>Doc. No. _________;</p>
-                        <p>Page No. _________;</p>
-                        <p>Book No. _________;</p>
-                        <p>Series of _________.</p>
+                        <NotaryDocketLines value={docket} />
                       </div>
                     </div>
                   </div>
@@ -1594,10 +1597,7 @@ export const TechnicalExhibitTemplateModal: React.FC<TechnicalExhibitTemplateMod
 
                     <div className="pt-4 flex items-start justify-between text-[10px] font-mono text-slate-700">
                       <div className="space-y-0.5">
-                        <p>Doc. No. _________;</p>
-                        <p>Page No. _________;</p>
-                        <p>Book No. _________;</p>
-                        <p>Series of _________.</p>
+                        <NotaryDocketLines value={docket} />
                       </div>
                       <div className="text-right space-y-0.5">
                         <p className="font-bold text-slate-950 uppercase">NAME OF NOTARY PUBLIC</p>

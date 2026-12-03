@@ -1,5 +1,9 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { getOpportunityProjects, parseOpportunityList } from '../opportunityProjects';
+import {
+  getOpportunityProjects,
+  parseOpportunityList,
+  computeProjectBidDocsProgress,
+} from '../opportunityProjects';
 
 // Simple in-memory localStorage mock for Node test environment
 const mockStorage: Record<string, string> = {};
@@ -94,5 +98,64 @@ describe('parseOpportunityList', () => {
 
   it('drops null and primitive entries but keeps objects', () => {
     expect(parseOpportunityList(JSON.stringify([null, 5, 'x', { id: 'a' }]))).toEqual([{ id: 'a' }]);
+  });
+});
+
+describe('computeProjectBidDocsProgress', () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it('returns 0% progress and Not Started when no documents exist', () => {
+    const proj = {
+      id: 'opp-101',
+      refNo: 'PRJ-101',
+      title: 'Bidding Hospital Equipment',
+      category: 'Goods',
+    };
+    const progress = computeProjectBidDocsProgress('tenantA', proj);
+    expect(progress.percentage).toBe(0);
+    expect(progress.createdCount).toBe(0);
+    expect(progress.isComplete).toBe(false);
+    expect(progress.hasMergedPackage).toBe(false);
+    expect(progress.statusLabel).toContain('0%');
+  });
+
+  it('computes partial progress when legal forms or POW are created', () => {
+    const proj = {
+      id: 'opp-102',
+      philgepsRefNo: 'PHILGEPS-102',
+      title: 'School Building Construction',
+      category: 'Infrastructure',
+    };
+
+    localStorage.setItem('bidocs_oss_tenantA_PHILGEPS-102', JSON.stringify({ filled: true }));
+    localStorage.setItem('bidocs_boq_tenantA_PHILGEPS-102', JSON.stringify({ filled: true }));
+    localStorage.setItem('bidocs_pow_tenantA_PHILGEPS-102', JSON.stringify({ pow: true }));
+
+    const progress = computeProjectBidDocsProgress('tenantA', proj);
+    expect(progress.createdCount).toBe(3);
+    expect(progress.percentage).toBeGreaterThan(0);
+    expect(progress.hasPow).toBe(true);
+    expect(progress.completedDocNames).toContain('Omnibus Sworn Statement');
+    expect(progress.completedDocNames).toContain('Bill of Quantities (BOQ)');
+    expect(progress.completedDocNames).toContain('Program of Works (POW)');
+  });
+
+  it('reports 100% and Merged status when package is completed', () => {
+    const proj = {
+      id: 'opp-103',
+      refNo: 'PRJ-103',
+      title: 'Road Concreting Project',
+      category: 'Infrastructure',
+    };
+
+    localStorage.setItem('bidocs_merged_done_tenantA_PRJ-103', 'true');
+
+    const progress = computeProjectBidDocsProgress('tenantA', proj);
+    expect(progress.percentage).toBe(100);
+    expect(progress.isComplete).toBe(true);
+    expect(progress.hasMergedPackage).toBe(true);
+    expect(progress.statusLabel).toContain('100%');
   });
 });

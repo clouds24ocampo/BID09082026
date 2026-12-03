@@ -18,6 +18,7 @@ import SoteModal from './sote';
 import ToaModal from './toa';
 import FrsModal from './FRS';
 import LmecModal from './LMEC';
+import SCurveModal from './SCurve';
 
 // Fields every statutory template modal reads from the active project.
 export interface StatutoryHostProject {
@@ -61,6 +62,7 @@ const MODALS: Record<string, React.ComponentType<any>> = {
   TOA: ToaModal,
   FRS: FrsModal,
   LMEC: LmecModal,
+  SCURVE: SCurveModal,
 };
 
 export const StatutoryModalHost: React.FC<StatutoryModalHostProps> = ({ type, tenant, project, onSave, onClose }) => {

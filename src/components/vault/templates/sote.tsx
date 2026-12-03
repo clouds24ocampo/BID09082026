@@ -6,6 +6,7 @@ import { getOpportunityProjects, OpportunityProjectOption } from '../../../utils
 import VaultErrorBoundary from '../../common/VaultErrorBoundary';
 import { computeTimeElapsed, computeLiquidatedDamages } from '../../../utils/finalPaymentCalc';
 import { readFormState, swaTotals } from '../../../utils/paymentFormData';
+import { ContractAmountField, useContractAmount } from './paymentFormShell';
 import {
   X,
   Download,
@@ -35,6 +36,20 @@ export interface SoteModalProps {
   onClose?: () => void;
 }
 
+export interface StatusItem { id: string; text: string; checked: boolean; hasDate?: boolean; date?: string }
+
+/** Default CURRENT STATUS bullets (editable). A blank (____) in the text is filled from the item's date. */
+export const DEFAULT_STATUS_ITEMS: StatusItem[] = [
+  { id: 'cs-1', text: 'All project works have been completed as per contract specifications', checked: false },
+  { id: 'cs-2', text: 'Final inspection and acceptance conducted on ____', checked: false, hasDate: true, date: '' },
+  { id: 'cs-3', text: 'Certificate of Completion issued', checked: false },
+  { id: 'cs-4', text: 'All required documents submitted to the client', checked: false },
+  { id: 'cs-5', text: 'Warranty period commenced on ____', checked: false, hasDate: true, date: '' },
+  { id: 'cs-6', text: 'Final payment request pending approval', checked: false },
+];
+
+export const statusLine = (it: StatusItem): string => it.text.replace('____', it.date ? it.date : '__________');
+
 export const SoteModalContent: React.FC<SoteModalProps> = ({
   tenant,
   activeProjectRefNo = '',
@@ -44,6 +59,7 @@ export const SoteModalContent: React.FC<SoteModalProps> = ({
   headOfProcuringEntity: propHeadOfProcuringEntity = '',
   headOfProcuringEntityPosition: propHeadOfProcuringEntityPosition = '',
   contractAmount: propContractAmount = 0,
+  projectLocation: propLocation = '',
   contractDays: propContractDays = 180,
   onSaveAndComplete,
   onClose
@@ -61,6 +77,10 @@ export const SoteModalContent: React.FC<SoteModalProps> = ({
 
   // Time & Duration Parameters
   const [ntpDate, setNtpDate] = useState<string>('');
+  const [contractDate, setContractDate] = useState<string>('');
+  const [ntpReceivedDate, setNtpReceivedDate] = useState<string>('');
+  const [location, setLocation] = useState<string>(propLocation || '');
+  const [statusItems, setStatusItems] = useState<StatusItem[]>(DEFAULT_STATUS_ITEMS);
   const [effectivityDate, setEffectivityDate] = useState<string>('');
   const [originalDurationDays, setOriginalDurationDays] = useState<number>(propContractDays || 180);
   // Approved time extension orders (days each) and total approved suspension days.
@@ -72,7 +92,10 @@ export const SoteModalContent: React.FC<SoteModalProps> = ({
   const [plannedAccomplishmentPercent, setPlannedAccomplishmentPercent] = useState<number>(0);
 
   // Liquidated damages: rate per calendar day of delay on the unperformed portion at the revised completion date
-  const [contractPrice, setContractPrice] = useState<number>(propContractAmount || 0);
+  // Contract amount: Financial Bid Form total (centavo-exact), with a flagged manual override.
+  const savedSote = React.useMemo(() => readFormState<any>('sote', tenant?.id || 'default', activeProjectRefNo), []); // eslint-disable-line react-hooks/exhaustive-deps
+  const amt = useContractAmount(tenant?.id || 'default', activeProjectRefNo, propContractAmount, { override: savedSote?.amountOverride, legacy: savedSote?.contractPrice });
+  const contractPrice = amt.amount;
   const [ldRatePercent, setLdRatePercent] = useState<number>(0.1);
   const [accomplishmentAtDeadlinePercent, setAccomplishmentAtDeadlinePercent] = useState<number>(100);
 
@@ -138,7 +161,10 @@ export const SoteModalContent: React.FC<SoteModalProps> = ({
         }
         if (parsed.timeSuspensionDays !== undefined) setTimeSuspensionDays(parsed.timeSuspensionDays);
         if (parsed.actualCompletionDate) setActualCompletionDate(parsed.actualCompletionDate);
-        if (parsed.contractPrice) setContractPrice(parsed.contractPrice);
+        if (parsed.contractDate) setContractDate(parsed.contractDate);
+        if (parsed.ntpReceivedDate) setNtpReceivedDate(parsed.ntpReceivedDate);
+        if (parsed.location) setLocation(parsed.location);
+        if (Array.isArray(parsed.statusItems) && parsed.statusItems.length) setStatusItems(parsed.statusItems.filter((x: any) => x && typeof x === 'object'));
         if (parsed.ldRatePercent !== undefined) setLdRatePercent(parsed.ldRatePercent);
         if (parsed.accomplishmentAtDeadlinePercent !== undefined) setAccomplishmentAtDeadlinePercent(parsed.accomplishmentAtDeadlinePercent);
         if (parsed.actualAccomplishmentPercent !== undefined) setActualAccomplishmentPercent(parsed.actualAccomplishmentPercent);
@@ -184,6 +210,12 @@ export const SoteModalContent: React.FC<SoteModalProps> = ({
       calendarDaysElapsed,
       actualCompletionDate,
       contractPrice,
+      amountOverride: amt.override,
+      contractAmountSource: amt.resolved.source,
+      contractDate,
+      ntpReceivedDate,
+      location,
+      statusItems,
       ldRatePercent,
       accomplishmentAtDeadlinePercent,
       delayDays,
@@ -281,9 +313,9 @@ export const SoteModalContent: React.FC<SoteModalProps> = ({
   return (
     <div className="flex flex-col h-full bg-slate-950 text-slate-100 font-sans">
       {/* Top Header */}
-      <div className="flex items-center justify-between px-6 py-3.5 bg-slate-900 border-b border-slate-800 shrink-0">
-        <div className="flex items-center gap-2.5">
-          <div className="p-2 bg-blue-600/20 text-blue-400 rounded-lg border border-blue-500/30">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-6 py-3.5 bg-slate-900 border-b border-slate-800 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="p-2 bg-blue-600/20 text-blue-400 rounded-lg border border-blue-500/30 shrink-0">
             <Clock className="w-5 h-5" />
           </div>
           <div>
@@ -384,6 +416,29 @@ export const SoteModalContent: React.FC<SoteModalProps> = ({
                 />
               </div>
             </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="text-[10px] font-semibold text-slate-400 uppercase">Contract Date</label>
+                <input type="date" value={contractDate} onChange={(e) => setContractDate(e.target.value)}
+                  className="w-full mt-1 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white" />
+              </div>
+              <div>
+                <label className="text-[10px] font-semibold text-slate-400 uppercase">NTP Signed / Received Date</label>
+                <input type="date" value={ntpReceivedDate} onChange={(e) => setNtpReceivedDate(e.target.value)}
+                  className="w-full mt-1 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white" />
+              </div>
+            </div>
+            <div>
+              <label className="text-[10px] font-semibold text-slate-400 uppercase">Project Location</label>
+              <input type="text" value={location} onChange={(e) => setLocation(e.target.value)}
+                className="w-full mt-1 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white" />
+            </div>
+            <div>
+              <label className="text-[10px] font-semibold text-slate-400 uppercase">Procuring Entity</label>
+              <input type="text" value={procuringEntity} onChange={(e) => setProcuringEntity(e.target.value)}
+                className="w-full mt-1 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white" />
+            </div>
           </div>
 
           {/* Time & Duration Accounting */}
@@ -454,12 +509,8 @@ export const SoteModalContent: React.FC<SoteModalProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-3 gap-2">
-              <div>
-                <label className="text-[10px] font-semibold text-slate-400 uppercase">Contract Price</label>
-                <input type="number" min={0} value={contractPrice || ''} onChange={(e) => setContractPrice(Number(e.target.value))}
-                  className="w-full mt-1 bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-white font-mono" />
-              </div>
+            <ContractAmountField amt={amt} label="Contract Amount (PHP)" />
+            <div className="grid grid-cols-2 gap-2">
               <div>
                 <label className="text-[10px] font-semibold text-slate-400 uppercase">LD Rate (% / day)</label>
                 <input type="number" min={0} step="0.01" value={ldRatePercent} onChange={(e) => setLdRatePercent(Number(e.target.value))}
@@ -472,6 +523,34 @@ export const SoteModalContent: React.FC<SoteModalProps> = ({
               </div>
             </div>
             <p className="text-[11px] text-slate-400 font-mono">Delay: <strong className="text-white">{delayDays} CD</strong> • Liquidated damages: <strong className="text-red-300">₱ {liquidatedDamages.toLocaleString('en-PH', { minimumFractionDigits: 2 })}</strong></p>
+          </div>
+
+          {/* Current status checklist */}
+          <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl space-y-2">
+            <h3 className="text-xs font-bold text-emerald-400 uppercase tracking-wider">Current Status (editable)</h3>
+            {statusItems.map((it, i) => (
+              <div key={it.id} className="grid grid-cols-[18px_1fr_28px] gap-1.5 items-start">
+                <input type="checkbox" aria-label={`Status ${i + 1} done`} className="mt-2" checked={!!it.checked}
+                  onChange={(e) => setStatusItems(statusItems.map((x, j) => (j === i ? { ...x, checked: e.target.checked } : x)))} />
+                <div className="space-y-1">
+                  <input type="text" aria-label={`Status ${i + 1} text`} value={it.text}
+                    onChange={(e) => setStatusItems(statusItems.map((x, j) => (j === i ? { ...x, text: e.target.value, hasDate: e.target.value.includes('____') } : x)))}
+                    className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-white" />
+                  {it.text.includes('____') && (
+                    <input type="date" aria-label={`Status ${i + 1} date`} value={it.date || ''}
+                      onChange={(e) => setStatusItems(statusItems.map((x, j) => (j === i ? { ...x, date: e.target.value } : x)))}
+                      className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-white" />
+                  )}
+                </div>
+                <button type="button" aria-label="Remove status item" onClick={() => setStatusItems(statusItems.filter((_, j) => j !== i))} className="text-red-400 hover:text-red-300 cursor-pointer mt-1.5">
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+            <button type="button" onClick={() => setStatusItems([...statusItems, { id: `cs-${Date.now()}`, text: '', checked: false }])}
+              className="text-[11px] text-blue-400 hover:text-blue-300 flex items-center gap-1 cursor-pointer">
+              <Plus className="w-3 h-3" /> Add status item
+            </button>
           </div>
         </div>
 
@@ -491,74 +570,75 @@ export const SoteModalContent: React.FC<SoteModalProps> = ({
               </div>
 
               {/* Project Meta */}
-              <div className="grid grid-cols-2 gap-4 mb-6 p-3 bg-slate-50 border border-slate-300 rounded text-xs">
-                <div>
-                  <p><strong>Project Name:</strong> {projectTitle || 'N/A'}</p>
-                  <p><strong>Procuring Entity:</strong> {procuringEntity || 'Government Agency'}</p>
-                </div>
-                <div>
-                  <p><strong>Contract / Ref No.:</strong> <span className="font-mono">{projectRefNo || 'N/A'}</span></p>
-                  <p><strong>Notice to Proceed (NTP):</strong> <span className="font-mono">{ntpDate}</span></p>
-                </div>
+              <div className="grid grid-cols-2 gap-x-4 gap-y-0.5 mb-3 p-2.5 bg-slate-50 border border-slate-300 rounded text-[11px] leading-snug" data-testid="sote-header">
+                <p><strong>Project Name:</strong> {projectTitle || 'N/A'}</p>
+                <p><strong>PhilGEPS / mGEPS Ref. No.:</strong> <span className="font-mono">{projectRefNo || 'N/A'}</span></p>
+                <p><strong>Procuring Entity:</strong> {procuringEntity || 'Government Agency'}</p>
+                <p><strong>Location:</strong> {location || 'N/A'}</p>
+                <p><strong>Notice to Proceed Date:</strong> <span className="font-mono">{ntpDate || '—'}</span></p>
+                <p><strong>Contract Date:</strong> <span className="font-mono">{contractDate || '—'}</span></p>
+                <p><strong>NTP Signed (Received) Date:</strong> <span className="font-mono">{ntpReceivedDate || '—'}</span></p>
+                <p><strong>Contract Duration:</strong> <span className="font-mono">{originalDurationDays} Calendar Days</span></p>
+                <p className="col-span-2"><strong>Contract Amount:</strong> <span className="font-mono">₱ {contractPrice.toLocaleString('en-PH', { minimumFractionDigits: 2 })}</span>{amt.words ? <span className="text-slate-600"> ({amt.words})</span> : null}{amt.overridden ? <span className="text-[9px] text-slate-500 italic"> *Manually overridden; Financial Bid Form amount: ₱ {amt.original.toLocaleString('en-PH', { minimumFractionDigits: 2 })}</span> : null}</p>
               </div>
 
               {/* SOTE Accounting Table */}
-              <div className="border border-slate-400 rounded overflow-hidden mb-6">
+              <div className="border border-slate-400 rounded overflow-hidden mb-3">
                 <table className="w-full text-xs">
                   <tbody className="divide-y divide-slate-300">
                     <tr className="bg-slate-100 font-bold">
-                      <td className="p-2.5">1. Contract Effectivity Date</td>
-                      <td className="p-2.5 text-right font-mono">{effectivityDate}</td>
+                      <td className="p-1.5">1. Contract Effectivity Date</td>
+                      <td className="p-1.5 text-right font-mono">{effectivityDate}</td>
                     </tr>
                     <tr>
-                      <td className="p-2.5">2. Original Contract Duration</td>
-                      <td className="p-2.5 text-right font-mono font-semibold">{originalDurationDays} Calendar Days</td>
+                      <td className="p-1.5">2. Original Contract Duration</td>
+                      <td className="p-1.5 text-right font-mono font-semibold">{originalDurationDays} Calendar Days</td>
                     </tr>
                     <tr>
-                      <td className="p-2.5">3. Original Expiry Date</td>
-                      <td className="p-2.5 text-right font-mono">{originalExpiryDate}</td>
+                      <td className="p-1.5">3. Original Expiry Date</td>
+                      <td className="p-1.5 text-right font-mono">{originalExpiryDate}</td>
                     </tr>
                     <tr className="bg-slate-50">
-                      <td className="p-2.5">4. Approved Time Extension(s)</td>
-                      <td className="p-2.5 text-right font-mono text-blue-800">+{timeExtensionDays} Calendar Days ({extensionOrders.length} order{extensionOrders.length === 1 ? '' : 's'})</td>
+                      <td className="p-1.5">4. Approved Time Extension(s)</td>
+                      <td className="p-1.5 text-right font-mono text-blue-800">+{timeExtensionDays} Calendar Days ({extensionOrders.length} order{extensionOrders.length === 1 ? '' : 's'})</td>
                     </tr>
                     <tr className="bg-slate-50">
-                      <td className="p-2.5">5. Approved Suspension Order(s)</td>
-                      <td className="p-2.5 text-right font-mono">{timeSuspensionDays} Calendar Days</td>
+                      <td className="p-1.5">5. Approved Suspension Order(s)</td>
+                      <td className="p-1.5 text-right font-mono">{timeSuspensionDays} Calendar Days</td>
                     </tr>
                     <tr className="bg-slate-100 font-bold">
-                      <td className="p-2.5">6. Revised Contract Duration & Expiry Date</td>
-                      <td className="p-2.5 text-right font-mono font-bold text-slate-950">
+                      <td className="p-1.5">6. Revised Contract Duration & Expiry Date</td>
+                      <td className="p-1.5 text-right font-mono font-bold text-slate-950">
                         {revisedDurationDays} CD ({revisedExpiryDate})
                       </td>
                     </tr>
                     <tr>
-                      <td className="p-2.5 font-semibold text-slate-800">7. Total Calendar Days Elapsed to Date</td>
-                      <td className="p-2.5 text-right font-mono font-bold text-slate-900">
+                      <td className="p-1.5 font-semibold text-slate-800">7. Total Calendar Days Elapsed to Date</td>
+                      <td className="p-1.5 text-right font-mono font-bold text-slate-900">
                         {calendarDaysElapsed} Calendar Days
                       </td>
                     </tr>
                     <tr>
-                      <td className="p-2.5 font-semibold text-slate-800">8. Calendar Days Remaining</td>
-                      <td className="p-2.5 text-right font-mono font-bold text-slate-900">
+                      <td className="p-1.5 font-semibold text-slate-800">8. Calendar Days Remaining</td>
+                      <td className="p-1.5 text-right font-mono font-bold text-slate-900">
                         {calendarDaysRemaining} Calendar Days
                       </td>
                     </tr>
                     <tr className="bg-blue-50 font-bold text-blue-950">
-                      <td className="p-2.5">9. Percentage of Time Elapsed</td>
-                      <td className="p-2.5 text-right font-mono text-sm">{timeElapsedPercent.toFixed(2)}%</td>
+                      <td className="p-1.5">9. Percentage of Time Elapsed</td>
+                      <td className="p-1.5 text-right font-mono text-sm">{timeElapsedPercent.toFixed(2)}%</td>
                     </tr>
                     <tr>
-                      <td className="p-2.5">10. Actual Completion Date</td>
-                      <td className="p-2.5 text-right font-mono">{actualCompletionDate || 'Ongoing'}</td>
+                      <td className="p-1.5">10. Actual Completion Date</td>
+                      <td className="p-1.5 text-right font-mono">{actualCompletionDate || 'Ongoing'}</td>
                     </tr>
                     <tr>
-                      <td className="p-2.5">11. Delay beyond Revised Expiry Date</td>
-                      <td className="p-2.5 text-right font-mono">{delayDays} Calendar Days</td>
+                      <td className="p-1.5">11. Delay beyond Revised Expiry Date</td>
+                      <td className="p-1.5 text-right font-mono">{delayDays} Calendar Days</td>
                     </tr>
                     <tr className="bg-slate-50">
-                      <td className="p-2.5">12. Liquidated Damages ({ldRatePercent}% per day of the unperformed portion)</td>
-                      <td className="p-2.5 text-right font-mono">₱ {liquidatedDamages.toLocaleString('en-PH', { minimumFractionDigits: 2 })}</td>
+                      <td className="p-1.5">12. Liquidated Damages ({ldRatePercent}% per day of the unperformed portion)</td>
+                      <td className="p-1.5 text-right font-mono">₱ {liquidatedDamages.toLocaleString('en-PH', { minimumFractionDigits: 2 })}</td>
                     </tr>
                   </tbody>
                 </table>
@@ -583,6 +663,19 @@ export const SoteModalContent: React.FC<SoteModalProps> = ({
                     </p>
                   </div>
                 </div>
+              </div>
+
+              {/* Current Status */}
+              <div className="mt-3 p-3 border border-slate-300 rounded text-xs" data-testid="sote-current-status">
+                <p className="font-bold text-slate-900 uppercase border-b border-slate-200 pb-1 mb-1.5">CURRENT STATUS:</p>
+                <ul className="space-y-1">
+                  {statusItems.filter((it) => it.text.trim()).map((it) => (
+                    <li key={it.id} className="flex items-start gap-2">
+                      <span className="mt-[2px] inline-flex h-3 w-3 shrink-0 items-center justify-center border border-slate-700 text-[9px] leading-none font-black">{it.checked ? '\u2713' : ''}</span>
+                      <span>{statusLine(it)}</span>
+                    </li>
+                  ))}
+                </ul>
               </div>
             </div>
 

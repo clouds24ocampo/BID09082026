@@ -1,8 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
   computeStatutoryTaxes,
-  DEFAULT_POW_LABOR_DESCRIPTION,
-  PRESET_LABOR_DESCRIPTIONS,
 } from '../../components/vault/templates/POW';
 import { isAmoOrPresidentRole, isPreparerRole } from '../../types';
 import { numberToWords } from '../numberToWords';
@@ -197,27 +195,6 @@ describe('POW & Quotation Statutory Taxes & Labor Calculation Engine', () => {
       expect(results.find((r) => r.pct === 30)?.laborCost).toBe(750000);
       expect(results.find((r) => r.pct === 35)?.laborCost).toBe(875000);
       expect(results.find((r) => r.pct === 40)?.laborCost).toBe(1000000);
-    });
-
-    it('validates default statutory labor words description structure', () => {
-      expect(DEFAULT_POW_LABOR_DESCRIPTION).toContain('Logistic, Delivery, Labor, Installation');
-      expect(DEFAULT_POW_LABOR_DESCRIPTION).toContain('Cable Pulling, Rough-ins');
-      expect(DEFAULT_POW_LABOR_DESCRIPTION).toContain('Commissioning');
-      expect(DEFAULT_POW_LABOR_DESCRIPTION).toContain('(35% of Materials Cost)');
-      expect(DEFAULT_POW_LABOR_DESCRIPTION).toContain('All kinds of taxes included');
-    });
-
-    it('validates preset descriptions mapping and percentage tags', () => {
-      expect(PRESET_LABOR_DESCRIPTIONS.length).toBeGreaterThanOrEqual(4);
-      const preset35 = PRESET_LABOR_DESCRIPTIONS.find((p) => p.pct === 35);
-      const preset30 = PRESET_LABOR_DESCRIPTIONS.find((p) => p.pct === 30);
-      const preset25 = PRESET_LABOR_DESCRIPTIONS.find((p) => p.pct === 25);
-      const preset15 = PRESET_LABOR_DESCRIPTIONS.find((p) => p.pct === 15);
-
-      expect(preset35?.text).toContain('35% of Materials Cost');
-      expect(preset30?.text).toContain('30% of Materials Cost');
-      expect(preset25?.text).toContain('25% of Materials Cost');
-      expect(preset15?.text).toContain('15% of Materials Cost');
     });
 
     it('calculates net labor take-home with statutory 5% Final VAT, 2% EWT, and 1% Retention', () => {

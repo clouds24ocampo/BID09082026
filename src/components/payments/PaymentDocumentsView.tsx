@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Circle, Download, Eye, FileText, Trash2, Upload, X, Wallet } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
-import { isProjectBidMergeDone, parseOpportunityList } from '../../utils/opportunityProjects';
+import { prepareUpload } from '../../utils/fileCompression';
+import { getAllProjectOptions, isProjectBidMergeDone, parseOpportunityList } from '../../utils/opportunityProjects';
 import {
-  deleteProjectDoc, loadProjectDocBlob, loadProjectDocMeta, ProjectDocCategory, ProjectDocMeta, readFileAsDataUrl, saveProjectDoc,
+  deleteProjectDoc, loadProjectDocBlob, loadProjectDocMeta, ProjectDocCategory, ProjectDocMeta, PROJECT_DOCS_EVENT, projectDocScope, saveProjectDoc,
 } from '../../utils/projectDocStore';
 import { PAYMENT_DOC_ROWS, PAYMENT_SECTIONS, PaymentDocRow, PaymentSection } from '../../utils/paymentDocsCatalog';
 import { FINAL_PAYMENT_DOC_SLOTS, STATUTORY_DOCUMENT_SLOTS } from '../projects/ProjectProfileView';
@@ -23,8 +24,17 @@ const locate = (row: PaymentDocRow): { cat: ProjectDocCategory; slot: string } =
     ? { cat: 'STATUTORY', slot: row.source.type.toLowerCase() }
     : { cat: row.source.category, slot: row.source.slot };
 
-const slotTitle = (row: PaymentDocRow): string => {
-  const { cat, slot } = locate(row);
+/** The place a row's attachment currently lives: its template slot, or its upload alternative when only that exists. */
+const locateIn = (row: PaymentDocRow, metas: Metas): { cat: ProjectDocCategory; slot: string } => {
+  const main = locate(row);
+  if (row.altUpload && !metas[main.cat][main.slot] && metas[row.altUpload.category][row.altUpload.slot]) {
+    return { cat: row.altUpload.category, slot: row.altUpload.slot };
+  }
+  return main;
+};
+
+const slotTitle = (row: PaymentDocRow, where?: { cat: ProjectDocCategory; slot: string }): string => {
+  const { cat, slot } = where || locate(row);
   if (cat === 'STATUTORY') return STATUTORY_DOCUMENT_SLOTS.find((s) => s.key === slot)?.name || row.label;
   if (cat === 'FINAL_PAYMENT') return FINAL_PAYMENT_DOC_SLOTS.find((s) => s.key === slot)?.title || row.label;
   return WIN_SLOT_TITLES[slot] || row.label;
@@ -47,17 +57,26 @@ export const PaymentDocumentsView: React.FC = () => {
   const [error, setError] = useState('');
   const fileInput = useRef<HTMLInputElement>(null);
   const pendingUpload = useRef<PaymentDocRow | null>(null);
+  const pendingAlt = useRef(false);
 
   useEffect(() => {
     if (!tenantId) return;
     const all = parseOpportunityList(localStorage.getItem(`bidocs_opportunities_${tenantId}`));
-    const won = all.filter((p) => isProjectBidMergeDone(tenantId, p));
+    // Direct (non-bid) projects have no bid to merge: they are listed too, with the shape the form host expects.
+    const direct = getAllProjectOptions(tenantId)
+      .filter((o) => o.source === 'DIRECT')
+      .map((o) => ({
+        id: o.id, source: 'DIRECT', projectReferenceNumber: o.refNo, philgepsRefNo: o.refNo, title: o.title,
+        procuringEntity: o.procuringEntity, procuringEntityAddress: o.procuringEntityAddress || '', areaOfDelivery: o.location || '',
+        approvedBudget: o.contractAmount || 0, contractAmount: o.contractAmount || 0,
+      }));
+    const won = [...all.filter((p) => isProjectBidMergeDone(tenantId, p)), ...direct];
     setProjects(won);
     setSelectedId((cur) => (won.some((p) => p.id === cur) ? cur : won[0]?.id || ''));
   }, [tenantId]);
 
   const project = projects.find((p) => p.id === selectedId) || null;
-  const scope: string = project ? project.projectReferenceNumber || project.philgepsRefNo || '' : '';
+  const scope: string = projectDocScope(project);
 
   const reload = useCallback(() => {
     if (!tenantId || !scope) { setMetas(NO_METAS); return; }
@@ -68,9 +87,18 @@ export const PaymentDocumentsView: React.FC = () => {
     });
   }, [tenantId, scope]);
   useEffect(reload, [reload]);
+  // Any other view (Project Status) saving or removing a slot refreshes this checklist.
+  useEffect(() => {
+    const on = (e: Event) => {
+      const d = (e as CustomEvent).detail;
+      if (!d || !d.scope || (d.scope === scope && (!d.tenantId || d.tenantId === tenantId))) reload();
+    };
+    window.addEventListener(PROJECT_DOCS_EVENT, on);
+    return () => window.removeEventListener(PROJECT_DOCS_EVENT, on);
+  }, [reload, scope, tenantId]);
 
   const attached = (row: PaymentDocRow): ProjectDocMeta[string] | undefined => {
-    const { cat, slot } = locate(row);
+    const { cat, slot } = locateIn(row, metas);
     return metas[cat][slot];
   };
 
@@ -104,15 +132,18 @@ export const PaymentDocumentsView: React.FC = () => {
 
   const handleFile = async (file: File | undefined) => {
     const row = pendingUpload.current;
+    const alt = pendingAlt.current;
     pendingUpload.current = null;
+    pendingAlt.current = false;
     if (!file || !row || !scope) return;
     const isPdf = file.name.toLowerCase().endsWith('.pdf') || file.type === 'application/pdf';
     const isImage = file.type.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(file.name);
     if (!isPdf && !isImage) { setError('Please upload a PDF or an image (PNG, JPG, WEBP).'); return; }
-    const { cat, slot } = locate(row);
+    const { cat, slot } = alt && row.altUpload ? { cat: row.altUpload.category as ProjectDocCategory, slot: row.altUpload.slot } : locate(row);
     setBusyKey(row.key); setError('');
     try {
-      await saveProjectDoc(cat, tenantId, scope, slot, slotTitle(row), { dataUrl: await readFileAsDataUrl(file), fileName: file.name, sizeBytes: file.size });
+      const prepared = await prepareUpload(file);
+      await saveProjectDoc(cat, tenantId, scope, slot, slotTitle(row, { cat, slot }), { dataUrl: prepared.dataUrl, fileName: prepared.fileName, sizeBytes: prepared.sizeBytes });
     } catch {
       setError('Could not save the file. Browser storage may be full.');
     }
@@ -120,7 +151,7 @@ export const PaymentDocumentsView: React.FC = () => {
   };
 
   const openPreview = async (row: PaymentDocRow) => {
-    const { cat, slot } = locate(row);
+    const { cat, slot } = locateIn(row, metas);
     const dataUrl = await loadProjectDocBlob(cat, tenantId, scope, slot);
     if (!dataUrl) { setError('The saved file could not be found. Please upload or generate it again.'); return; }
     setPreview({ title: slotTitle(row), fileName: attached(row)?.fileName || `${slotTitle(row)}.pdf`, dataUrl });
@@ -128,7 +159,7 @@ export const PaymentDocumentsView: React.FC = () => {
 
   const remove = async (row: PaymentDocRow) => {
     if (!confirm(`Remove "${slotTitle(row)}" from this project?`)) return;
-    const { cat, slot } = locate(row);
+    const { cat, slot } = locateIn(row, metas);
     await deleteProjectDoc(cat, tenantId, scope, slot);
     reload();
   };
@@ -144,22 +175,22 @@ export const PaymentDocumentsView: React.FC = () => {
 
       <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="flex items-center gap-3">
-          <div className="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300"><Wallet className="w-6 h-6" /></div>
+          <div className="p-3 shrink-0 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300"><Wallet className="w-6 h-6" /></div>
           <div>
             <h1 className="text-xl font-black text-white">Payment Documents</h1>
             <p className="text-xs text-slate-400">Final-payment package checklist: generate the forms, attach the agency documents, and keep every number consistent.</p>
           </div>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3 min-w-0">
           <select
             aria-label="Project"
             value={selectedId}
             onChange={(e) => setSelectedId(e.target.value)}
-            className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono max-w-xs truncate"
+            className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono w-full sm:w-auto max-w-full sm:max-w-xs truncate"
           >
             {projects.length === 0 && <option value="">No awarded projects yet</option>}
             {projects.map((p) => (
-              <option key={p.id} value={p.id}>[{p.projectReferenceNumber || p.philgepsRefNo}] {p.title}</option>
+              <option key={p.id} value={p.id}>[{projectDocScope(p)}] {p.title}{p.source === 'DIRECT' ? ' (direct)' : ''}</option>
             ))}
           </select>
           <span className="px-3 py-2 rounded-xl bg-emerald-950/60 border border-emerald-700/50 text-emerald-300 text-xs font-mono font-bold whitespace-nowrap">
@@ -192,7 +223,7 @@ export const PaymentDocumentsView: React.FC = () => {
                 const isTemplate = row.source.kind === 'template';
                 const uploadOnly = isUploadOnlyTemplate(row);
                 return (
-                  <li key={row.key} className="px-5 py-3 flex flex-col md:flex-row md:items-center justify-between gap-2">
+                  <li key={row.key} className="px-3 sm:px-5 py-3 flex flex-col md:flex-row md:items-center justify-between gap-2">
                     <div className="flex items-start gap-2.5 min-w-0">
                       {meta ? <CheckCircle2 className="w-4 h-4 text-emerald-400 mt-0.5 shrink-0" /> : <Circle className="w-4 h-4 text-slate-600 mt-0.5 shrink-0" />}
                       <div className="min-w-0">
@@ -210,6 +241,16 @@ export const PaymentDocumentsView: React.FC = () => {
                         >
                           {uploadOnly ? <Upload className="w-3 h-3" /> : <FileText className="w-3 h-3" />}
                           {meta ? 'Edit' : uploadOnly ? 'Upload' : 'Fill form'}
+                        </button>
+                      )}
+                      {isTemplate && row.altUpload && (
+                        <button
+                          disabled={busyKey === row.key}
+                          onClick={() => { pendingUpload.current = row; pendingAlt.current = true; fileInput.current?.click(); }}
+                          className={`${act} bg-slate-800 border-slate-700 text-slate-200 disabled:opacity-50`}
+                          title="Attach an existing file instead of generating the form"
+                        >
+                          <Upload className="w-3 h-3" /> {busyKey === row.key ? 'Saving…' : 'Upload instead'}
                         </button>
                       )}
                       {!isTemplate && (

@@ -13,7 +13,7 @@ export default [
     ignores: [
       'node_modules/**', 'dist/**', 'release/**', 'android/**', 'coverage/**', 'public/**',
       '**/.agents/**', '.agent/**', '.claude/**', '.husky/**', 'eslint-plugin-bidocs-pdf/**',
-      'bidocs.worktrees/**', '**/*.ts', '**/*.tsx',
+      'bidocs.worktrees/**', '.worktrees/**', '**/*.ts', '**/*.tsx',
     ],
   },
   js.configs.recommended,
@@ -26,6 +26,6 @@ export default [
   {
     // Playwright page.evaluate callbacks run in the browser
     files: ['scripts/e2e-*.mjs'],
-    languageOptions: { globals: { ...node, window: 'readonly', document: 'readonly', localStorage: 'readonly', sessionStorage: 'readonly', Event: 'readonly' } },
+    languageOptions: { globals: { ...node, window: 'readonly', document: 'readonly', localStorage: 'readonly', sessionStorage: 'readonly', Event: 'readonly', indexedDB: 'readonly', atob: 'readonly', File: 'readonly', createImageBitmap: 'readonly' } },
   },
 ];

@@ -3,6 +3,7 @@ import ReactDOM from 'react-dom/client'
 import App from './App'
 import './index.css'
 import { GlobalErrorBoundary } from './components/common/GlobalErrorBoundary'
+import { purgeDemoDataIfPresent } from './utils/demoCompany'
 
 
 // Automatic Instant Browser Refresh on any Code Revision / Save
@@ -25,13 +26,18 @@ if (hot) {
   });
 }
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
-    <GlobalErrorBoundary>
-      <App />
-    </GlobalErrorBoundary>
-  </React.StrictMode>,
-)
+// A leftover demo company (test data) is removed before anything reads storage, so it can never mix with real data.
+Promise.race([purgeDemoDataIfPresent(), new Promise((resolve) => setTimeout(resolve, 3000))])
+  .catch((e) => console.error('[demo] purge failed:', e))
+  .finally(() => {
+    ReactDOM.createRoot(document.getElementById('root')!).render(
+      <React.StrictMode>
+        <GlobalErrorBoundary>
+          <App />
+        </GlobalErrorBoundary>
+      </React.StrictMode>,
+    )
+  })
 
 // Offline app shell (web/PWA only). Skipped in dev, and inside the Electron/Capacitor shells
 // where assets are already bundled locally (file:// and capacitor:// are not http(s)).

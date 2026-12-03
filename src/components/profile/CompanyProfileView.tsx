@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { prepareUpload } from '../../utils/fileCompression';
 import { useAuth } from '../../context/AuthContext';
 import { 
   Upload, 
@@ -76,12 +77,13 @@ export const CompanyProfileView: React.FC = () => {
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = () => {
-      setLogoUrl(reader.result as string);
-      setUploadError('');
-    };
-    reader.readAsDataURL(file);
+    // Logos keep their transparency (PNG) and are kept small because they live in the company settings.
+    prepareUpload(file, { maxEdge: 1200 })
+      .then((p) => {
+        setLogoUrl(p.dataUrl);
+        setUploadError('');
+      })
+      .catch(() => setUploadError('The image could not be read.'));
   };
 
   const handleRemoveLogo = () => {
@@ -132,7 +134,7 @@ export const CompanyProfileView: React.FC = () => {
         <div>
           <div className="flex items-center gap-2">
             <span 
-              className="w-3.5 h-3.5 rounded-full" 
+              className="w-3.5 h-3.5 shrink-0 rounded-full" 
               style={{ backgroundColor: brandColor }} 
             />
             <h1 className="text-2xl font-bold text-white">Company Profile & System Credentials</h1>
@@ -262,7 +264,7 @@ export const CompanyProfileView: React.FC = () => {
                       : 'border-slate-800 bg-slate-950 text-slate-400 hover:text-white'
                   }`}
                 >
-                  <span className="w-3.5 h-3.5 rounded-full" style={{ backgroundColor: col.hex }} />
+                  <span className="w-3.5 h-3.5 shrink-0 rounded-full" style={{ backgroundColor: col.hex }} />
                   <span>{col.name}</span>
                 </button>
               ))}
@@ -280,12 +282,11 @@ export const CompanyProfileView: React.FC = () => {
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
             <div>
-              <label className="block font-medium text-slate-300 mb-1">PhilGEPS Platinum Reg. No.</label>
+              <label className="block font-medium text-slate-300 mb-1">PhilGEPS / mGEPS Platinum Reg. No.</label>
               <input
                 type="text"
                 value={philgepsPlatinumNo}
                 onChange={(e) => setPhilgepsPlatinumNo(e.target.value)}
-                required
                 placeholder="2026-89102-PLAT"
                 className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-white font-mono focus:outline-none focus:border-blue-500"
               />
@@ -330,7 +331,6 @@ export const CompanyProfileView: React.FC = () => {
               <textarea
                 value={address}
                 onChange={(e) => setAddress(e.target.value)}
-                required
                 rows={2}
                 placeholder="DICT Building, C.P. Garcia Ave., Diliman, Quezon City, Metro Manila"
                 className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-white focus:outline-none focus:border-blue-500"
@@ -365,7 +365,6 @@ export const CompanyProfileView: React.FC = () => {
                 type="text"
                 value={signatoryTitle}
                 onChange={(e) => setSignatoryTitle(e.target.value)}
-                required
                 placeholder="President & Managing Director"
                 className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-white focus:outline-none focus:border-blue-500"
               />
@@ -431,7 +430,7 @@ export const CompanyProfileView: React.FC = () => {
         <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-800">
           <button
             type="submit"
-            className="px-6 py-3 rounded-xl text-xs font-bold text-white shadow-xl transition flex items-center gap-2 hover:opacity-90"
+            className="px-6 py-3 rounded-xl text-xs font-bold text-white shadow-xl transition flex items-center gap-2 hover:opacity-90 cursor-pointer"
             style={{ backgroundColor: brandColor }}
           >
             <Save className="w-4 h-4" />

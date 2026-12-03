@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { prepareUpload } from '../../../utils/fileCompression';
 import { Tenant } from '../../../types';
 import { getOpportunityProjects, OpportunityProjectOption } from '../../../utils/opportunityProjects';
 import { savePdfData, loadPdfData } from '../../../utils/vaultIndexedDB';
@@ -50,7 +51,7 @@ export const WsModalContent: React.FC<WsModalProps> = ({
   const [projectRefNo, setProjectRefNo] = useState<string>(activeProjectRefNo || '');
   const [procuringEntity, setProcuringEntity] = useState<string>(activeProcuringEntity || '');
 
-  // Warranty Security Metadata (RA 9184 Section 62)
+  // Warranty Security Metadata (RA 12009 Section 90 and IRR Section 90.2; RA 9184 Section 62 for legacy contracts)
   const [securityForm, setSecurityForm] = useState<string>('Surety Bond callable upon demand (30% of Contract Price)');
   const [bondNumber, setBondNumber] = useState<string>('G(16)-WB-2026-00492');
   const [issuingSuretyBank, setIssuingSuretyBank] = useState<string>('GSIS / Insurance Commission Accredited Surety');
@@ -146,17 +147,15 @@ export const WsModalContent: React.FC<WsModalProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.onload = async (event) => {
-      const dataUrl = event.target?.result as string;
+    prepareUpload(file).then(async (prepared) => {
+      const dataUrl = prepared.dataUrl;
       setPdfDataUrl(dataUrl);
       setPdfFileName(file.name);
       const tenantId = tenant?.id || 'default';
       const pdfDbKey = `proj_ws_pdf_${tenantId}_${projectScopeKey}`;
       await savePdfData(pdfDbKey, dataUrl);
       handleSaveState(file.name);
-    };
-    reader.readAsDataURL(file);
+    }).catch(() => alert("The file could not be read."));
     e.target.value = '';
   };
 
@@ -181,9 +180,9 @@ export const WsModalContent: React.FC<WsModalProps> = ({
   return (
     <div className="flex flex-col h-full bg-slate-950 text-slate-100 font-sans">
       {/* Top Header */}
-      <div className="flex items-center justify-between px-6 py-3.5 bg-slate-900 border-b border-slate-800 shrink-0">
-        <div className="flex items-center gap-2.5">
-          <div className="p-2 bg-emerald-600/20 text-emerald-400 rounded-lg border border-emerald-500/30">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-6 py-3.5 bg-slate-900 border-b border-slate-800 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="p-2 bg-emerald-600/20 text-emerald-400 rounded-lg border border-emerald-500/30 shrink-0">
             <ShieldCheck className="w-5 h-5" />
           </div>
           <div>
@@ -191,7 +190,7 @@ export const WsModalContent: React.FC<WsModalProps> = ({
               Warranty Security (WS) — Upload Documents Only
             </h2>
             <p className="text-[11px] text-slate-400 font-mono">
-              RA 9184 Section 62 • Surety Bond / Bank Guarantee / Standby LC Attachment
+              RA 12009 Sec. 90(b) and IRR Sec. 90.2 (RA 9184 Sec. 62 for legacy contracts) • Surety Bond / Bank Guarantee / Standby LC Attachment
             </p>
           </div>
         </div>
@@ -285,7 +284,7 @@ export const WsModalContent: React.FC<WsModalProps> = ({
           {/* Metadata Parameters */}
           <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl space-y-3">
             <h3 className="text-xs font-bold text-emerald-400 uppercase tracking-wider flex items-center gap-1.5">
-              <ShieldCheck className="w-3.5 h-3.5" /> Warranty Security Details (Sec. 62 RA 9184)
+              <ShieldCheck className="w-3.5 h-3.5" /> Warranty Security Details (RA 12009 Sec. 90; IRR Sec. 90.2)
             </h3>
 
             <div>
@@ -297,7 +296,8 @@ export const WsModalContent: React.FC<WsModalProps> = ({
               >
                 <option value="Surety Bond callable upon demand (30% of Contract Price)">Surety Bond callable upon demand (30% of Contract Price)</option>
                 <option value="Bank Guarantee confirmed by Universal/Commercial Bank (10%)">Bank Guarantee confirmed by Universal/Commercial Bank (10%)</option>
-                <option value="Irrevocable Standby Letter of Credit (10%)">Irrevocable Standby Letter of Credit (10%)</option>
+                <option value="Cash or Letter of Credit issued by a bank (5%)">Cash or Letter of Credit issued by a bank (5%)</option>
+                <option value="Irrevocable Standby Letter of Credit (10%)">Irrevocable Standby Letter of Credit (10%, earlier setting; the PBD lists 5% for a letter of credit)</option>
                 <option value="Special Bank Guarantee / Retention Money">Special Bank Guarantee / Retention Money</option>
               </select>
             </div>

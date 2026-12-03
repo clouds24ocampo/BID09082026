@@ -60,3 +60,8 @@ ios/App/build/
 coverage/
 
 .worktrees/
+
+# Generated screenshots from e2e runs
+scripts/screenshots/crm/
+
+scripts/screenshots/crm-email/

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
+import { prepareUpload } from '../../../utils/fileCompression';
 import {
   Tenant,
   PhilGEPSOpportunity,
@@ -8,12 +9,8 @@ import {
   getRoleDisplayName,
 } from "../../../types";
 import { useAuth } from "../../../context/AuthContext";
-import { PDFDocument } from "pdf-lib";
 import html2canvas from "html2canvas";
 import {
-  getOpportunityProjects,
-  OpportunityProjectOption,
-  invalidateOpportunityProjectsCache,
   getDocumentApproval,
   saveDocumentApproval,
   DocumentApprovalRecord,
@@ -21,13 +18,87 @@ import {
 import {
   savePdfData,
   loadPdfData,
+  deletePdfData,
 } from "../../../utils/vaultIndexedDB";
 import {
   buildMergedThreeLayerPdfDataUrl,
   ExportDocumentUnit,
 } from "../../../utils/pdfExportEngine";
 import { numberToWords } from "../../../utils/numberToWords";
+import {
+  applyAutoRates,
+  autoRateFields,
+  computeRowPricing,
+  migrateLegacyItems,
+  describeRates,
+  ocmTierFor,
+  resolveRates,
+  shouldShowApprovalWorkflow,
+  summarizePricing,
+  summaryLineText,
+  type PricingOptions,
+} from "../../../utils/powPricing";
+import { POW_LEGEND, legendExample } from "../../../utils/powLegend";
+import { createBlankPowState, isPowDocEmpty } from "../../../utils/powBlankState";
+import { MODE_LABEL, resolveAbc, powFileName, type AbcMode } from "../../../utils/powDocs";
+import {
+  NO_DISCOUNT,
+  allocateDiscount,
+  discountLabel,
+  normalizeDiscount,
+  normalizeExcluded,
+  type DiscountSpec,
+  type ExcludableLine,
+} from "../../../utils/powPricing";
+import {
+  AbcField,
+  DiscountField,
+  LogoField,
+  PrintedLogo,
+  PrintedSignature,
+  RefNoField,
+  SignatureField,
+  TaxesPanel,
+  effectiveLogo,
+} from "./PowDocExtras";
+import {
+  DEFAULT_LABOR_DESCRIPTION,
+  LABOR_PCT_PRESETS,
+  PRESET_LABOR_DESCRIPTIONS,
+  computeLaborLine,
+  laborBaseAmount,
+  normalizeLabor,
+  type PowLabor,
+} from "../../../utils/powLabor";
+import {
+  bytesToDataUrl,
+  canvasToFullPagePdf,
+  collectBreakYs,
+  downloadWordDoc,
+  safeFileStem,
+  triggerDownload,
+} from "../../../utils/powExport";
 import VaultErrorBoundary from "../../common/VaultErrorBoundary";
+import { FolderOpen } from "lucide-react";
+import PowDashboard from "./PowDashboard";
+import PowSimpleDoc from "./PowSimpleDoc";
+import PowWatermarkControl from "./PowWatermarkControl";
+import { buildWatermarkLines, normalizeWatermark, DEFAULT_WATERMARK, type WatermarkSettings, type WatermarkSpec } from "../../../utils/powWatermark";
+import PowAttachments, { MAX_ATTACHMENT_BYTES, normalizeAttachments, type PowAttachment } from "./PowAttachments";
+import {
+  auditPowEvent,
+  generateAutoRefNo,
+  generateTrackingId,
+  createBlankPow,
+  createSimpleDocFromSource,
+  deleteSavedPow,
+  duplicateSavedPow,
+  listSavedPows,
+  softDeleteSavedPow,
+  type PowDocumentMode,
+  type SavedPowSummary,
+} from "../../../utils/powRegistry";
+import { recordDebouncedAudit } from "../../../utils/auditStore";
 import ApprovalGateModal from "../../common/ApprovalGateModal";
 import {
   X,
@@ -40,12 +111,12 @@ import {
   FileSpreadsheet,
   DollarSign,
   Briefcase,
+  Sparkles,
   Layers,
   Calculator,
   Eye,
   FileText,
   ShieldCheck,
-  Sparkles,
   Tag,
   Receipt,
   UserCheck,
@@ -54,39 +125,10 @@ import {
   RotateCcw,
   ChevronDown,
   ArrowRight,
-  FolderPlus,
-  FileUp,
   Lock,
-  Percent,
 } from "lucide-react";
 
-export const DEFAULT_POW_LABOR_DESCRIPTION =
-  "Logistic, Delivery, Labor, Installation, Cable Pulling, Rough-ins, Cloud Service, Mobile Configuration and User Restriction, Commissioning (35% of Materials Cost) - All kinds of taxes included";
-
-export const PRESET_LABOR_DESCRIPTIONS = [
-  {
-    label: "Full Logistics, Labor & Commissioning (35%)",
-    pct: 35,
-    text: "Logistic, Delivery, Labor, Installation, Cable Pulling, Rough-ins, Cloud Service, Mobile Configuration and User Restriction, Commissioning (35% of Materials Cost) - All kinds of taxes included",
-  },
-  {
-    label: "Technical Labor & Cable Pulling (30%)",
-    pct: 30,
-    text: "Technical Labor, Cable Pulling, Termination, Rough-ins, Testing and Commissioning Services (30% of Materials Cost) - All statutory taxes included",
-  },
-  {
-    label: "Civil Works Skilled & Technical Labor (25%)",
-    pct: 25,
-    text: "Skilled & Semi-Skilled Construction Labor, Equipment Handling, Field Operations and Safety Supervision (25% of Materials Cost)",
-  },
-  {
-    label: "Engineering Supervision & Testing (15%)",
-    pct: 15,
-    text: "Professional Engineering Services, Technical Supervision, QA/QC Inspection, and Statutory Commissioning (15% of Materials Cost)",
-  },
-];
-
-export type PowDocumentMode = "POW" | "QUOTATION";
+export type { PowDocumentMode };
 export type TaxType = "VATABLE" | "NON_VAT";
 export type ProjectTaxCategory = "GOODS" | "INFRA";
 
@@ -119,14 +161,16 @@ export function computeStatutoryTaxes(
   taxType: TaxType = "VATABLE",
   projectCategory: ProjectTaxCategory = "GOODS",
   retentionPercent: number = 1,
+  exclude: { retention?: boolean; ewt?: boolean } = {},
 ): TaxCalculationResult {
   const grossAmount = Math.max(0, amount || 0);
   const isVatable = taxType === "VATABLE";
   const isInfra = projectCategory === "INFRA";
-  const ewtRate = isInfra ? 2 : 1; // 1% Goods, 2% Infra
+  const ewtRate = exclude.ewt ? 0 : isInfra ? 2 : 1; // 1% Goods, 2% Infra (0 when the user removed EW.Tax)
   const finalVatRate = isVatable ? 5 : 0;
-  const retentionRate =
-    typeof retentionPercent === "number" && !isNaN(retentionPercent) && retentionPercent >= 0
+  const retentionRate = exclude.retention
+    ? 0
+    : typeof retentionPercent === "number" && !isNaN(retentionPercent) && retentionPercent >= 0
       ? retentionPercent
       : 1;
 
@@ -175,14 +219,20 @@ export interface PowItem {
   quantity: number;
   unit: string;
   materialCost: number;
-  laborCost: number;
-  equipmentCost: number;
+  /** @deprecated Ignored. Direct cost is materials only; old saved values are treated as 0 (see utils/powPricing.ts). */
+  laborCost?: number;
+  /** @deprecated Ignored. Direct cost is materials only; old saved values are treated as 0 (see utils/powPricing.ts). */
+  equipmentCost?: number;
   ocmRate: number; // % Overhead, Contingency, Misc (standard: 8% - 12%)
   taxRate?: number; // % Withholding Tax (standard: 5%)
   profitRate: number; // % EW.TAX (standard: 2% infra, 1% goods)
   vatRate: number; // % Value Added Tax (standard: 5% - 12%)
   retentionRate?: number; // % Statutory Retention (standard: 0% - 5%, RA 9184 & RA 12009)
-  warrantyRate?: number; // % Warranty Mark Up (W.M)
+  warrantyRate?: number; // % W.M mark up on materials (default 10)
+  equipWarrantyRate?: number; // % Warranty (equipment), default 25, of materials
+  mcitRate?: number; // % MCIT per row, default 2 (global ON/OFF switch)
+  deliveryRate?: number; // % Delivery / shipping, default 6, of direct cost
+  ocmAuto?: boolean; // true = OCM follows the ABC tier (12/9/7/6%); false/undefined keeps ocmRate
   directUnitPrice?: number; // Direct quotation unit price override if desired
   unitCost?: number; // Custom modified unit cost override
   customUnitCost?: number; // Custom modified unit cost override
@@ -192,6 +242,18 @@ export interface PowItem {
 export type PowTabType = "matrix" | "summary" | "signatories" | "dr" | "print";
 
 export interface PowModalProps {
+  /** Fixed storage scope for a document from the "My POWs" list (stays put even if the ref no. is edited). */
+  docScope?: string;
+  /** Pure blank document: even a linked project's data is not pre-filled (explicit New). */
+  startBlank?: boolean;
+  /**
+   * "New POW" / "New Quotation": the host opens a brand-new blank document. `replaced` carries the storage
+   * keys of the document being replaced and whether it was empty (so the host can drop an unused blank).
+   */
+  onNewDocument?: (
+    mode: PowDocumentMode,
+    replaced: { storageKey: string; torKey: string; wasEmpty: boolean },
+  ) => void;
   item?: { id: string; code: string; name: string };
   tenant?: Tenant | null;
   activeProjectRefNo?: string;
@@ -205,7 +267,13 @@ export interface PowModalProps {
   contractAmount?: number;
   projectLocation?: string;
   dateTimeSubmitted?: string;
-  initialMode?: PowDocumentMode;
+  initialMode?: "POW" | "QUOTATION";
+  /** Which New buttons the editor offers (the project dialog only offers POW / Quotation). */
+  newModes?: PowDocumentMode[];
+  /** Dashboard download: export once loaded, then report back. */
+  autoExport?: "pdf" | "word";
+  onAutoExportDone?: () => void;
+  onNavigateToDashboard?: () => void;
   initialTab?: PowTabType;
   onSaveAndComplete?: (
     fileDataUrl?: string,
@@ -335,22 +403,7 @@ const UnitCostInput: React.FC<UnitCostInputProps> = ({
  * Example: 2026-01-01-1300-8F2K (Year 2026, Month 01, Day 01, Time 13:00 / 1pm, 4-character alphanumeric)
  * Cannot be edited nor changed.
  */
-export const generateDateTimeTrackingId = (date = new Date()): string => {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  const hours = String(date.getHours()).padStart(2, "0");
-  const minutes = String(date.getMinutes()).padStart(2, "0");
-
-  // Random 4-character uppercase alphanumeric code (A-Z, 0-9)
-  const chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-  let randStr = "";
-  for (let i = 0; i < 4; i++) {
-    randStr += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-
-  return `${year}-${month}-${day}-${hours}${minutes}-${randStr}`;
-};
+export const generateDateTimeTrackingId = (date = new Date()): string => generateTrackingId(date);
 
 export function getPowCompletionMessage(
   docMode: PowDocumentMode,
@@ -376,9 +429,7 @@ const PRESET_ROAD_DRAINAGE: PowItem[] = [
     brandModel: "Standard Site Facility",
     quantity: 5.0,
     unit: "mo.",
-    materialCost: 0,
-    laborCost: 0,
-    equipmentCost: 125000,
+    materialCost: 125000,
     ocmRate: 8,
     taxRate: 5,
     profitRate: 2,
@@ -396,9 +447,7 @@ const PRESET_ROAD_DRAINAGE: PowItem[] = [
     brandModel: 'Tarpaulin on 1/2" Marine Plywood w/ Coco Lumber Frame',
     quantity: 2.0,
     unit: "ea.",
-    materialCost: 12000,
-    laborCost: 4500,
-    equipmentCost: 1500,
+    materialCost: 18000,
     ocmRate: 8,
     taxRate: 5,
     profitRate: 2,
@@ -416,9 +465,7 @@ const PRESET_ROAD_DRAINAGE: PowItem[] = [
     brandModel: "DOLE-OSH Certified Standard Kit",
     quantity: 1.0,
     unit: "l.s.",
-    materialCost: 65000,
-    laborCost: 45000,
-    equipmentCost: 10000,
+    materialCost: 120000,
     ocmRate: 8,
     taxRate: 5,
     profitRate: 2,
@@ -436,9 +483,7 @@ const PRESET_ROAD_DRAINAGE: PowItem[] = [
     brandModel: "Heavy Equipment Clearing",
     quantity: 3200.0,
     unit: "sq.m.",
-    materialCost: 0,
-    laborCost: 48000,
-    equipmentCost: 128000,
+    materialCost: 176000,
     ocmRate: 9,
     taxRate: 5,
     profitRate: 2,
@@ -456,9 +501,7 @@ const PRESET_ROAD_DRAINAGE: PowItem[] = [
     brandModel: "DPWH Item 200 Calibrated Aggregates",
     quantity: 640.0,
     unit: "cu.m.",
-    materialCost: 768000,
-    laborCost: 89600,
-    equipmentCost: 179200,
+    materialCost: 1036800,
     ocmRate: 8,
     taxRate: 5,
     profitRate: 2,
@@ -476,9 +519,7 @@ const PRESET_ROAD_DRAINAGE: PowItem[] = [
     brandModel: "Ready-Mix Concrete (3,500 psi @ 14 days)",
     quantity: 3200.0,
     unit: "sq.m.",
-    materialCost: 3840000,
-    laborCost: 384000,
-    equipmentCost: 512000,
+    materialCost: 4736000,
     ocmRate: 7,
     taxRate: 5,
     profitRate: 2,
@@ -499,9 +540,7 @@ const PRESET_GOODS_QUOTATION: PowItem[] = [
     brandModel: "Dell Latitude 5540 / Lenovo ThinkPad E16 Gen 2",
     quantity: 8,
     unit: "units",
-    materialCost: 520000,
-    laborCost: 15000,
-    equipmentCost: 0,
+    materialCost: 535000,
     ocmRate: 4,
     taxRate: 5,
     profitRate: 1,
@@ -519,9 +558,7 @@ const PRESET_GOODS_QUOTATION: PowItem[] = [
     brandModel: "HP LaserJet Enterprise MFP M528dn",
     quantity: 3,
     unit: "units",
-    materialCost: 165000,
-    laborCost: 8000,
-    equipmentCost: 0,
+    materialCost: 173000,
     ocmRate: 4,
     taxRate: 5,
     profitRate: 1,
@@ -539,9 +576,7 @@ const PRESET_GOODS_QUOTATION: PowItem[] = [
     brandModel: "APC Smart-UPS SMC1500IC",
     quantity: 8,
     unit: "units",
-    materialCost: 120000,
-    laborCost: 5000,
-    equipmentCost: 0,
+    materialCost: 125000,
     ocmRate: 4,
     taxRate: 5,
     profitRate: 1,
@@ -559,9 +594,7 @@ const PRESET_GOODS_QUOTATION: PowItem[] = [
     brandModel: "Turnkey Technical Implementation",
     quantity: 1,
     unit: "l.s.",
-    materialCost: 0,
-    laborCost: 35000,
-    equipmentCost: 5000,
+    materialCost: 40000,
     ocmRate: 4,
     taxRate: 5,
     profitRate: 1,
@@ -573,6 +606,12 @@ const PRESET_GOODS_QUOTATION: PowItem[] = [
 ];
 
 export const POWModalContent: React.FC<PowModalProps> = ({
+  docScope,
+  startBlank = false,
+  onNewDocument,
+  newModes = ["POW", "QUOTATION"],
+  autoExport,
+  onAutoExportDone,
   tenant,
   activeProjectRefNo = "",
   activeProjectTitle = "",
@@ -584,6 +623,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
   projectLocation: propProjectLocation = "",
   initialMode = "POW",
   initialTab,
+  onNavigateToDashboard,
   onSaveAndComplete,
   onClose,
   setActiveTab: setAppActiveTab,
@@ -594,88 +634,69 @@ export const POWModalContent: React.FC<PowModalProps> = ({
     day: "numeric",
   });
 
-  // Mode: Program of Work vs Formal Price Quotation (RFQ)
+  const { currentUser, users: tenantUsers } = useAuth();
+
+  // A new document is 100% blank. Only real data is pre-filled (company, current user as "Prepared by",
+  // and a linked project's own data); an explicit New (startBlank) ignores even the project data.
+  const [blank] = useState(() =>
+    createBlankPowState(initialMode, {
+      project: startBlank
+        ? undefined
+        : {
+            refNo: activeProjectRefNo,
+            title: activeProjectTitle,
+            procuringEntity: activeProcuringEntity,
+            location: propProjectLocation,
+            contractAmount: propContractAmount,
+            contactPerson: procuringEntityContactPerson,
+            headOfProcuringEntity: propHeadOfProcuringEntity,
+            headPosition: propHeadOfProcuringEntityPosition,
+          },
+      company: {
+        name: tenant?.companyName,
+        address: tenant?.address,
+        tin: tenant?.tin,
+        philgeps: tenant?.philgepsPlatinumNo,
+        signatoryName: tenant?.authorizedSignatory?.name,
+        signatoryTitle: tenant?.authorizedSignatory?.title,
+      },
+      preparedBy: currentUser?.fullName,
+    }),
+  );
+
+  // Mode: Program of Work vs Formal Price Quotation (RFQ). Fixed for the life of this document;
+  // "New POW" / "New Quotation" start a separate blank document instead of relabelling this one.
   const [docMode, setDocMode] = useState<PowDocumentMode>(initialMode);
 
-  const [oppProjects, setOppProjects] = useState<OpportunityProjectOption[]>(
-    [],
-  );
-  const [selectedOppId, setSelectedOppId] = useState<string>("");
 
-  // Government Header Fields
-  const [procuringEntity, setProcuringEntity] = useState<string>(
-    activeProjectTitle
-      ? activeProcuringEntity || "DEPARTMENT OF PUBLIC WORKS AND HIGHWAYS"
-      : "DEPARTMENT OF PUBLIC WORKS AND HIGHWAYS",
-  );
-  const [implementingOffice, setImplementingOffice] = useState<string>(
-    "Planning & Design Section / Bids and Awards Committee",
-  );
-  const [projectTitle, setProjectTitle] = useState<string>(
-    activeProjectTitle ||
-      "CONSTRUCTION / REHABILITATION OF PUBLIC INFRASTRUCTURE & SUPPLY",
-  );
-  const [projectRefNo, setProjectRefNo] = useState<string>(
-    activeProjectRefNo || "PRJ-2026-INFRA-001",
-  );
-  const [projectLocation, setProjectLocation] = useState<string>(
-    propProjectLocation || "Metro Manila, Philippines",
-  );
-  const [sourceOfFunds, setSourceOfFunds] = useState<string>(
-    "GAA FY 2026 / Local Development Fund",
-  );
-  const [projectDurationDays, setProjectDurationDays] =
-    useState<string>("150 Calendar Days");
-  const [appropriationAmount, setAppropriationAmount] = useState<number>(
-    propContractAmount ? propContractAmount * 1.05 : 10000000,
-  );
-  const [targetStartDate, setTargetStartDate] = useState<string>(
-    "Upon Issuance of Notice to Proceed (NTP)",
-  );
-  const [targetCompletionDate, setTargetCompletionDate] =
-    useState<string>("150 Days after NTP");
-  const [contractorName, setContractorName] = useState<string>(
-    tenant?.companyName || "",
-  );
-  const [contractorAddress, setContractorAddress] = useState<string>(
-    tenant?.address || "",
-  );
-  const [contractorTin, setContractorTin] = useState<string>(
-    tenant?.tin || "",
-  );
-  const [contractorPhilgeps, setContractorPhilgeps] = useState<string>(
-    tenant?.philgepsPlatinumNo || "",
-  );
+  // Government Header Fields (blank: the inputs show placeholder hints only)
+  const [procuringEntity, setProcuringEntity] = useState<string>(blank.procuringEntity);
+  const [implementingOffice, setImplementingOffice] = useState<string>(blank.implementingOffice);
+  const [projectTitle, setProjectTitle] = useState<string>(blank.projectTitle);
+  const [projectRefNo, setProjectRefNo] = useState<string>(blank.projectRefNo);
+  const [projectLocation, setProjectLocation] = useState<string>(blank.projectLocation);
+  const [sourceOfFunds, setSourceOfFunds] = useState<string>(blank.sourceOfFunds);
+  const [projectDurationDays, setProjectDurationDays] = useState<string>(blank.projectDurationDays);
+  const [appropriationAmount, setAppropriationAmount] = useState<number>(blank.appropriationAmount);
+  const [targetStartDate, setTargetStartDate] = useState<string>(blank.targetStartDate);
+  const [targetCompletionDate, setTargetCompletionDate] = useState<string>(blank.targetCompletionDate);
+  const [contractorName, setContractorName] = useState<string>(blank.contractorName);
+  const [contractorAddress, setContractorAddress] = useState<string>(blank.contractorAddress);
+  const [contractorTin, setContractorTin] = useState<string>(blank.contractorTin);
+  const [contractorPhilgeps, setContractorPhilgeps] = useState<string>(blank.contractorPhilgeps);
 
   // Quotation Specific Fields
-  const [rfqNumber, setRfqNumber] = useState<string>(
-    activeProjectRefNo ? `RFQ-${activeProjectRefNo}` : "",
-  );
   const [canvassDate] = useState<string>(todayStr);
-  const [priceValidity, setPriceValidity] =
-    useState<string>("90 Calendar Days");
-  const [deliveryPeriod, setDeliveryPeriod] = useState<string>(
-    "15 Calendar Days upon receipt of Purchase Order / NTP",
-  );
-  const [paymentTerms, setPaymentTerms] = useState<string>(
-    "Government Net 30 Days upon inspection and final acceptance",
-  );
-  const [warrantyTerms, setWarrantyTerms] = useState<string>(
-    "One (1) Year for Equipment / Parts, 3 Months for Services",
-  );
-  const [canvasserName, setCanvasserName] = useState<string>(
-    procuringEntityContactPerson || "BAC Canvasser / Secretariat",
-  );
+  const [priceValidity, setPriceValidity] = useState<string>(blank.priceValidity);
+  const [deliveryPeriod, setDeliveryPeriod] = useState<string>(blank.deliveryPeriod);
+  const [paymentTerms, setPaymentTerms] = useState<string>(blank.paymentTerms);
+  const [warrantyTerms, setWarrantyTerms] = useState<string>(blank.warrantyTerms);
+  const [canvasserName, setCanvasserName] = useState<string>(blank.canvasserName);
 
   // Unique Document Tracking Identifier: System Auto-Generated, strictly immutable (YYYY-MM-DD-HHmm-XXXX)
   const [trackingNumber, setTrackingNumber] = useState<string>(() =>
     generateDateTimeTrackingId(),
   );
-
-  // Procurement Route: 'BIDDING' (Auto-inputs to Section VI) vs 'DIRECT_PURCHASE' (Auto-generates Delivery Receipt)
-  const [procurementPurpose, setProcurementPurpose] = useState<
-    "BIDDING" | "DIRECT_PURCHASE"
-  >(initialMode === "POW" ? "BIDDING" : "DIRECT_PURCHASE");
 
   // Statutory Tax Regime & Government Deductions (BIR / RA 9184 / RA 12009)
   // VATable (Base = Direct Cost / 1.12) vs Non-VAT (Base = Direct Cost)
@@ -684,46 +705,55 @@ export const POWModalContent: React.FC<PowModalProps> = ({
   const [projectTaxCategory, setProjectTaxCategory] =
     useState<ProjectTaxCategory>(initialMode === "POW" ? "INFRA" : "GOODS");
   // Statutory Retention Money (standard: 0% to 5%, RA 9184 & RA 12009)
-  const [retentionRate, setRetentionRate] = useState<number>(1);
+  const [retentionRate, setRetentionRate] = useState<number>(5);
 
-  const { currentUser } = useAuth();
-
-  // Dedicated Labor Cost & Percentage State (Editable % & Words Descriptions)
-  const [laborPercentage, setLaborPercentage] = useState<number>(35);
-  const [laborWordsDescription, setLaborWordsDescription] = useState<string>(
-    DEFAULT_POW_LABOR_DESCRIPTION,
-  );
-  const [laborCustomWordsAmount, setLaborCustomWordsAmount] = useState<string>("");
-  const [autoSyncLaborWithMaterials, setAutoSyncLaborWithMaterials] = useState<boolean>(true);
+  // Optional sheet-level labor line (opt-in via the toolbar "Add Labor" button). null = no labor anywhere.
+  const [labor, setLabor] = useState<PowLabor | null>(null);
+  const [laborDraft, setLaborDraft] = useState<PowLabor | null>(null);
   const [showLaborModal, setShowLaborModal] = useState<boolean>(false);
+  // Goods vs Infra must be chosen before the matrix is created; every auto rate follows it.
+  const [scopeChosen, setScopeChosen] = useState<boolean>(false);
+  // MCIT 2% on the final total, clickable ON/OFF (new docs default ON, legacy docs load OFF)
+  const [mcitOn, setMcitOn] = useState<boolean>(true);
+  const [mcitRate, setMcitRate] = useState<number>(2);
+  // Output format for the Download buttons
+  const [downloadFormat, setDownloadFormat] = useState<"pdf" | "word" | "both">("both");
+  const [showDownloadMenu, setShowDownloadMenu] = useState<boolean>(false);
+  // Delivery Receipt: optional receiver / inspector (blank => hand-written lines on the printout)
+  const [drReceivedByName, setDrReceivedByName] = useState<string>("");
+  const [drInspectedByName, setDrInspectedByName] = useState<string>("");
+  // Reference no.: auto from the procuring entity + creation time until the user types over it
+  const [refAuto, setRefAuto] = useState<boolean>(!blank.projectRefNo);
+  const [refLetters, setRefLetters] = useState<3 | 6>(3);
+  const [createdAt, setCreatedAt] = useState<number>(() => Date.now());
+  // ABC: follows the document total, or a typed amount (appropriationAmount holds the typed amount)
+  const [abcMode, setAbcMode] = useState<AbcMode>(blank.appropriationAmount > 0 ? "manual" : "pow");
+  // Document discount (before taxes) and the add-on lines the user removed
+  const [discount, setDiscount] = useState<DiscountSpec>(NO_DISCOUNT);
+  const [excludedTaxes, setExcludedTaxes] = useState<ExcludableLine[]>([]);
+  // Company logo (per document override; default = company profile logo) and drawn / uploaded signatures
+  const [logo, setLogo] = useState<string>("");
+  const [useTenantLogo, setUseTenantLogo] = useState<boolean>(true);
+  const [signatures, setSignatures] = useState<Record<string, string>>({});
+  const [loaded, setLoaded] = useState<boolean>(false);
+  const [saveSuccessModal, setSaveSuccessModal] = useState<boolean>(false);
+  const lastSig = useRef<string | null>(null);
+  const autoSaving = useRef<boolean>(false);
 
-  // Approval Workflow State
+  // The approval row / AMO-President check only exists once a second account was created.
+  const showApproval = shouldShowApprovalWorkflow(tenantUsers?.length);
+
+  // Approval Workflow State (fresh: nothing approved, nobody named)
   const [approvalStatus, setApprovalStatus] = useState<
     "DRAFT" | "PENDING_APPROVAL" | "APPROVED"
-  >(() => (isAmoOrPresidentRole(currentUser?.role) ? "APPROVED" : "DRAFT"));
-  const [submittedByUserName, setSubmittedByUserName] = useState<string>("");
-  const [submittedByRole, setSubmittedByRole] = useState<string>("");
-  const [submittedAt, setSubmittedAt] = useState<string>("");
-  const [approvedByUserName, setApprovedByUserName] = useState<string>(() =>
-    isAmoOrPresidentRole(currentUser?.role)
-      ? currentUser?.fullName || "AMO / President"
-      : "",
-  );
-  const [approvedByRole, setApprovedByRole] = useState<string>(() =>
-    isAmoOrPresidentRole(currentUser?.role)
-      ? "AMO / President / Company Owner"
-      : "",
-  );
-  const [approvedAt, setApprovedAt] = useState<string>(() =>
-    isAmoOrPresidentRole(currentUser?.role)
-      ? new Date().toLocaleDateString("en-PH")
-      : "",
-  );
-  const [approvalNotes, setApprovalNotes] = useState<string>(() =>
-    isAmoOrPresidentRole(currentUser?.role)
-      ? "Officially authorized and approved by AMO / President"
-      : "",
-  );
+  >(blank.approvalStatus);
+  const [submittedByUserName, setSubmittedByUserName] = useState<string>(blank.submittedByUserName);
+  const [submittedByRole, setSubmittedByRole] = useState<string>(blank.submittedByRole);
+  const [submittedAt, setSubmittedAt] = useState<string>(blank.submittedAt);
+  const [approvedByUserName, setApprovedByUserName] = useState<string>(blank.approvedByUserName);
+  const [approvedByRole, setApprovedByRole] = useState<string>(blank.approvedByRole);
+  const [approvedAt, setApprovedAt] = useState<string>(blank.approvedAt);
+  const [approvalNotes, setApprovalNotes] = useState<string>(blank.approvalNotes);
   const [showApprovalGateModal, setShowApprovalGateModal] =
     useState<boolean>(false);
   const [deliveryReceiptNo, setDeliveryReceiptNo] = useState<string>(
@@ -732,49 +762,9 @@ export const POWModalContent: React.FC<PowModalProps> = ({
   const [syncNotification, setSyncNotification] = useState<string>("");
   const [isExportingDr, setIsExportingDr] = useState<boolean>(false);
 
-  // Opportunity Finder Bridge & PhilGEPS PDF Ingestion State
-  const [showCreateOpportunityModal, setShowCreateOpportunityModal] =
-    useState<boolean>(false);
-  const [philgepsNoticePdfFile, setPhilgepsNoticePdfFile] =
-    useState<File | null>(null);
-  const [philgepsNoticePdfName, setPhilgepsNoticePdfName] =
-    useState<string>("");
-  const [philgepsNoticePdfDataUrl, setPhilgepsNoticePdfDataUrl] =
-    useState<string>("");
-  const [oppPhilgepsRefNo, setOppPhilgepsRefNo] = useState<string>("11823901");
-  const [oppSolicitationNo, setOppSolicitationNo] = useState<string>(
-    () => `SOL-${generateDateTimeTrackingId()}`,
-  );
-  const [oppTitle, setOppTitle] = useState<string>(
-    activeProjectTitle ||
-      "CONSTRUCTION / REHABILITATION OF PUBLIC INFRASTRUCTURE & SUPPLY",
-  );
-  const [oppProcuringEntity, setOppProcuringEntity] = useState<string>(
-    activeProcuringEntity || "DEPARTMENT OF PUBLIC WORKS AND HIGHWAYS",
-  );
-  const [oppLocation, setOppLocation] = useState<string>(
-    propProjectLocation || "Metro Manila, Philippines",
-  );
-  const [oppAbc, setOppAbc] = useState<number>(
-    propContractAmount ? propContractAmount * 1.05 : 10000000,
-  );
-  const [oppProcurementType, setOppProcurementType] = useState<ProcurementType>(
-    initialMode === "POW" ? "Infrastructure" : "Goods & Supply",
-  );
-  const [oppDeadline, setOppDeadline] = useState<string>(() => {
-    const d = new Date();
-    d.setDate(d.getDate() + 21);
-    d.setHours(9, 0, 0, 0);
-    return d.toISOString().slice(0, 16);
-  });
-  const [isCreatingOpp, setIsCreatingOpp] = useState<boolean>(false);
-  const [createdOppResult, setCreatedOppResult] =
-    useState<PhilGEPSOpportunity | null>(null);
-
-  const philgepsInputRef = useRef<HTMLInputElement>(null);
-
   // Items
-  const [items, setItems] = useState<PowItem[]>(PRESET_ROAD_DRAINAGE);
+  // No sample rows: presets are only applied when the user clicks a Quick Preset button.
+  const [items, setItems] = useState<PowItem[]>(blank.items as PowItem[]);
   const [expandedCostId, setExpandedCostId] = useState<string | null>(null);
 
   // Active View Tab: 'matrix' | 'summary' | 'signatories' | 'tor' | 'dr' | 'print'
@@ -788,67 +778,46 @@ export const POWModalContent: React.FC<PowModalProps> = ({
     }
   }, [initialTab]);
 
+  useEffect(() => {
+    try {
+      const f = localStorage.getItem("bidocs_pow_download_format");
+      if (f === "pdf" || f === "word" || f === "both") setDownloadFormat(f);
+    } catch {
+      /* preference only */
+    }
+  }, []);
+
   // Terms of Reference (TOR) Upload & PDF Storage
   const [torPdfDataUrl, setTorPdfDataUrl] = useState<string>("");
   const [torPdfFileName, setTorPdfFileName] = useState<string>("");
   const [torPdfFileSize, setTorPdfFileSize] = useState<string>("");
   const [torPdfUploadDate, setTorPdfUploadDate] = useState<string>("");
   const appendTorToPdf = true;
+  const [attachments, setAttachments] = useState<PowAttachment[]>([]);
+  const [attachBusy, setAttachBusy] = useState<boolean>(false);
+  const [watermark, setWatermark] = useState<WatermarkSettings>(DEFAULT_WATERMARK);
   const [showTorPreviewModal, setShowTorPreviewModal] =
     useState<boolean>(false);
 
-  // Signatories (POW Standard 4-Tier Hierarchy)
-  const [preparedByName, setPreparedByName] = useState<string>(
-    "Engr. Mark Angelo D. Santos",
-  );
-  const [preparedByTitle, setPreparedByTitle] = useState<string>(
-    "Project Engineer / Cost Estimator",
-  );
-  const [preparedByPrc, setPreparedByPrc] = useState<string>(
-    "PRC Reg. No. 0149822 | PTR No. 8921044",
-  );
-
-  const [checkedByName, setCheckedByName] = useState<string>(
-    "Engr. Carmela R. Bautista",
-  );
-  const [checkedByTitle, setCheckedByTitle] = useState<string>(
-    "Chief, Planning & Design Section",
-  );
-  const [checkedByOffice, setCheckedByOffice] = useState<string>(
-    "Planning & Design Section",
-  );
-
-  const [recommendingApprovalName, setRecommendingApprovalName] =
-    useState<string>("Engr. Roberto M. Gomez");
-  const [recommendingApprovalTitle, setRecommendingApprovalTitle] =
-    useState<string>("BAC Chairperson / Assistant District Engineer");
-  const [recommendingApprovalOffice, setRecommendingApprovalOffice] =
-    useState<string>("Bids and Awards Committee");
-
-  const [approvedByName, setApprovedByName] = useState<string>(
-    propHeadOfProcuringEntity || "Hon. Juanito C. Dela Cruz",
-  );
-  const [approvedByTitle, setApprovedByTitle] = useState<string>(
-    propHeadOfProcuringEntityPosition || "Head of Procuring Entity (HOPE)",
-  );
-  const [approvedByOffice, setApprovedByOffice] = useState<string>(
-    "Head of the Procuring Entity",
-  );
+  // Signatories (POW Standard 4-Tier Hierarchy): empty, except the current user as "Prepared by"
+  const [preparedByName, setPreparedByName] = useState<string>(blank.preparedByName);
+  const [preparedByTitle, setPreparedByTitle] = useState<string>(blank.preparedByTitle);
+  const [preparedByPrc, setPreparedByPrc] = useState<string>(blank.preparedByPrc);
+  const [checkedByName, setCheckedByName] = useState<string>(blank.checkedByName);
+  const [checkedByTitle, setCheckedByTitle] = useState<string>(blank.checkedByTitle);
+  const [checkedByOffice, setCheckedByOffice] = useState<string>(blank.checkedByOffice);
+  const [recommendingApprovalName, setRecommendingApprovalName] = useState<string>(blank.recommendingApprovalName);
+  const [recommendingApprovalTitle, setRecommendingApprovalTitle] = useState<string>(blank.recommendingApprovalTitle);
+  const [recommendingApprovalOffice, setRecommendingApprovalOffice] = useState<string>(blank.recommendingApprovalOffice);
+  const [approvedByName, setApprovedByName] = useState<string>(blank.approvedByName);
+  const [approvedByTitle, setApprovedByTitle] = useState<string>(blank.approvedByTitle);
+  const [approvedByOffice, setApprovedByOffice] = useState<string>(blank.approvedByOffice);
 
   // Signatories (Quotation Standard)
-  const [canvasserTitle, setCanvasserTitle] = useState<string>(
-    "BAC Secretariat / Official Canvasser",
-  );
-  const [canvasserOffice, setCanvasserOffice] = useState<string>(
-    procuringEntity || "Procuring Entity",
-  );
-  const [signatoryName, setSignatoryName] = useState<string>(
-    tenant?.authorizedSignatory?.name || "",
-  );
-  const [signatoryTitle, setSignatoryTitle] = useState<string>(
-    tenant?.authorizedSignatory?.title ||
-      "President & Authorized Managing Officer",
-  );
+  const [canvasserTitle, setCanvasserTitle] = useState<string>(blank.canvasserTitle);
+  const [canvasserOffice, setCanvasserOffice] = useState<string>(blank.canvasserOffice);
+  const [signatoryName, setSignatoryName] = useState<string>(blank.signatoryName);
+  const [signatoryTitle, setSignatoryTitle] = useState<string>(blank.signatoryTitle);
 
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [isSaving, setIsSaving] = useState<boolean>(false);
@@ -856,154 +825,174 @@ export const POWModalContent: React.FC<PowModalProps> = ({
     "landscape" | "portrait"
   >("landscape");
 
-  const projectScopeKey = (
-    projectRefNo ||
-    selectedOppId ||
-    activeProjectRefNo ||
-    "default"
-  ).replace(/[^a-zA-Z0-9]/g, "_");
+  // Storage scope is fixed when the document opens: editing the reference no. never moves the document.
+  const [projectScopeKey] = useState<string>(() =>
+    (docScope || activeProjectRefNo || "default").replace(/[^a-zA-Z0-9]/g, "_"),
+  );
 
-  // Mathematical Calculations
-  const calculatedRows = useMemo(() => {
-    const isVatable = taxType === "VATABLE";
-    return items.map((it) => {
-      const rawDirectCost =
-        (it.materialCost || 0) + (it.laborCost || 0) + (it.equipmentCost || 0);
-      const ocmRate = it.ocmRate ?? (docMode === "POW" ? 8 : 4);
-      const taxRate = it.taxRate !== undefined ? it.taxRate : 5; // 5% Withholding Tax standard
-      const defaultProfit = projectTaxCategory === "INFRA" ? 2 : 1;
-      const profitRate =
-        it.profitRate !== undefined ? it.profitRate : defaultProfit;
-      const effectiveVatRate = isVatable ? (it.vatRate ?? 5) : 0;
-      const rowRetentionRate =
-        it.retentionRate !== undefined ? it.retentionRate : 0;
-      const rowWarrantyRate =
-        it.warrantyRate !== undefined ? it.warrantyRate : 0;
+  // Mathematical Calculations (pure math lives in utils/powPricing.ts; money rounded to centavos per line)
+  const pricingOpts: PricingOptions = useMemo(
+    () => ({ vatable: taxType === "VATABLE", mcitOn, excluded: excludedTaxes }),
+    [taxType, mcitOn, excludedTaxes],
+  );
+  const taxExclusions = useMemo(
+    () => ({ retention: excludedTaxes.includes("retention"), ewt: excludedTaxes.includes("ewTax") }),
+    [excludedTaxes],
+  );
 
-      // User modified unit cost override
-      const numCustom =
-        typeof it.customUnitCost === "number" && !isNaN(it.customUnitCost)
-          ? it.customUnitCost
-          : typeof it.unitCost === "number" && !isNaN(it.unitCost)
-          ? it.unitCost
-          : undefined;
-      const isCustomUnitCost =
-        numCustom !== undefined && numCustom > 0;
+  // Document discount comes off the materials BEFORE any tax / add-on; rows with a typed unit price keep their price.
+  const discountAlloc = useMemo(
+    () =>
+      allocateDiscount(
+        items.map((it) => it.materialCost || 0),
+        discount,
+        items.map(
+          (it) =>
+            (typeof it.customUnitCost === "number" && !isNaN(it.customUnitCost) && it.customUnitCost > 0) ||
+            (typeof it.unitCost === "number" && !isNaN(it.unitCost) && it.unitCost > 0),
+        ),
+      ),
+    [items, discount],
+  );
+  const itemsGrossMaterial = useMemo(
+    () => Math.round(items.reduce((a, it) => a + (it.materialCost || 0), 0) * 100) / 100,
+    [items],
+  );
+  const itemsMaterialTotal = useMemo(
+    () => Math.round(discountAlloc.net.reduce((a, b) => a + b, 0) * 100) / 100,
+    [discountAlloc],
+  );
+  // OCM tier basis: total direct cost of the whole program = materials (+ labor when added)
+  const ocmBasis = itemsMaterialTotal + laborBaseAmount(labor, itemsMaterialTotal);
+  const ocmTier = ocmTierFor(ocmBasis);
 
-      // VAT should be /1.12 from direct cost: (directCost / 1.12) * (effectiveVatRate / 100)
-      const vatMultiplierOnDirect = (effectiveVatRate / 100) / 1.12;
-      const markupMultiplier =
-        1 +
-        (ocmRate / 100) +
-        (taxRate / 100) +
-        (profitRate / 100) +
-        vatMultiplierOnDirect +
-        (rowRetentionRate / 100) +
-        (rowWarrantyRate / 100);
-
-      let directCost = rawDirectCost;
-      let totalCost = 0;
-      let unitCost = 0;
-
-      if (isCustomUnitCost && numCustom !== undefined) {
-        unitCost = numCustom;
-        totalCost = unitCost * (it.quantity || 1);
-        directCost =
-          markupMultiplier > 0 ? totalCost / markupMultiplier : totalCost;
-      } else {
-        const ocmCost = directCost * (ocmRate / 100);
-        const taxCost = directCost * (taxRate / 100);
-        const profitCost = directCost * (profitRate / 100);
-        const vatCost = (directCost / 1.12) * (effectiveVatRate / 100);
-        const retentionCost = directCost * (rowRetentionRate / 100);
-        const warrantyCost = directCost * (rowWarrantyRate / 100);
-        const indirectCost =
-          ocmCost + taxCost + profitCost + vatCost + retentionCost + warrantyCost;
-        totalCost = directCost + indirectCost;
-        unitCost = it.quantity > 0 ? totalCost / it.quantity : totalCost;
-      }
-
-      const ocmCost = directCost * (ocmRate / 100);
-      const taxCost = directCost * (taxRate / 100);
-      const profitCost = directCost * (profitRate / 100);
-      const vatCost = (directCost / 1.12) * (effectiveVatRate / 100);
-      const retentionCost = directCost * (rowRetentionRate / 100);
-      const warrantyCost = directCost * (rowWarrantyRate / 100);
-      const indirectCost =
-        ocmCost + taxCost + profitCost + vatCost + retentionCost + warrantyCost;
-
-      // Item Statutory Tax Calculation
-      const itemTax = computeStatutoryTaxes(
-        directCost,
-        taxType,
+  // Optional labor priced as one extra line (see utils/powLabor.ts); null when no labor was added
+  const laborLine = useMemo(
+    () =>
+      computeLaborLine(
+        labor,
+        itemsMaterialTotal,
         projectTaxCategory,
-        retentionRate,
+        ocmTier.rate,
+        mcitRate,
+        pricingOpts,
+      ),
+    [labor, itemsMaterialTotal, projectTaxCategory, ocmTier.rate, mcitRate, pricingOpts],
+  );
+
+  const calculatedRows = useMemo(() => {
+    return items.map((it, idx) => {
+      const netMaterial = discountAlloc.net[idx] ?? it.materialCost;
+      const baseRates = resolveRates(it, projectTaxCategory, ocmTier.rate, mcitRate);
+      // a removed line shows 0% everywhere (matrix, print, legend)
+      const off = (k: ExcludableLine) => excludedTaxes.includes(k);
+      const rates = {
+        ...baseRates,
+        ocmRate: off("ocm") ? 0 : baseRates.ocmRate,
+        wTaxRate: off("wTax") ? 0 : baseRates.wTaxRate,
+        ewTaxRate: off("ewTax") ? 0 : baseRates.ewTaxRate,
+        retentionRate: off("retention") ? 0 : baseRates.retentionRate,
+        markupRate: off("markup") ? 0 : baseRates.markupRate,
+        equipWarrantyRate: off("warranty") ? 0 : baseRates.equipWarrantyRate,
+        deliveryRate: off("delivery") ? 0 : baseRates.deliveryRate,
+      };
+      const res = computeRowPricing(
+        {
+          materialCost: netMaterial,
+          quantity: it.quantity,
+          rates,
+          customUnitCost:
+            typeof it.customUnitCost === "number" && !isNaN(it.customUnitCost)
+              ? it.customUnitCost
+              : typeof it.unitCost === "number" && !isNaN(it.unitCost)
+                ? it.unitCost
+                : undefined,
+        },
+        pricingOpts,
       );
-      const materialTax = computeStatutoryTaxes(
-        it.materialCost || 0,
-        taxType,
-        "GOODS",
-        retentionRate,
-      );
-      const laborTax = computeStatutoryTaxes(
-        it.laborCost || 0,
-        taxType,
-        projectTaxCategory === "INFRA" ? "INFRA" : "GOODS",
-        retentionRate,
-      );
+      const isCustomUnitCost =
+        (typeof it.customUnitCost === "number" && it.customUnitCost > 0) ||
+        (typeof it.unitCost === "number" && it.unitCost > 0);
+
+      // Item Statutory Tax Calculation (deduction schedule)
+      const itemTax = computeStatutoryTaxes(res.directCost, taxType, projectTaxCategory, retentionRate, taxExclusions);
+      const materialTax = computeStatutoryTaxes(netMaterial || 0, taxType, "GOODS", retentionRate, taxExclusions);
 
       return {
         ...it,
-        taxRate,
-        profitRate,
-        retentionRate: rowRetentionRate,
-        warrantyRate: rowWarrantyRate,
-        directCost,
-        ocmCost,
-        taxCost,
-        profitCost,
-        vatCost,
-        retentionCost,
-        warrantyCost,
-        indirectCost,
-        totalCost,
-        unitCost,
+        netMaterial,
+        // resolved (effective) rates, used by the matrix inputs and the printed sheet
+        ocmRate: rates.ocmRate,
+        ocmAuto: rates.ocmAuto,
+        taxRate: rates.wTaxRate,
+        profitRate: rates.ewTaxRate,
+        vatRate: rates.vatRate,
+        vatRateApplied: pricingOpts.vatable ? rates.vatRate : 0,
+        retentionRate: rates.retentionRate,
+        warrantyRate: rates.markupRate,
+        equipWarrantyRate: rates.equipWarrantyRate,
+        deliveryRate: rates.deliveryRate,
+        mcitRate: rates.mcitRate,
+        rates,
+        pricing: res,
+        directCost: res.directCost,
+        ocmCost: res.ocmCost,
+        taxCost: res.wTaxCost,
+        profitCost: res.ewTaxCost,
+        vatCost: res.vatCost,
+        retentionCost: res.retentionCost,
+        warrantyCost: res.markupCost,
+        equipWarrantyCost: res.equipWarrantyCost,
+        deliveryCost: res.deliveryCost,
+        mcitCost: res.mcitCost,
+        indirectCost: res.indirectCost,
+        totalCost: res.totalCost,
+        unitCost: res.unitCost,
         isCustomUnitCost,
         itemTax,
         materialTax,
-        laborTax,
       };
     });
-  }, [items, taxType, projectTaxCategory, retentionRate, docMode]);
+  }, [items, discountAlloc, excludedTaxes, taxType, projectTaxCategory, retentionRate, taxExclusions, ocmTier.rate, pricingOpts, mcitRate]);
 
   const totals = useMemo(() => {
-    let totalMaterial = 0;
-    let totalLabor = 0;
-    let totalEquipment = 0;
-    let totalDirect = 0;
-    let totalOcm = 0;
-    let totalTax = 0;
-    let totalProfit = 0;
-    let totalVat = 0;
-    let totalRetention = 0;
-    let totalWarranty = 0;
-    let totalIndirect = 0;
-    let grandTotal = 0;
-
-    for (const r of calculatedRows) {
-      totalMaterial += r.materialCost || 0;
-      totalLabor += r.laborCost || 0;
-      totalEquipment += r.equipmentCost || 0;
-      totalDirect += r.directCost;
-      totalOcm += r.ocmCost;
-      totalTax += r.taxCost;
-      totalProfit += r.profitCost;
-      totalVat += r.vatCost;
-      totalRetention += r.retentionCost;
-      totalWarranty += r.warrantyCost;
-      totalIndirect += r.indirectCost;
-      grandTotal += r.totalCost;
-    }
+    const summary = summarizePricing(
+      [
+        ...calculatedRows.map((r) => ({
+          materialCost: r.netMaterial,
+          rates: r.rates,
+          result: r.pricing,
+        })),
+        ...(laborLine
+          ? [
+              {
+                materialCost: laborLine.base,
+                labor: { pctText: laborLine.pctText },
+                rates: laborLine.rates,
+                result: laborLine.result,
+              },
+            ]
+          : []),
+      ],
+      pricingOpts,
+      discountAlloc.discount > 0
+        ? { gross: itemsGrossMaterial, amount: discountAlloc.discount, label: discountLabel(discount) }
+        : undefined,
+    );
+    const totalMaterial = summary.totalMaterial;
+    const totalLabor = summary.totalLabor;
+    // Delivered goods only (the Delivery Receipt lists item rows, not labor)
+    const goodsTotal =
+      Math.round((summary.grandTotal - (laborLine?.result.totalCost ?? 0)) * 100) / 100;
+    const totalDirect = summary.totalDirect;
+    const totalOcm = summary.totalOcm;
+    const totalTax = summary.totalWTax;
+    const totalProfit = summary.totalEwTax;
+    const totalVat = summary.totalVat;
+    const totalRetention = summary.totalRetention;
+    const totalWarranty = summary.totalMarkup;
+    const grandTotal = summary.grandTotal;
+    const totalIndirect = Math.round((grandTotal - totalDirect) * 100) / 100;
 
     // Comprehensive Statutory Tax & Retention Schedule (Direct Cost)
     const directCostTax = computeStatutoryTaxes(
@@ -1011,6 +1000,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
       taxType,
       projectTaxCategory,
       retentionRate,
+      taxExclusions,
     );
 
     // Comprehensive Materials Specific Tax Schedule (Goods: 1% EWT, 5% VAT, Retention)
@@ -1019,14 +1009,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
       taxType,
       "GOODS",
       retentionRate,
-    );
-
-    // Comprehensive Labor Cost Specific Tax Schedule (Services derived from Materials)
-    const laborTax = computeStatutoryTaxes(
-      totalLabor,
-      taxType,
-      projectTaxCategory === "INFRA" ? "INFRA" : "GOODS",
-      retentionRate,
+      taxExclusions,
     );
 
     const rowsWithWeight = calculatedRows.map((r) => ({
@@ -1035,9 +1018,11 @@ export const POWModalContent: React.FC<PowModalProps> = ({
     }));
 
     return {
+      summary,
       totalMaterial,
       totalLabor,
-      totalEquipment,
+      goodsTotal,
+      laborLine,
       totalDirect,
       totalOcm,
       totalTax,
@@ -1045,6 +1030,9 @@ export const POWModalContent: React.FC<PowModalProps> = ({
       totalVat,
       totalRetention,
       totalWarranty,
+      totalEquipWarranty: summary.totalEquipWarranty,
+      totalDelivery: summary.totalDelivery,
+      totalMcit: summary.totalMcit,
       totalIndirect,
       grandTotal,
       rowsWithWeight,
@@ -1058,8 +1046,6 @@ export const POWModalContent: React.FC<PowModalProps> = ({
       netMaterialsPayable: materialsTax.netPayable,
       // Direct Cost Tax & Retention
       directCostTax,
-      // Labor Cost Tax & Retention
-      laborTax,
       // Convenience aliases
       isVatable: directCostTax.isVatable,
       isInfra: directCostTax.isInfra,
@@ -1072,22 +1058,24 @@ export const POWModalContent: React.FC<PowModalProps> = ({
       directCostRetention: directCostTax.retentionAmount,
       directCostTotalDeductions: directCostTax.totalDeductions,
       directCostNetPayable: directCostTax.netPayable,
-      // Labor Breakdown aliases
-      laborNetBase: laborTax.netBase,
-      laborFinalVat5: laborTax.finalVat5,
-      laborEwt: laborTax.ewtAmount,
-      laborRetention: laborTax.retentionAmount,
-      laborTotalDeductions: laborTax.totalDeductions,
-      netLaborPayable: laborTax.netPayable,
     };
-  }, [calculatedRows, taxType, projectTaxCategory, retentionRate]);
+  }, [calculatedRows, laborLine, taxType, projectTaxCategory, retentionRate, taxExclusions, pricingOpts, discountAlloc, itemsGrossMaterial, discount]);
+
+  const printLogo = effectiveLogo(logo, useTenantLogo, tenant?.logoUrl);
+  const setSignature = (k: string, v?: string) =>
+    setSignatures((cur) => {
+      const n = { ...cur };
+      if (v) n[k] = v;
+      else delete n[k];
+      return n;
+    });
+
+  // The ABC that is stored and printed: the document total (auto) or the typed amount
+  const abcValue = resolveAbc(abcMode, appropriationAmount, totals.grandTotal);
 
   // Load from Storage
   useEffect(() => {
     const tenantId = tenant?.id || "default";
-    const list = getOpportunityProjects(tenantId);
-    setOppProjects(list);
-
     if (tenant?.companyName) setContractorName(tenant.companyName);
     if (tenant?.address) setContractorAddress(tenant.address);
     if (tenant?.tin) setContractorTin(tenant.tin);
@@ -1098,45 +1086,68 @@ export const POWModalContent: React.FC<PowModalProps> = ({
     if (tenant?.authorizedSignatory?.title)
       setSignatoryTitle(tenant.authorizedSignatory.title);
 
-    let loadedOppId: string | undefined = undefined;
     const storageKey = `bidocs_pow_${tenantId}_${projectScopeKey}`;
     try {
       const saved = localStorage.getItem(storageKey);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (parsed.selectedOppId !== undefined) {
-          loadedOppId = parsed.selectedOppId;
-          setSelectedOppId(parsed.selectedOppId);
-        }
         if (parsed.docMode) setDocMode(parsed.docMode);
-        if (parsed.procuringEntity) setProcuringEntity(parsed.procuringEntity);
-        if (parsed.implementingOffice)
+        if (parsed.procuringEntity !== undefined) setProcuringEntity(parsed.procuringEntity);
+        if (parsed.implementingOffice !== undefined)
           setImplementingOffice(parsed.implementingOffice);
-        if (parsed.projectTitle) setProjectTitle(parsed.projectTitle);
-        if (parsed.projectRefNo) setProjectRefNo(parsed.projectRefNo);
-        if (parsed.projectLocation) setProjectLocation(parsed.projectLocation);
-        if (parsed.sourceOfFunds) setSourceOfFunds(parsed.sourceOfFunds);
-        if (parsed.projectDurationDays)
+        if (parsed.projectTitle !== undefined) setProjectTitle(parsed.projectTitle);
+        if (parsed.projectRefNo !== undefined || parsed.rfqNumber) setProjectRefNo(parsed.projectRefNo || parsed.rfqNumber || "");
+        if (parsed.projectLocation !== undefined) setProjectLocation(parsed.projectLocation);
+        if (parsed.sourceOfFunds !== undefined) setSourceOfFunds(parsed.sourceOfFunds);
+        if (parsed.projectDurationDays !== undefined)
           setProjectDurationDays(parsed.projectDurationDays);
-        if (parsed.appropriationAmount)
-          setAppropriationAmount(parsed.appropriationAmount);
-        if (parsed.targetStartDate) setTargetStartDate(parsed.targetStartDate);
-        if (parsed.targetCompletionDate)
-          setTargetCompletionDate(parsed.targetCompletionDate);
-        if (parsed.contractorName) setContractorName(parsed.contractorName);
-        if (parsed.rfqNumber) setRfqNumber(parsed.rfqNumber);
-        if (parsed.priceValidity) setPriceValidity(parsed.priceValidity);
-        if (parsed.deliveryPeriod) setDeliveryPeriod(parsed.deliveryPeriod);
-        if (parsed.paymentTerms) setPaymentTerms(parsed.paymentTerms);
-        if (parsed.warrantyTerms) setWarrantyTerms(parsed.warrantyTerms);
-        if (parsed.canvasserName) setCanvasserName(parsed.canvasserName);
-        if (
-          parsed.items &&
-          Array.isArray(parsed.items) &&
-          parsed.items.length > 0
-        ) {
-          setItems(parsed.items);
+        {
+          const manualAmt = Number(parsed.abcManual ?? parsed.appropriationAmount) || 0;
+          setAppropriationAmount(manualAmt);
+          setAbcMode(parsed.abcMode === "manual" || (parsed.abcMode === undefined && manualAmt > 0) ? "manual" : "pow");
         }
+        setRefAuto(parsed.refAuto === true);
+        setRefLetters(parsed.refLetters === 6 ? 6 : 3);
+        if (Number(parsed.createdAt) > 0) setCreatedAt(Number(parsed.createdAt));
+        setDiscount(normalizeDiscount(parsed.discount));
+        setExcludedTaxes(normalizeExcluded(parsed.excludedTaxes));
+        setLogo(typeof parsed.logo === "string" && parsed.logo.startsWith("data:image/") ? parsed.logo : "");
+        setUseTenantLogo(parsed.useTenantLogo === undefined ? true : Boolean(parsed.useTenantLogo));
+        if (parsed.signatures && typeof parsed.signatures === "object") {
+          const sg: Record<string, string> = {};
+          for (const [k, v] of Object.entries(parsed.signatures)) {
+            if (typeof v === "string" && v.startsWith("data:image/")) sg[k] = v;
+          }
+          setSignatures(sg);
+        }
+        if (parsed.targetStartDate !== undefined) setTargetStartDate(parsed.targetStartDate);
+        if (parsed.targetCompletionDate !== undefined)
+          setTargetCompletionDate(parsed.targetCompletionDate);
+        if (parsed.contractorName !== undefined) setContractorName(parsed.contractorName);
+        if (parsed.priceValidity !== undefined) setPriceValidity(parsed.priceValidity);
+        if (parsed.deliveryPeriod !== undefined) setDeliveryPeriod(parsed.deliveryPeriod);
+        if (parsed.paymentTerms !== undefined) setPaymentTerms(parsed.paymentTerms);
+        if (parsed.warrantyTerms !== undefined) setWarrantyTerms(parsed.warrantyTerms);
+        if (parsed.canvasserName !== undefined) setCanvasserName(parsed.canvasserName);
+        if (Array.isArray(parsed.items)) {
+          // Docs saved before the pricing rework (no ratesVersion) keep their numbers: new columns = 0.
+          setItems(
+            parsed.items.length > 0 && !parsed.ratesVersion
+              ? migrateLegacyItems(parsed.items)
+              : parsed.items,
+          );
+        }
+        // A saved doc already has its matrix, so the Goods/Infra question is settled.
+        setScopeChosen(parsed.scopeChosen !== undefined ? Boolean(parsed.scopeChosen) : false);
+        // labor is optional: old docs have none
+        setLabor(normalizeLabor(parsed.labor));
+        setMcitOn(parsed.ratesVersion ? parsed.mcitOn !== false : false);
+        if (typeof parsed.mcitRate === "number") setMcitRate(parsed.mcitRate);
+        if (typeof parsed.drReceivedByName === "string")
+          setDrReceivedByName(parsed.drReceivedByName);
+        if (typeof parsed.drInspectedByName === "string")
+          setDrInspectedByName(parsed.drInspectedByName);
+        setAttachments(normalizeAttachments(parsed.attachments));
         if (parsed.torPdfFileName) setTorPdfFileName(parsed.torPdfFileName);
         if (parsed.torPdfFileSize) setTorPdfFileSize(parsed.torPdfFileSize);
         if (parsed.torPdfUploadDate)
@@ -1194,17 +1205,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
             }
           }
         }
-        if (parsed.laborPercentage !== undefined)
-          setLaborPercentage(Number(parsed.laborPercentage) || 35);
-        if (parsed.laborWordsDescription)
-          setLaborWordsDescription(parsed.laborWordsDescription);
-        if (parsed.laborCustomWordsAmount)
-          setLaborCustomWordsAmount(parsed.laborCustomWordsAmount);
-        if (parsed.autoSyncLaborWithMaterials !== undefined)
-          setAutoSyncLaborWithMaterials(Boolean(parsed.autoSyncLaborWithMaterials));
 
-        if (parsed.procurementPurpose)
-          setProcurementPurpose(parsed.procurementPurpose);
         if (isAmoOrPresidentRole(currentUser?.role)) {
           setApprovalStatus("APPROVED");
         } else if (parsed.approvalStatus) {
@@ -1252,6 +1253,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
     } catch (e) {
       console.error("[POW] Storage load error:", e);
     }
+    setLoaded(true);
 
     // Load TOR PDF from IndexedDB
     const torDbKey = `proj_pow_tor_pdf_${tenantId}_${projectScopeKey}`;
@@ -1261,27 +1263,6 @@ export const POWModalContent: React.FC<PowModalProps> = ({
       })
       .catch(console.error);
 
-    // Link Opportunity ONLY if an explicit activeProjectRefNo is provided from project context,
-    // and no existing selection or explicit unlinked state was loaded
-    if (
-      list.length > 0 &&
-      loadedOppId === undefined &&
-      !selectedOppId &&
-      activeProjectRefNo
-    ) {
-      const match = list.find((p) => p.refNo === activeProjectRefNo);
-      if (match) {
-        setSelectedOppId(match.id);
-        setProjectTitle(match.title);
-        setProjectRefNo(match.refNo);
-        setRfqNumber(`RFQ-${match.refNo}`);
-        setProcuringEntity(match.procuringEntity);
-        const amt = Number(
-          (match as any).abc || (match as any).contractAmount || 0,
-        );
-        if (amt > 0) setAppropriationAmount(amt * 1.05);
-      }
-    }
   }, [tenant, activeProjectRefNo, projectScopeKey]);
 
   const handleSaveState = (
@@ -1309,7 +1290,6 @@ export const POWModalContent: React.FC<PowModalProps> = ({
     },
     customTracking?: {
       trackingNumber?: string;
-      procurementPurpose?: "BIDDING" | "DIRECT_PURCHASE";
       approvalStatus?: "DRAFT" | "PENDING_APPROVAL" | "APPROVED";
       submittedByUserName?: string;
       submittedByRole?: string;
@@ -1319,40 +1299,25 @@ export const POWModalContent: React.FC<PowModalProps> = ({
       approvedAt?: string;
       approvalNotes?: string;
       deliveryReceiptNo?: string;
-      selectedOppId?: string;
     },
     customTax?: {
       taxType?: TaxType;
       projectTaxCategory?: ProjectTaxCategory;
       retentionRate?: number;
     },
-    customLabor?: {
-      laborPercentage?: number;
-      laborWordsDescription?: string;
-      laborCustomWordsAmount?: string;
-      autoSyncLaborWithMaterials?: boolean;
+    extra?: {
+      scopeChosen?: boolean;
+      mcitOn?: boolean;
+      labor?: PowLabor | null;
+      attachments?: PowAttachment[];
+      drReceivedByName?: string;
+      drInspectedByName?: string;
     },
   ) => {
     const tenantId = tenant?.id || "default";
     const storageKey = `bidocs_pow_${tenantId}_${projectScopeKey}`;
     const payload = {
       docMode: overrideMode || docMode,
-      laborPercentage:
-        customLabor?.laborPercentage !== undefined
-          ? customLabor.laborPercentage
-          : laborPercentage,
-      laborWordsDescription:
-        customLabor?.laborWordsDescription !== undefined
-          ? customLabor.laborWordsDescription
-          : laborWordsDescription,
-      laborCustomWordsAmount:
-        customLabor?.laborCustomWordsAmount !== undefined
-          ? customLabor.laborCustomWordsAmount
-          : laborCustomWordsAmount,
-      autoSyncLaborWithMaterials:
-        customLabor?.autoSyncLaborWithMaterials !== undefined
-          ? customLabor.autoSyncLaborWithMaterials
-          : autoSyncLaborWithMaterials,
       taxType: customTax?.taxType !== undefined ? customTax.taxType : taxType,
       projectTaxCategory:
         customTax?.projectTaxCategory !== undefined
@@ -1369,14 +1334,14 @@ export const POWModalContent: React.FC<PowModalProps> = ({
       projectLocation,
       sourceOfFunds,
       projectDurationDays,
-      appropriationAmount,
+      appropriationAmount: abcValue,
       targetStartDate,
       targetCompletionDate,
       contractorName,
       contractorAddress,
       contractorTin,
       contractorPhilgeps,
-      rfqNumber,
+      rfqNumber: (overrideMode || docMode) === "QUOTATION" ? projectRefNo : "",
       canvassDate,
       priceValidity,
       deliveryPeriod,
@@ -1386,10 +1351,6 @@ export const POWModalContent: React.FC<PowModalProps> = ({
         customTracking?.trackingNumber !== undefined
           ? customTracking.trackingNumber
           : trackingNumber,
-      procurementPurpose:
-        customTracking?.procurementPurpose !== undefined
-          ? customTracking.procurementPurpose
-          : procurementPurpose,
       approvalStatus:
         customTracking?.approvalStatus !== undefined
           ? customTracking.approvalStatus
@@ -1426,10 +1387,6 @@ export const POWModalContent: React.FC<PowModalProps> = ({
         customTracking?.deliveryReceiptNo !== undefined
           ? customTracking.deliveryReceiptNo
           : deliveryReceiptNo,
-      selectedOppId:
-        customTracking?.selectedOppId !== undefined
-          ? customTracking.selectedOppId
-          : selectedOppId,
       canvasserName:
         customSignatories?.canvasserName !== undefined
           ? customSignatories.canvasserName
@@ -1502,9 +1459,68 @@ export const POWModalContent: React.FC<PowModalProps> = ({
         customSignatories?.signatoryTitle !== undefined
           ? customSignatories.signatoryTitle
           : signatoryTitle,
+      ratesVersion: 2,
+      refAuto,
+      refLetters,
+      createdAt,
+      abcMode,
+      abcManual: appropriationAmount,
+      discount,
+      excludedTaxes,
+      logo,
+      useTenantLogo,
+      signatures,
+      grandTotal: totals.grandTotal,
+      savedAt: Date.now(),
+      attachments: extra?.attachments ?? attachments,
+      scopeChosen: extra?.scopeChosen ?? scopeChosen,
+      mcitOn: extra?.mcitOn ?? mcitOn,
+      labor: extra && "labor" in extra ? extra.labor : labor,
+      mcitRate,
+      drReceivedByName: extra?.drReceivedByName ?? drReceivedByName,
+      drInspectedByName: extra?.drInspectedByName ?? drInspectedByName,
     };
     try {
-      localStorage.setItem(storageKey, JSON.stringify(payload));
+      // nothing changed since the last write: do not touch the "last saved" time
+      const sig = JSON.stringify({ ...payload, savedAt: 0 });
+      if (sig === lastSig.current) return;
+      const first = lastSig.current === null;
+      lastSig.current = sig;
+      if (first && autoSaving.current) return; // just opened: remember the state, write nothing
+      // keep fields this editor does not own (project link, soft delete ...)
+      let existing: Record<string, unknown> = {};
+      try {
+        existing = JSON.parse(localStorage.getItem(storageKey) || "{}") || {};
+      } catch {
+        /* corrupt: overwritten */
+      }
+      localStorage.setItem(storageKey, JSON.stringify({ ...existing, ...payload }));
+      try {
+        const powItems = payload.items || [];
+        const modeLabel = payload.docMode === "QUOTATION" ? "Quotation / RFQ" : "Program of Works (POW)";
+        const powTitle = payload.projectTitle || payload.projectRefNo || projectScopeKey;
+        recordDebouncedAudit(
+          `pow_${tenantId}_${projectScopeKey}`,
+          {
+            tenantId,
+            actor: { name: payload.preparedByName || "Authorized User" },
+            action: "POW_UPDATE",
+            entityType: payload.docMode === "QUOTATION" ? "QUOTATION" : "POW",
+            entityId: projectScopeKey,
+            entityName: `${modeLabel}: ${powTitle}`,
+            summary: `Updated ${modeLabel} ${powTitle} (${powItems.length} items, duration: ${payload.projectDurationDays || "N/A"} days)`,
+            details: {
+              scope: projectScopeKey,
+              docMode: payload.docMode,
+              itemCount: powItems.length,
+              refNo: payload.projectRefNo,
+              durationDays: payload.projectDurationDays,
+              appropriation: payload.appropriationAmount,
+            },
+          },
+          2500,
+        );
+      } catch (_) {}
     } catch (e) {
       console.error("[POW] Save state error:", e);
     }
@@ -1637,16 +1653,44 @@ export const POWModalContent: React.FC<PowModalProps> = ({
     }
   };
 
-  const handleModeSwitch = (newMode: PowDocumentMode) => {
-    setDocMode(newMode);
-    // Preserves trackingNumber - system auto-generated, cannot be edited nor change!
-    setProcurementPurpose(newMode === "POW" ? "BIDDING" : "DIRECT_PURCHASE");
-    setDeliveryReceiptNo(
-      `DR-${trackingNumber.replace(/^(POW|RFQ|QUOT)-/i, "")}`,
-    );
-    handleSaveState(undefined, undefined, newMode, undefined, {
-      trackingNumber,
-      procurementPurpose: newMode === "POW" ? "BIDDING" : "DIRECT_PURCHASE",
+  // "New POW" / "New Quotation": never relabels this document. The host opens a separate, 100% blank one;
+  // this one stays saved exactly as it is (it is auto-saved on every edit).
+  const handleNewDocument = (mode: PowDocumentMode) => {
+    const wasEmpty = isPowDocEmpty({
+      items,
+      labor,
+      texts: [
+        procuringEntity,
+        implementingOffice,
+        projectTitle,
+        projectRefNo,
+        projectLocation,
+        sourceOfFunds,
+        projectDurationDays,
+        priceValidity,
+        deliveryPeriod,
+        paymentTerms,
+        warrantyTerms,
+        canvasserName,
+        checkedByName,
+        recommendingApprovalName,
+        approvedByName,
+      ],
+    });
+    const label = MODE_LABEL[mode];
+    if (
+      !wasEmpty &&
+      !window.confirm(
+        `Start a new blank ${label}? Everything in the current one is already saved and stays in the POW transactions list; only what you have not saved yet is lost.`,
+      )
+    ) {
+      return;
+    }
+    const tenantId = tenant?.id || "default";
+    onNewDocument?.(mode, {
+      storageKey: `bidocs_pow_${tenantId}_${projectScopeKey}`,
+      torKey: `proj_pow_tor_pdf_${tenantId}_${projectScopeKey}`,
+      wasEmpty,
     });
   };
 
@@ -1753,7 +1797,6 @@ export const POWModalContent: React.FC<PowModalProps> = ({
       id: trackingNumber,
       trackingNumber,
       docMode,
-      procurementPurpose,
       approvalStatus: "APPROVED",
       approvedAt: nowStr,
       approvedByName: appName,
@@ -1761,7 +1804,6 @@ export const POWModalContent: React.FC<PowModalProps> = ({
       projectRefNo,
       projectTitle,
       procuringEntity,
-      selectedOppId,
       itemCount: items.length,
       grandTotal: totals.grandTotal,
       deliveryReceiptNo: `DR-${trackingNumber.replace(/^(POW|RFQ|QUOT)-/i, "")}`,
@@ -1775,93 +1817,8 @@ export const POWModalContent: React.FC<PowModalProps> = ({
       localStorage.setItem(registryKey, JSON.stringify(filtered));
     } catch (e) {}
 
-    if (procurementPurpose === "BIDDING") {
-      // 🎯 AUTO-INPUT INTO SECTION VI (Schedule of Requirements)
-      const convertedSectionViItems: any[] = calculatedRows.map((it, idx) => {
-        const qtyStr = `${it.quantity} ${it.unit}`.trim();
-        const unitCostVal =
-          it.unitCost ||
-          (it.quantity > 0 ? it.totalCost / it.quantity : it.totalCost);
-        const unitCostStr = `PHP ${fmtPeso(unitCostVal)}`;
-        const totalStr = `PHP ${fmtPeso(it.totalCost)}`;
-        const descStr =
-          docMode === "QUOTATION" && it.brandModel
-            ? `${it.description} (Brand/Model: ${it.brandModel})`
-            : it.description;
-
-        return {
-          id: (idx + 1).toString(),
-          description: descStr,
-          quantity: qtyStr,
-          unitAmount: unitCostStr,
-          total: totalStr,
-          delivered:
-            deliveryPeriod ||
-            projectDurationDays ||
-            "30 Calendar Days upon receipt of NTP",
-        };
-      });
-
-      const secViKeys = [
-        projectScopeKey ? `bidocs_sec_vi_${tenantKey}_${projectScopeKey}` : "",
-        selectedOppId ? `bidocs_sec_vi_${tenantKey}_${selectedOppId}` : "",
-        projectRefNo ? `bidocs_sec_vi_${tenantKey}_${projectRefNo}` : "",
-      ].filter(Boolean);
-
-      secViKeys.forEach((k) => {
-        try {
-          localStorage.setItem(k, JSON.stringify(convertedSectionViItems));
-        } catch (e) {}
-      });
-
-      // Also store services if indirect cost exists
-      if (totals.totalIndirect > 0) {
-        const svcJson = JSON.stringify({
-          description:
-            "Labor, Indirect Costs, Overhead, Contingencies, EW.TAX & Taxes",
-          percentage:
-            totals.grandTotal > 0
-              ? (totals.totalIndirect / totals.grandTotal) * 100
-              : 0,
-          customAmount: fmtPeso(totals.totalIndirect),
-          computedAmount: totals.totalIndirect,
-        });
-        const secViSvcKeys = [
-          projectScopeKey
-            ? `bidocs_sec_vi_services_${tenantKey}_${projectScopeKey}`
-            : "",
-          selectedOppId
-            ? `bidocs_sec_vi_services_${tenantKey}_${selectedOppId}`
-            : "",
-          projectRefNo
-            ? `bidocs_sec_vi_services_${tenantKey}_${projectRefNo}`
-            : "",
-        ].filter(Boolean);
-        secViSvcKeys.forEach((k) => {
-          try {
-            localStorage.setItem(k, svcJson);
-          } catch (e) {}
-        });
-      }
-
-      // Trigger live reload event for Section VI
-      if (typeof window !== "undefined") {
-        window.dispatchEvent(
-          new CustomEvent("bidocs:section_vi_synced", {
-            detail: {
-              projectScopeKey,
-              trackingNumber,
-              itemCount: items.length,
-              docMode,
-            },
-          }),
-        );
-      }
-
-      setSyncNotification(
-        `✅ Approved [${trackingNumber}] by ${appName}! Successfully authorized and auto-inputted ${items.length} deliverables into Section VI Schedule of Requirements.`,
-      );
-    } else {
+    {
+      // Delivery Receipt record (Section VI is fed from Section VI itself, by tracking number)
       // 📦 AUTO-INPUT INTO DELIVERY RECEIPT (DR)
       const drNum = `DR-${trackingNumber.replace(/^(POW|RFQ|QUOT)-/i, "")}`;
       setDeliveryReceiptNo(drNum);
@@ -1889,20 +1846,19 @@ export const POWModalContent: React.FC<PowModalProps> = ({
             (it.quantity > 0 ? it.totalCost / it.quantity : it.totalCost),
           totalAmount: it.totalCost,
         })),
-        totalAmount: totals.grandTotal,
+        totalAmount: totals.goodsTotal,
         signatories: {
           deliveredByName: signatoryName,
           deliveredByTitle: signatoryTitle,
-          receivedByName: canvasserName || "Property & Supply Custodian",
+          // optional: blank => the printed DR leaves hand-written name / signature / date lines
+          receivedByName: drReceivedByName.trim(),
           receivedByTitle: "Authorized Receiving Personnel",
-          inspectedByName:
-            checkedByName || "Inspection & Acceptance Committee Member",
+          inspectedByName: drInspectedByName.trim(),
         },
       };
 
       const drKeys = [
         projectScopeKey ? `bidocs_dr_${tenantKey}_${projectScopeKey}` : "",
-        selectedOppId ? `bidocs_dr_${tenantKey}_${selectedOppId}` : "",
         projectRefNo ? `bidocs_dr_${tenantKey}_${projectRefNo}` : "",
       ].filter(Boolean);
 
@@ -1926,253 +1882,95 @@ export const POWModalContent: React.FC<PowModalProps> = ({
     });
   };
 
-  const handleOpenOpportunityModal = () => {
-    setOppTitle(projectTitle);
-    setOppProcuringEntity(procuringEntity);
-    setOppLocation(projectLocation);
-    setOppAbc(appropriationAmount || totals.grandTotal || 10000000);
-    setOppSolicitationNo(`SOL-${trackingNumber}`);
-    setOppProcurementType(
-      docMode === "POW" ? "Infrastructure" : "Goods & Supply",
-    );
-    setCreatedOppResult(null);
-    setShowCreateOpportunityModal(true);
-  };
-
-  const handlePhilgepsPdfUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    if (
-      !file.name.toLowerCase().endsWith(".pdf") &&
-      file.type !== "application/pdf"
-    ) {
-      alert(
-        "Only PDF documents (.pdf) are accepted for PhilGEPS tender files.",
-      );
-      return;
-    }
-
-    if (file.size > 100 * 1024 * 1024) {
-      alert("File size exceeds maximum allowed limit of 100 MB.");
-      return;
-    }
-
-    const reader = new FileReader();
-    reader.onload = () => {
-      setPhilgepsNoticePdfDataUrl(reader.result as string);
-      setPhilgepsNoticePdfFile(file);
-      setPhilgepsNoticePdfName(file.name);
-    };
-    reader.readAsDataURL(file);
-  };
-
-  const handleCreateOpportunityFromPow = async () => {
-    const tenantId = tenant?.id || "default";
-    setIsCreatingOpp(true);
-
+  // --- Attached PDFs (stored in IndexedDB, not localStorage, so large files work) ---
+  const watermarkKey = `bidocs_pow_wm_${tenant?.id || "default"}_${projectScopeKey}`;
+  useEffect(() => {
     try {
-      const newOpId = `op-${Date.now()}`;
-      const finalPhilgepsRefNo =
-        oppPhilgepsRefNo.trim() ||
-        `PHILGEPS-${Math.floor(10000000 + Math.random() * 90000000)}`;
-      const finalProjectRefNo = trackingNumber || `PRJ-${newOpId}`;
-      const finalSolicitation =
-        oppSolicitationNo.trim() || `SOL-${finalProjectRefNo}`;
-      const finalTitle =
-        oppTitle.trim() || projectTitle || "Target Bidding Project";
-      const finalEntity =
-        oppProcuringEntity.trim() || procuringEntity || "Procuring Entity";
-      const finalLocation =
-        oppLocation.trim() || projectLocation || "Metro Manila, Philippines";
-      const finalAbc =
-        oppAbc > 0
-          ? oppAbc
-          : totals.grandTotal > 0
-            ? totals.grandTotal
-            : 1000000;
-      const todayIso = new Date().toISOString().split("T")[0];
-
-      // 1. Offload heavy PDF binary to IndexedDB
-      if (philgepsNoticePdfDataUrl) {
-        await savePdfData(`op_pdf_${newOpId}`, philgepsNoticePdfDataUrl).catch(
-          console.error,
-        );
-      }
-
-      // 2. Build PhilGEPSOpportunity record
-      const newOpportunity: PhilGEPSOpportunity = {
-        id: newOpId,
-        philgepsRefNo: finalPhilgepsRefNo,
-        projectReferenceNumber: finalProjectRefNo,
-        solicitationNumber: finalSolicitation,
-        areaOfDelivery: finalLocation,
-        sector: "Government",
-        title: finalTitle,
-        procuringEntity: finalEntity,
-        procuringEntityAddress: contractorAddress || finalLocation,
-        procurementType: oppProcurementType,
-        legalRegime: "RA_12009_NGPA",
-        approvedBudget: finalAbc,
-        dateCreated: todayIso,
-        datePublished: todayIso,
-        submissionDeadlineDatetime: oppDeadline,
-        submissionDeadline: oppDeadline
-          ? new Date(oppDeadline).toISOString()
-          : new Date().toISOString(),
-        bidOpeningDate: oppDeadline
-          ? new Date(oppDeadline).toISOString()
-          : new Date().toISOString(),
-        pdfFileName: philgepsNoticePdfName || "PhilGEPS_Bid_Notice.pdf",
-        pdfFileSize: philgepsNoticePdfFile?.size || 1024,
-        pdfFileDataUrl: philgepsNoticePdfDataUrl || undefined,
-        status: "OPEN",
-        location: finalLocation,
-        description: `${finalTitle} — Procured by ${finalEntity} (Approved POW/RFQ: ${trackingNumber})`,
-      };
-
-      // 3. Persist to opportunities storage (both tenant-scoped and general)
-      const tenantKey = `bidocs_opportunities_${tenantId}`;
-      let existingOps: PhilGEPSOpportunity[] = [];
-      try {
-        const raw = localStorage.getItem(tenantKey);
-        if (raw) existingOps = JSON.parse(raw);
-      } catch (e) {}
-
-      // Strip heavy data URL for clean metadata storage
-      const { pdfFileDataUrl: _omit, ...cleanMeta } = newOpportunity;
-      const updatedOps = [
-        cleanMeta as PhilGEPSOpportunity,
-        ...existingOps.filter(
-          (o) =>
-            o.id !== newOpId && o.projectReferenceNumber !== finalProjectRefNo,
-        ),
-      ];
-
-      localStorage.setItem(tenantKey, JSON.stringify(updatedOps));
-
-      // Invalidate project options cache so dropdowns update immediately
-      invalidateOpportunityProjectsCache();
-
-      // 4. Set as the Global Active Project across Document Vault and entire system
-      const activeData = {
-        refNo: finalProjectRefNo,
-        title: finalTitle,
-        procuringEntity: finalEntity,
-      };
-      localStorage.setItem(
-        `bidocs_active_project_${tenantId}`,
-        JSON.stringify(activeData),
-      );
-      localStorage.setItem(
-        `bidocs_active_vault_project_${tenantId}`,
-        finalProjectRefNo,
-      );
-
-      // 5. Automatically synchronize deliverables into Section VI (Schedule of Requirements)
-      const convertedSectionViItems: any[] = calculatedRows.map((it, idx) => {
-        const qtyStr = `${it.quantity} ${it.unit}`.trim();
-        const unitCostVal =
-          it.unitCost ||
-          (it.quantity > 0 ? it.totalCost / it.quantity : it.totalCost);
-        const unitCostStr = `PHP ${fmtPeso(unitCostVal)}`;
-        const totalStr = `PHP ${fmtPeso(it.totalCost)}`;
-        const descStr =
-          docMode === "QUOTATION" && it.brandModel
-            ? `${it.description} (Brand/Model: ${it.brandModel})`
-            : it.description;
-
-        return {
-          id: (idx + 1).toString(),
-          description: descStr,
-          quantity: qtyStr,
-          unitAmount: unitCostStr,
-          total: totalStr,
-          delivered:
-            deliveryPeriod ||
-            projectDurationDays ||
-            "30 Calendar Days upon receipt of NTP",
-        };
-      });
-
-      const secViKey = `bidocs_sec_vi_${tenantId}_${finalProjectRefNo}`;
-      localStorage.setItem(secViKey, JSON.stringify(convertedSectionViItems));
-
-      if (totals.totalIndirect > 0) {
-        const svcJson = JSON.stringify({
-          description:
-            "Labor, Indirect Costs, Overhead, Contingencies, EW.TAX & Taxes",
-          percentage:
-            totals.grandTotal > 0
-              ? (totals.totalIndirect / totals.grandTotal) * 100
-              : 0,
-          customAmount: fmtPeso(totals.totalIndirect),
-          computedAmount: totals.totalIndirect,
-        });
-        localStorage.setItem(
-          `bidocs_sec_vi_services_${tenantId}_${finalProjectRefNo}`,
-          svcJson,
-        );
-      }
-
-      // 6. Register in approved POW/RFQ registry
-      const nowStr = new Date().toLocaleString("en-PH");
-      const regKey = `bidocs_approved_pow_rfq_registry_${tenantId}`;
-      let regList: any[] = [];
-      try {
-        const rRaw = localStorage.getItem(regKey);
-        if (rRaw) regList = JSON.parse(rRaw);
-      } catch (e) {}
-
-      const filteredReg = regList.filter(
-        (r: any) => r.trackingNumber !== trackingNumber,
-      );
-      filteredReg.push({
-        id: trackingNumber,
-        trackingNumber,
-        docMode,
-        procurementPurpose: "BIDDING",
-        approvalStatus: "APPROVED",
-        approvedAt: nowStr,
-        projectRefNo: finalProjectRefNo,
-        projectTitle: finalTitle,
-        procuringEntity: finalEntity,
-        itemCount: items.length,
-        grandTotal: totals.grandTotal,
-        opportunityId: newOpId,
-        philgepsRefNo: finalPhilgepsRefNo,
-      });
-      localStorage.setItem(regKey, JSON.stringify(filteredReg));
-
-      // 7. Update local approval status
-      setApprovalStatus("APPROVED");
-      setApprovedAt(nowStr);
-      setCreatedOppResult(newOpportunity);
-
-      // 8. Dispatch event for live UI listeners
-      if (typeof window !== "undefined") {
-        window.dispatchEvent(
-          new CustomEvent("bidocs:section_vi_synced", {
-            detail: {
-              projectScopeKey: finalProjectRefNo,
-              trackingNumber,
-              itemCount: items.length,
-              docMode,
-            },
-          }),
-        );
-      }
-    } catch (err) {
-      console.error("[POW] Create opportunity error:", err);
-      alert("Error creating Bidding Opportunity. Please check form inputs.");
-    } finally {
-      setIsCreatingOpp(false);
+      const raw = localStorage.getItem(watermarkKey);
+      setWatermark(raw ? normalizeWatermark(JSON.parse(raw)) : DEFAULT_WATERMARK);
+    } catch {
+      setWatermark(DEFAULT_WATERMARK);
     }
+  }, [watermarkKey]);
+  const handleWatermarkChange = (next: WatermarkSettings) => {
+    setWatermark(next);
+    try {
+      localStorage.setItem(watermarkKey, JSON.stringify(next));
+    } catch {
+      /* preference only */
+    }
+  };
+  /** Procuring entity + project name/scope + project ref/id, or undefined when the watermark is off. */
+  const watermarkSpec = (): WatermarkSpec | undefined => {
+    if (!watermark.enabled) return undefined;
+    const lines = buildWatermarkLines(procuringEntity, projectTitle, projectRefNo);
+    return lines.length ? { lines, position: watermark.position } : undefined;
+  };
+
+  const attachmentDbKey = (id: string) => `pow_att_${tenant?.id || "default"}_${projectScopeKey}_${id}`;
+
+  const readAsDataUrl = (file: File) =>
+    new Promise<string>((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result));
+      r.onerror = () => reject(r.error);
+      r.readAsDataURL(file);
+    });
+
+  const handleAttachFiles = async (files: File[]) => {
+    setAttachBusy(true);
+    const added: PowAttachment[] = [];
+    try {
+      for (const file of files) {
+        if (!file.name.toLowerCase().endsWith(".pdf") && file.type !== "application/pdf") {
+          alert(`"${file.name}" is not a PDF and was skipped.`);
+          continue;
+        }
+        if (file.size > MAX_ATTACHMENT_BYTES) {
+          alert(`"${file.name}" is larger than 500 MB and was skipped.`);
+          continue;
+        }
+        try {
+          const id = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+          await savePdfData(attachmentDbKey(id), await readAsDataUrl(file));
+          added.push({ id, name: file.name, size: file.size, uploadedAt: new Date().toISOString() });
+        } catch (e) {
+          console.error("[POW] attachment upload failed", e);
+          alert(`"${file.name}" could not be saved (browser storage may be full).`);
+        }
+      }
+    } finally {
+      setAttachBusy(false);
+    }
+    if (added.length) {
+      const next = [...attachments, ...added];
+      setAttachments(next);
+      handleSaveState(undefined, undefined, undefined, undefined, undefined, undefined, { attachments: next });
+    }
+  };
+
+  const handleRemoveAttachment = async (a: PowAttachment) => {
+    if (!window.confirm(`Remove "${a.name}" from this document?`)) return;
+    await deletePdfData(attachmentDbKey(a.id)).catch(console.error);
+    const next = attachments.filter((x) => x.id !== a.id);
+    setAttachments(next);
+    handleSaveState(undefined, undefined, undefined, undefined, undefined, undefined, { attachments: next });
+  };
+
+  const handleViewAttachment = async (a: PowAttachment) => {
+    const data = await loadPdfData(attachmentDbKey(a.id)).catch(() => undefined);
+    if (!data) {
+      alert("This attachment could not be loaded.");
+      return;
+    }
+    const blob = await (await fetch(data)).blob();
+    const url = URL.createObjectURL(blob);
+    window.open(url, "_blank", "noopener,noreferrer");
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
   };
 
   const handleAddItem = () => {
     const defaultMat = 50000;
-    const defaultLab = Math.round(defaultMat * (laborPercentage / 100));
     const newItem: PowItem = {
       id: `pow-item-${Date.now()}`,
       itemNo: `Item ${items.length + 1}`,
@@ -2189,14 +1987,8 @@ export const POWModalContent: React.FC<PowModalProps> = ({
       quantity: 1.0,
       unit: docMode === "POW" ? "l.s." : "units",
       materialCost: defaultMat,
-      laborCost: defaultLab,
-      equipmentCost: 5000,
-      ocmRate: docMode === "POW" ? 8 : 4,
-      taxRate: 5,
-      profitRate: projectTaxCategory === "INFRA" ? 2 : 1,
-      vatRate: 5,
-      retentionRate: retentionRate !== undefined ? retentionRate : 0,
-      warrantyRate: 0,
+      ...autoRateFields(projectTaxCategory),
+      retentionRate: retentionRate !== undefined ? retentionRate : 5,
       statementOfCompliance: "COMPLY",
     };
     const updated = [...items, newItem];
@@ -2226,53 +2018,6 @@ export const POWModalContent: React.FC<PowModalProps> = ({
     handleSaveState(updated);
   };
 
-  const handleLaborRateChange = (pct: number, autoApplyToAll = false) => {
-    setLaborPercentage(pct);
-    const updatedDesc = laborWordsDescription.replace(
-      /\(\d+% of Materials Cost\)/i,
-      `(${pct}% of Materials Cost)`,
-    );
-    setLaborWordsDescription(updatedDesc);
-    if (autoSyncLaborWithMaterials || autoApplyToAll) {
-      const updated = items.map((it) => {
-        const mat = it.materialCost || 0;
-        return {
-          ...it,
-          laborCost: Math.round(mat * (pct / 100)),
-          ...(it.customUnitCost !== undefined ? { customUnitCost: undefined } : {}),
-        };
-      });
-      setItems(updated);
-      handleSaveState(
-        updated,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        {
-          laborPercentage: pct,
-          laborWordsDescription: updatedDesc,
-          autoSyncLaborWithMaterials,
-        },
-      );
-    } else {
-      handleSaveState(
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        {
-          laborPercentage: pct,
-          laborWordsDescription: updatedDesc,
-          autoSyncLaborWithMaterials,
-        },
-      );
-    }
-  };
-
   const handleRetentionRateChange = (pct: number, autoApplyToAll = false) => {
     const clamped = Math.max(0, Math.min(10, Math.round(pct * 10) / 10));
     setRetentionRate(clamped);
@@ -2288,7 +2033,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
         undefined,
         undefined,
         undefined,
-        selectedOppId !== undefined ? { selectedOppId } : undefined,
+        undefined,
         { retentionRate: clamped },
       );
     } else {
@@ -2297,115 +2042,124 @@ export const POWModalContent: React.FC<PowModalProps> = ({
         undefined,
         undefined,
         undefined,
-        selectedOppId !== undefined ? { selectedOppId } : undefined,
+        undefined,
         { retentionRate: clamped },
       );
     }
   };
 
-  const computedLaborByPercentage = Math.round(
-    (totals.totalMaterial || 0) * ((laborPercentage || 0) / 100),
-  );
-  const defaultLaborWords =
-    computedLaborByPercentage > 0
-      ? numberToWords(computedLaborByPercentage)
-      : totals.totalLabor > 0
-        ? numberToWords(totals.totalLabor)
-        : "Zero Pesos Only";
-  const activeLaborWords =
-    laborCustomWordsAmount.trim() || defaultLaborWords;
+  // Step 1 of a new matrix: Goods or Infra. Every automatic rate follows this choice.
+  const handleChooseScope = (cat: ProjectTaxCategory) => {
+    const updated = applyAutoRates(items, cat);
+    setProjectTaxCategory(cat);
+    setItems(updated);
+    setScopeChosen(true);
+    handleSaveState(
+      updated,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { projectTaxCategory: cat },
+      { scopeChosen: true },
+    );
+  };
 
-  const handleAddLaborCostItem = (customPct?: number, customDesc?: string) => {
-    const pct = customPct !== undefined ? customPct : laborPercentage;
-    const desc =
-      customDesc ||
-      laborWordsDescription ||
-      `Logistic, Delivery, Labor, Installation, Cable Pulling, Rough-ins, Commissioning (${pct}% of Materials Cost) - All kinds of taxes included`;
-    const computedAmt =
-      Math.round((totals.totalMaterial || 0) * (pct / 100)) || 15000;
-    const newItem: PowItem = {
-      id: `pow-labor-${Date.now()}`,
-      itemNo: `Item ${items.length + 1} (Labor)`,
-      part:
-        docMode === "POW"
-          ? "PART B: OTHER GENERAL REQUIREMENTS"
-          : "SERVICES & LABOR",
-      description: desc,
-      brandModel:
-        docMode === "QUOTATION" ? "Technical Labor & Engineering Services" : "",
-      quantity: 1.0,
-      unit: docMode === "POW" ? "l.s." : "lot",
-      materialCost: 0,
-      laborCost: computedAmt,
-      equipmentCost: 0,
-      ocmRate: docMode === "POW" ? 8 : 4,
-      taxRate: 5,
-      profitRate: projectTaxCategory === "INFRA" ? 2 : 1,
-      vatRate: 5,
-      retentionRate: 0,
-      warrantyRate: 0,
-      statementOfCompliance: "COMPLY",
+  // ─── Optional labor line ("Add Labor" button, matrix toolbar only) ───────────
+  const laborTotalFor = (next: PowLabor | null): number => {
+    const tier = ocmTierFor(itemsMaterialTotal + laborBaseAmount(next, itemsMaterialTotal));
+    return (
+      computeLaborLine(next, itemsMaterialTotal, projectTaxCategory, tier.rate, mcitRate, pricingOpts)
+        ?.result.totalCost ?? 0
+    );
+  };
+
+  const openLaborModal = () => {
+    setLaborDraft(
+      labor ?? { description: DEFAULT_LABOR_DESCRIPTION, mode: "pct", pct: 35, amount: 0 },
+    );
+    setShowLaborModal(true);
+  };
+
+  const handleSaveLabor = () => {
+    if (!laborDraft) return;
+    if (!(laborBaseAmount(laborDraft, itemsMaterialTotal) > 0)) {
+      alert(
+        laborDraft.mode === "pct"
+          ? "Enter a labor % above 0 (and add materials first), or switch to a fixed amount."
+          : "Enter a labor amount above 0.",
+      );
+      return;
+    }
+    const next: PowLabor = {
+      ...laborDraft,
+      description: laborDraft.description.trim() || DEFAULT_LABOR_DESCRIPTION,
     };
-    const updated = [...items, newItem];
-    setItems(updated);
-    handleSaveState(updated);
+    setLabor(next);
+    setShowLaborModal(false);
+    handleSaveState(undefined, undefined, undefined, undefined, undefined, undefined, {
+      labor: next,
+    });
     setSyncNotification(
-      `✅ Added Labor Cost item: ₱${fmtPeso(computedAmt)} (${pct}% of Materials Cost)`,
+      `Labor added: ₱${fmtPeso(laborBaseAmount(next, itemsMaterialTotal))} before taxes (priced with OCM, W.Tax, EW.Tax, RET, VAT${mcitOn ? ", MCIT" : ""}).`,
     );
   };
 
-  const handleApplyLaborPercentageToAll = (pct: number) => {
-    const updated = items.map((it) => {
-      const mat = it.materialCost || 0;
-      const calc = Math.round(mat * (pct / 100));
-      return {
-        ...it,
-        laborCost: calc,
-        ...(it.customUnitCost !== undefined ? { customUnitCost: undefined } : {}),
-      };
+  const handleRemoveLabor = () => {
+    setLabor(null);
+    setShowLaborModal(false);
+    setLaborDraft(null);
+    handleSaveState(undefined, undefined, undefined, undefined, undefined, undefined, {
+      labor: null,
     });
-    setItems(updated);
-    handleSaveState(updated);
-    setSyncNotification(
-      `⚡ Applied ${pct}% labor rate across all ${items.length} items.`,
-    );
+    setSyncNotification("Labor removed.");
   };
 
-  const handleApplyLaborPercentageToRow = (rowId: string, pct: number) => {
-    const updated = items.map((it) => {
-      if (it.id === rowId) {
-        const mat = it.materialCost || 0;
-        const calc = Math.round(mat * (pct / 100));
-        return {
-          ...it,
-          laborCost: calc,
-          ...(it.customUnitCost !== undefined ? { customUnitCost: undefined } : {}),
-        };
-      }
-      return it;
-    });
-    setItems(updated);
-    handleSaveState(updated);
-  };
-
-  const handleResetAllLabor = () => {
-    const updated = items.map((it) => ({
+  /** Resets every row to the automatic rates (OCM tier, W.Tax 5, EW.Tax 1/2, VAT 12, RET 5, W.M 10, Warranty 25, Delivery 6). */
+  const handleApplyAutoRatesAll = () => {
+    const updated = applyAutoRates(items, projectTaxCategory).map((it) => ({
       ...it,
-      laborCost: 0,
       ...(it.customUnitCost !== undefined ? { customUnitCost: undefined } : {}),
     }));
     setItems(updated);
-    handleSaveState(updated);
-    setSyncNotification(`🔄 Reset all items' labor cost to ₱0.00.`);
+    setRetentionRate(5);
+    handleSaveState(
+      updated,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { retentionRate: 5 },
+    );
+    setSyncNotification(
+      `Auto rates applied to ${updated.length} rows (${projectTaxCategory === "INFRA" ? "Infra" : "Goods"}).`,
+    );
   };
 
-  const generatePowPdfDataUrl = async (): Promise<string | null> => {
-    const printArea = document.getElementById("pow-print-sheet");
-    if (!printArea) return null;
+  // The print sheets only exist while their tab is open; switch to it (and wait for the render) when needed.
+  const ensureSheet = async (
+    id: string,
+    tab: PowTabType,
+  ): Promise<HTMLElement | null> => {
+    let el = document.getElementById(id);
+    if (el) return el;
+    setActiveTab(tab);
+    for (let i = 0; i < 40 && !el; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      el = document.getElementById(id);
+    }
+    return el;
+  };
 
-    const isLand = printOrientation === "landscape";
-    const pageWidth = isLand ? 936 : 612;
-    const pageHeight = isLand ? 612 : 936;
+  // Legal page: 13" x 8.5" (936 x 612 pt) landscape or portrait
+  const powPageSize = () =>
+    printOrientation === "landscape"
+      ? { pageWidth: 936, pageHeight: 612 }
+      : { pageWidth: 612, pageHeight: 936 };
+
+  const generatePowPdfDataUrl = async (): Promise<string | null> => {
+    const printArea = await ensureSheet("pow-print-sheet", "print");
+    if (!printArea) return null;
 
     const canvas = await html2canvas(printArea, {
       scale: 2,
@@ -2414,45 +2168,22 @@ export const POWModalContent: React.FC<PowModalProps> = ({
       backgroundColor: "#ffffff",
     });
 
-    const imgData = canvas.toDataURL("image/png");
-    const pdfDoc = await PDFDocument.create();
-    const page = pdfDoc.addPage([pageWidth, pageHeight]);
-    const img = await pdfDoc.embedPng(imgData);
-
-    const margin = 20;
-    const printableWidth = pageWidth - margin * 2;
-    const printableHeight = pageHeight - margin * 2;
-    const imgAspect = canvas.width / canvas.height;
-
-    let drawWidth = printableWidth;
-    let drawHeight = printableWidth / imgAspect;
-
-    if (drawHeight > printableHeight) {
-      drawHeight = printableHeight;
-      drawWidth = printableHeight * imgAspect;
-    }
-
-    const x = margin + (printableWidth - drawWidth) / 2;
-    const y = pageHeight - margin - drawHeight;
-
-    page.drawImage(img, {
-      x,
-      y,
-      width: drawWidth,
-      height: drawHeight,
+    // Fills the page width with a small margin and flows over as many pages as needed (no tiny centered block).
+    const powPdfBytes = await canvasToFullPagePdf(canvas, {
+      ...powPageSize(),
+      breakYs: collectBreakYs(printArea, 2),
+      watermark: watermarkSpec(),
     });
-
-    const powPdfBytes = await pdfDoc.save();
-    const powBlob = new Blob([powPdfBytes as any], { type: "application/pdf" });
-
-    const reader = new FileReader();
-    const powDataUrl: string = await new Promise((resolve) => {
-      reader.onloadend = () => resolve(reader.result as string);
-      reader.readAsDataURL(powBlob);
-    });
+    const powDataUrl = await bytesToDataUrl(powPdfBytes);
 
     // If append TOR PDF is enabled and uploaded, combine them seamlessly
-    if (appendTorToPdf && torPdfDataUrl) {
+    const attachmentUnits: ExportDocumentUnit[] = [];
+    for (const a of attachments) {
+      const data = await loadPdfData(attachmentDbKey(a.id)).catch(() => undefined);
+      if (data) attachmentUnits.push({ title: `Attachment: ${a.name}`, fileSource: data });
+    }
+
+    if ((appendTorToPdf && torPdfDataUrl) || attachmentUnits.length > 0) {
       const units: ExportDocumentUnit[] = [
         {
           title:
@@ -2461,10 +2192,10 @@ export const POWModalContent: React.FC<PowModalProps> = ({
               : "Price Quotation (RFQ) Formal Sheet",
           fileSource: powDataUrl,
         },
-        {
-          title: "Attached Terms of Reference (TOR)",
-          fileSource: torPdfDataUrl,
-        },
+        ...(appendTorToPdf && torPdfDataUrl
+          ? [{ title: "Attached Terms of Reference (TOR)", fileSource: torPdfDataUrl }]
+          : []),
+        ...attachmentUnits,
       ];
 
       const mergedDataUrl = await buildMergedThreeLayerPdfDataUrl(
@@ -2477,23 +2208,59 @@ export const POWModalContent: React.FC<PowModalProps> = ({
     return powDataUrl;
   };
 
-  const handleDownloadPdf = async () => {
+  const downloadPowPdf = async (): Promise<boolean> => {
+    const dataUrl = await generatePowPdfDataUrl();
+    if (!dataUrl) {
+      alert("Could not generate document PDF. Please check form fields.");
+      return false;
+    }
+    triggerDownload(dataUrl, powFileName(projectRefNo, docMode, "pdf", trackingNumber));
+    return true;
+  };
+
+  const downloadPowWord = async (): Promise<boolean> => {
+    const sheet = await ensureSheet("pow-print-sheet", "print");
+    if (!sheet) {
+      alert("Could not build the Word document. Please open the print sheet and retry.");
+      return false;
+    }
+    downloadWordDoc(sheet, powFileName(projectRefNo, docMode, "doc", trackingNumber), {
+      title: docMode === "POW" ? "Program of Work" : "Price Quotation",
+      ...powPageSize(),
+      watermark: watermarkSpec(),
+    });
+    return true;
+  };
+
+  /** One click: PDF, Word, or both files. */
+  const handleDownload = async (format: "pdf" | "word" | "both") => {
+    setShowDownloadMenu(false);
+    setDownloadFormat(format);
+    try {
+      localStorage.setItem("bidocs_pow_download_format", format);
+    } catch {
+      /* preference only */
+    }
     setIsExporting(true);
     try {
-      const dataUrl = await generatePowPdfDataUrl();
-      if (!dataUrl) {
-        alert("Could not generate document PDF. Please check form fields.");
-        return;
+      if (format !== "word") await downloadPowPdf();
+      if (format !== "pdf") {
+        if (format === "both") await new Promise((r) => setTimeout(r, 400));
+        await downloadPowWord();
       }
-      const link = document.createElement("a");
-      link.href = dataUrl;
-      link.download = `${projectRefNo || "PROJECT"}_${docMode === "POW" ? "PROGRAM_OF_WORK" : "PRICE_QUOTATION"}.pdf`;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
+      auditPowEvent({
+        tenantId: tenant?.id || "default",
+        kind: "DOWNLOAD",
+        mode: docMode,
+        entityId: projectRefNo || trackingNumber,
+        name: projectRefNo || projectTitle || trackingNumber,
+        actor: currentUser?.fullName,
+        summary: `Downloaded ${MODE_LABEL[docMode]} ${projectRefNo} (${format === "both" ? "PDF + Word" : format.toUpperCase()})`,
+        details: { refNo: projectRefNo, trackingNumber, format },
+      });
     } catch (e) {
-      console.error("[POW] Download PDF error:", e);
-      alert("Failed to compile PDF.");
+      console.error("[POW] Download error:", e);
+      alert("Failed to compile the document.");
     } finally {
       setIsExporting(false);
     }
@@ -2502,64 +2269,25 @@ export const POWModalContent: React.FC<PowModalProps> = ({
   const handleDownloadDrPdf = async () => {
     setIsExportingDr(true);
     try {
-      const printArea = document.getElementById("dr-print-sheet");
+      const printArea = await ensureSheet("dr-print-sheet", "dr");
       if (!printArea) {
         alert("Delivery receipt print sheet not found.");
         return;
       }
-
       // Legal Portrait: 612pt x 936pt (8.5" x 13" at 72dpi)
-      const pageWidth = 612;
-      const pageHeight = 936;
-
       const canvas = await html2canvas(printArea, {
         scale: 2,
         useCORS: true,
         allowTaint: true,
         backgroundColor: "#ffffff",
       });
-
-      const imgData = canvas.toDataURL("image/png");
-      const pdfDoc = await PDFDocument.create();
-      const page = pdfDoc.addPage([pageWidth, pageHeight]);
-      const img = await pdfDoc.embedPng(imgData);
-
-      const margin = 20;
-      const printableWidth = pageWidth - margin * 2;
-      const printableHeight = pageHeight - margin * 2;
-      const imgAspect = canvas.width / canvas.height;
-
-      let drawWidth = printableWidth;
-      let drawHeight = printableWidth / imgAspect;
-
-      if (drawHeight > printableHeight) {
-        drawHeight = printableHeight;
-        drawWidth = printableHeight * imgAspect;
-      }
-
-      const x = margin + (printableWidth - drawWidth) / 2;
-      const y = pageHeight - margin - drawHeight;
-
-      page.drawImage(img, {
-        x,
-        y,
-        width: drawWidth,
-        height: drawHeight,
+      const pdfBytes = await canvasToFullPagePdf(canvas, {
+        pageWidth: 612,
+        pageHeight: 936,
+        breakYs: collectBreakYs(printArea, 2),
+        watermark: watermarkSpec(),
       });
-
-      const pdfBytes = await pdfDoc.save();
-      const blob = new Blob([pdfBytes as any], { type: "application/pdf" });
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        const base64data = reader.result as string;
-        const link = document.createElement("a");
-        link.href = base64data;
-        link.download = `${deliveryReceiptNo || "DELIVERY_RECEIPT"}_${projectRefNo || "DIRECT_PURCHASE"}.pdf`;
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-      };
-      reader.readAsDataURL(blob);
+      triggerDownload(await bytesToDataUrl(pdfBytes), powFileName(projectRefNo || deliveryReceiptNo, "DELIVERY_RECEIPT", "pdf"));
     } catch (e) {
       console.error("[DR] Download PDF error:", e);
       alert("Failed to compile Delivery Receipt PDF.");
@@ -2568,21 +2296,39 @@ export const POWModalContent: React.FC<PowModalProps> = ({
     }
   };
 
+  const handleDownloadDrWord = async () => {
+    setIsExportingDr(true);
+    try {
+      const printArea = await ensureSheet("dr-print-sheet", "dr");
+      if (!printArea) {
+        alert("Delivery receipt print sheet not found.");
+        return;
+      }
+      downloadWordDoc(printArea, powFileName(projectRefNo || deliveryReceiptNo, "DELIVERY_RECEIPT", "doc"), {
+        title: "Delivery Receipt",
+        pageWidth: 612,
+        pageHeight: 936,
+        watermark: watermarkSpec(),
+      });
+    } catch (e) {
+      console.error("[DR] Download Word error:", e);
+      alert("Failed to build Delivery Receipt Word file.");
+    } finally {
+      setIsExportingDr(false);
+    }
+  };
+
+  /**
+   * Save: stores the document and shows it in the POW transactions list. It never downloads anything.
+   * (Only the project dialog, which hands a PDF to the project records through onSaveAndComplete, builds one.)
+   */
   const handleSaveAndCompleteFlow = async () => {
     setIsSaving(true);
     try {
       handleSaveState();
-      const finalPdf = await generatePowPdfDataUrl();
       const tenantId = tenant?.id || "default";
-      const pdfDbKey = `proj_pow_generated_${tenantId}_${projectScopeKey}`;
-
-      // POW / quotation output stays in project-scoped records and must not be treated as
-      // a generic document-vault entry. The Document Vault remains reserved for bidding documents only.
-      if (finalPdf && !onSaveAndComplete) {
-        await savePdfData(pdfDbKey, finalPdf);
-      }
-
       if (onSaveAndComplete) {
+        const finalPdf = await generatePowPdfDataUrl();
         onSaveAndComplete(
           finalPdf || undefined,
           `${projectRefNo} - ${docMode === "POW" ? "Program of Work (POW)" : "Formal Price Quotation (RFQ)"} with TOR`,
@@ -2590,22 +2336,248 @@ export const POWModalContent: React.FC<PowModalProps> = ({
           projectTitle,
         );
       }
-
-      if (finalPdf) {
-        const link = document.createElement("a");
-        link.href = finalPdf;
-        link.download = `${projectRefNo || "PROJECT"}_${docMode === "POW" ? "PROGRAM_OF_WORK" : "PRICE_QUOTATION"}${appendTorToPdf && torPdfDataUrl ? "_WITH_TOR" : ""}.pdf`;
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-      }
-      alert(getPowCompletionMessage(docMode, Boolean(onSaveAndComplete)));
+      auditPowEvent({
+        tenantId,
+        kind: "UPDATE",
+        mode: docMode,
+        entityId: projectRefNo || trackingNumber,
+        name: projectRefNo || projectTitle || trackingNumber,
+        actor: currentUser?.fullName || preparedByName || "User",
+        summary: `Saved ${docMode === "POW" ? "Program of Work" : "Price Quotation"}: ${projectRefNo} (₱${totals.grandTotal.toLocaleString("en-US", { minimumFractionDigits: 2 })})`,
+        details: { refNo: projectRefNo, trackingNumber, grandTotal: totals.grandTotal, itemCount: items.length },
+      });
+      setSyncNotification(
+        `Saved ${projectRefNo || trackingNumber}. Find it under POW transactions (Dashboard); download it from there or from the Download menu when you want a file.`,
+      );
+      setSaveSuccessModal(true);
     } catch (e) {
-      console.error("[POW] Save and complete error:", e);
+      console.error("[POW] Save error:", e);
       alert("Failed to save document.");
     } finally {
       setIsSaving(false);
     }
+  };
+
+  // Autosave: state changes are written shortly after the last edit (never downloads anything)
+  const saveRef = useRef(handleSaveState);
+  saveRef.current = handleSaveState;
+  useEffect(() => {
+    if (!loaded) return;
+    const t = setTimeout(() => {
+      autoSaving.current = true;
+      try {
+        saveRef.current();
+      } finally {
+        autoSaving.current = false;
+      }
+    }, 500);
+    return () => clearTimeout(t);
+  });
+
+  // The reference follows the procuring entity until the user types over it
+  useEffect(() => {
+    if (!loaded || !refAuto) return;
+    const r = generateAutoRefNo(procuringEntity, new Date(createdAt), docMode, refLetters);
+    if (r !== projectRefNo) setProjectRefNo(r);
+  }, [loaded, refAuto, procuringEntity, refLetters, createdAt, docMode]);
+
+  // Dashboard "Download": export once loaded, then report back
+  const exportRan = useRef(false);
+  useEffect(() => {
+    if (!autoExport || !loaded || exportRan.current) return;
+    exportRan.current = true;
+    const t = setTimeout(async () => {
+      await handleDownload(autoExport);
+      onAutoExportDone?.();
+    }, 700);
+    return () => clearTimeout(t);
+  }, [loaded, autoExport]);
+
+  /** One DR signature column. Blank name => empty line to be written by hand after printing. */
+  const renderDrSignature = (
+    title: string,
+    name: string,
+    role: string,
+    org: string,
+    sig?: string,
+  ) => (
+    <div>
+      <p className="uppercase text-slate-500 mb-1">{title}</p>
+      <p className="text-[7pt]">{role}</p>
+      <p className="text-[6.5pt] text-slate-500 mb-2">{org}</p>
+      {(
+        [
+          ["Name", name],
+          ["Signature", ""],
+          ["Date", ""],
+        ] as const
+      ).map(([label, value]) => (
+        <div key={label} className="mt-3">
+          {label === "Signature" && sig ? <PrintedSignature src={sig} height={30} /> : null}
+          <p
+            className="font-bold uppercase border-b border-black text-center"
+            style={{ minHeight: "22px", paddingBottom: "2px" }}
+          >
+            {value}
+          </p>
+          <p className="text-[6.5pt] text-slate-500">{label}</p>
+        </div>
+      ))}
+    </div>
+  );
+
+  /** Printed labor scope and amount in words (only when labor was added). */
+  const renderLaborNote = () =>
+    labor && totals.laborLine ? (
+      <div className="text-[7.5pt] border border-black p-2 mb-4 bg-slate-50" data-pdf-break>
+        <p className="font-bold underline mb-0.5">LABOR</p>
+        <p className="italic">Scope: {labor.description}</p>
+        <p>
+          Labor before taxes: <strong>₱{fmtPeso(totals.laborLine.base)}</strong> ({totals.laborLine.pctText}) ·
+          priced with OCM {totals.laborLine.rates.ocmRate}%, W.Tax {totals.laborLine.rates.wTaxRate}%, EW.Tax{" "}
+          {totals.laborLine.rates.ewTaxRate}%, RET {totals.laborLine.rates.retentionRate}%
+          {pricingOpts.vatable ? `, VAT ${totals.laborLine.rates.vatRate}%` : ""}
+          {mcitOn ? `, MCIT ${totals.laborLine.rates.mcitRate}%` : ""} = <strong>₱{fmtPeso(totals.laborLine.result.totalCost)}</strong>
+        </p>
+        <p className="font-semibold">
+          Labor amount in words: {labor.wordsOverride?.trim() || numberToWords(totals.laborLine.base)}
+        </p>
+      </div>
+    ) : null;
+
+  /** "How to read this sheet": plain-English meaning of every column (see utils/powLegend.ts). */
+  const renderPowLegend = (variant: "screen" | "print") => {
+    // removed taxes / add-ons disappear from the legend too
+    const legendHidden = new Set<string>([
+      ...(excludedTaxes.includes("ocm") ? ["OCM%"] : []),
+      ...(excludedTaxes.includes("wTax") ? ["W.Tax%"] : []),
+      ...(excludedTaxes.includes("ewTax") ? ["EW.TAX%"] : []),
+      ...(excludedTaxes.includes("retention") ? ["RET%"] : []),
+      ...(excludedTaxes.includes("markup") ? ["W.M%"] : []),
+      ...(excludedTaxes.includes("warranty") ? ["Warr.%"] : []),
+      ...(excludedTaxes.includes("delivery") ? ["Deliv.%"] : []),
+      ...(taxType === "NON_VAT" ? ["VAT%"] : []),
+      ...(!mcitOn ? ["MCIT%"] : []),
+    ]);
+    const print = variant === "print";
+    const cell = print ? "border border-black p-1 align-top" : "border border-slate-700 px-3 py-1.5 align-top";
+    return (
+      <table
+        className={
+          print
+            ? "w-full text-[6.5pt] border-collapse border border-black mb-4"
+            : "w-full text-xs border-collapse border border-slate-700 text-slate-300"
+        }
+        data-pdf-break
+      >
+        <thead>
+          <tr className={print ? "bg-slate-100 font-bold" : "bg-slate-800 font-bold text-slate-200"}>
+            <th colSpan={3} className={`${cell} text-left uppercase`}>
+              How to read this sheet / Meaning of columns
+            </th>
+          </tr>
+          <tr className={print ? "bg-slate-50 font-bold" : "bg-slate-900 font-bold text-slate-200"}>
+            <th className={`${cell} text-left w-40`}>Column</th>
+            <th className={`${cell} text-left`}>What it means</th>
+            <th className={`${cell} text-left`}>How this sheet computes it</th>
+          </tr>
+        </thead>
+        <tbody>
+          {POW_LEGEND.filter((e) => !legendHidden.has(e.key)).map((e) => (
+            <tr key={e.key}>
+              <td className={`${cell} font-bold`}>
+                {e.key} <span className="font-normal">({e.name})</span>
+              </td>
+              <td className={cell}>{e.meaning}</td>
+              <td className={cell}>{e.how}</td>
+            </tr>
+          ))}
+          {labor && totals.laborLine && (
+            <tr>
+              <td className={`${cell} font-bold`}>Labor <span className="font-normal">(optional line)</span></td>
+              <td className={cell}>Labor cost you added for this job, shown as its own line.</td>
+              <td className={cell}>
+                Base = % of total materials or a fixed amount, then OCM, W.Tax, EW.Tax, RET, VAT (and MCIT if ON) are
+                added like any other line. W.M, Warr. and Deliv. do not apply to labor.
+              </td>
+            </tr>
+          )}
+          <tr>
+            <td colSpan={3} className={`${cell} italic`}>
+              {legendExample()}
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    );
+  };
+
+  /** Bottom-of-sheet totals with percentages: shown on screen and printed on PDF / Word. */
+  const renderPricingSummary = (variant: "screen" | "print") => {
+    const s = totals.summary;
+    const rateOf = (pick: (r: (typeof calculatedRows)[number]["rates"]) => number) =>
+      describeRates(calculatedRows.map((r) => pick(r.rates)));
+    const taxDetail: [string, string, number][] = [
+      ["W.Tax", rateOf((x) => x.wTaxRate), s.totalWTax],
+      ["EW.Tax", rateOf((x) => x.ewTaxRate), s.totalEwTax],
+      [
+        "VAT",
+        taxType === "VATABLE" ? rateOf((x) => x.vatRate) : "0%",
+        s.totalVat,
+      ],
+    ];
+    const print = variant === "print";
+    const cell = print
+      ? "border border-black p-1"
+      : "border border-slate-700 px-3 py-1.5";
+    return (
+      <table
+        className={
+          print
+            ? "w-full text-[8pt] border-collapse border border-black mb-4"
+            : "w-full text-xs border-collapse border border-slate-700 text-slate-200"
+        }
+        data-pdf-break
+      >
+        <thead>
+          <tr className={print ? "bg-slate-100 font-bold" : "bg-slate-800 font-bold"}>
+            <th colSpan={2} className={`${cell} text-left uppercase`}>
+              Summary of Costs (with rates)
+            </th>
+            <th className={`${cell} text-right w-40`}>Amount</th>
+          </tr>
+        </thead>
+        <tbody>
+          {s.lines.map((l) => (
+            <React.Fragment key={l.key}>
+              <tr>
+                <td colSpan={2} className={`${cell} text-left font-semibold`}>
+                  {summaryLineText(l)}
+                </td>
+                <td className={`${cell} text-right font-mono`}>₱{fmtPeso(l.amount)}</td>
+              </tr>
+              {l.key === "taxes" &&
+                taxDetail.map(([name, pct, amt]) => (
+                  <tr key={name}>
+                    <td className={`${cell} w-8`} />
+                    <td className={`${cell} text-left italic`}>
+                      {name} ({pct})
+                    </td>
+                    <td className={`${cell} text-right font-mono`}>₱{fmtPeso(amt)}</td>
+                  </tr>
+                ))}
+            </React.Fragment>
+          ))}
+          <tr className={print ? "bg-slate-100 font-bold" : "bg-slate-800 font-bold"}>
+            <td colSpan={2} className={`${cell} text-right uppercase`}>
+              {docMode === "POW" ? "Total Program of Work" : "Total Quotation Offer"}
+              {pricingOpts.vatable ? " (VAT 12% on top)" : " (Non-VAT)"}
+            </td>
+            <td className={`${cell} text-right font-mono`}>₱{fmtPeso(s.grandTotal)}</td>
+          </tr>
+        </tbody>
+      </table>
+    );
   };
 
   const renderSignatoriesEditor = (context: "full-tab" | "embedded") => (
@@ -3080,16 +3052,37 @@ export const POWModalContent: React.FC<PowModalProps> = ({
           </div>
         </div>
       )}
+      <div className="pt-4 border-t border-slate-800 space-y-3">
+        <p className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
+          Signatures (draw with mouse / finger, or upload an image) - printed above each name line
+        </p>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {(docMode === "POW"
+            ? ([
+                ["preparedBy", "Prepared by"],
+                ["checkedBy", "Checked / Reviewed by"],
+                ["recommending", "Recommending Approval"],
+                ["approvedBy", "Approved by"],
+              ] as const)
+            : ([
+                ["canvasser", "Canvassed & Acknowledged by"],
+                ["submitter", "Submitted by / Authorized Representative"],
+              ] as const)
+          ).map(([k, label]) => (
+            <SignatureField key={k} label={label} value={signatures[k]} tenantId={tenant?.id} onChange={(v) => setSignature(k, v)} />
+          ))}
+        </div>
+      </div>
     </div>
   );
 
   return (
     <div className="flex flex-col h-full max-h-[92vh] bg-slate-950 text-slate-100 rounded-2xl overflow-hidden border border-slate-800 shadow-2xl">
       {/* Top Header Bar */}
-      <div className="px-6 py-4 bg-slate-900 border-b border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-4 shrink-0">
-        <div className="flex items-center gap-3">
+      <div className="px-3 sm:px-6 py-4 bg-slate-900 border-b border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-4 shrink-0">
+        <div className="flex items-center gap-3 min-w-0">
           <div
-            className={`w-10 h-10 rounded-xl flex items-center justify-center font-bold border transition ${
+            className={`w-10 h-10 shrink-0 rounded-xl flex items-center justify-center font-bold border transition ${
               docMode === "POW"
                 ? "bg-blue-600/20 border-blue-500/30 text-blue-400"
                 : "bg-emerald-600/20 border-emerald-500/30 text-emerald-400"
@@ -3102,7 +3095,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
             )}
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-base font-bold text-white tracking-wide">
                 {docMode === "POW"
                   ? "PROGRAM OF WORK (POW)"
@@ -3129,44 +3122,76 @@ export const POWModalContent: React.FC<PowModalProps> = ({
         </div>
 
         {/* Dual Mode Switcher & Top Actions */}
-        <div className="flex items-center gap-3">
-          {/* Segmented Mode Control */}
-          <div className="flex items-center bg-slate-950 p-1 rounded-xl border border-slate-800 shadow-inner">
-            <button
-              onClick={() => handleModeSwitch("POW")}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
+        <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+          {/* This document's type + explicit New buttons (each starts a separate, 100% blank document) */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
                 docMode === "POW"
-                  ? "bg-blue-600 text-white shadow-md"
-                  : "text-slate-400 hover:text-white"
+                  ? "bg-blue-600/20 text-blue-300 border-blue-500/40"
+                  : "bg-emerald-600/20 text-emerald-300 border-emerald-500/40"
               }`}
             >
-              <FileSpreadsheet className="w-3.5 h-3.5" />
-              <span>Program of Work (POW)</span>
-            </button>
-            <button
-              onClick={() => handleModeSwitch("QUOTATION")}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
-                docMode === "QUOTATION"
-                  ? "bg-emerald-600 text-white shadow-md"
-                  : "text-slate-400 hover:text-white"
-              }`}
-            >
-              <Receipt className="w-3.5 h-3.5" />
-              <span>Formal Quotation (RFQ)</span>
-            </button>
+              {docMode === "POW" ? "POW" : "RFQ"}
+            </span>
+            {onNewDocument &&
+              newModes.map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => handleNewDocument(m)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 text-white shadow cursor-pointer transition ${
+                    m === "POW" ? "bg-blue-600 hover:bg-blue-500" : m === "QUOTATION" ? "bg-emerald-600 hover:bg-emerald-500" : m === "INVOICE" ? "bg-violet-600 hover:bg-violet-500" : "bg-amber-600 hover:bg-amber-500"
+                  }`}
+                  title={`Start a brand-new blank ${MODE_LABEL[m]}`}
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{m === "POW" ? "New POW" : m === "QUOTATION" ? "New Quotation" : m === "INVOICE" ? "New Invoice" : "New DR"}</span>
+                </button>
+              ))}
           </div>
 
-          <button
-            onClick={handleDownloadPdf}
-            disabled={isExporting}
-            className="px-3.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-2 cursor-pointer transition disabled:opacity-50 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 shadow-sm"
-            title="Download Legal PDF"
-          >
-            <Download className="w-4 h-4 text-emerald-400" />
-            <span>
-              {isExporting ? "Compiling..." : "Download PDF"}
-            </span>
-          </button>
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setShowDownloadMenu((v) => !v)}
+              disabled={isExporting}
+              className="px-3.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-2 cursor-pointer transition disabled:opacity-50 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 shadow-sm"
+              title="Download as PDF, Word, or both"
+              aria-haspopup="menu"
+              aria-expanded={showDownloadMenu}
+            >
+              <Download className="w-4 h-4 text-emerald-400" />
+              <span>{isExporting ? "Compiling..." : "Download"}</span>
+              <ChevronDown className="w-3 h-3 text-slate-400" />
+            </button>
+            {showDownloadMenu && (
+              <div
+                role="menu"
+                className="absolute right-0 mt-1 w-56 z-40 rounded-xl border border-slate-700 bg-slate-900 shadow-2xl p-1 text-xs"
+              >
+                {(
+                  [
+                    ["both", "PDF + Word (2 files)"],
+                    ["pdf", "PDF only (.pdf)"],
+                    ["word", "Word only (.doc)"],
+                  ] as const
+                ).map(([fmt, label]) => (
+                  <button
+                    key={fmt}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => handleDownload(fmt)}
+                    className={`w-full text-left px-3 py-2 rounded-lg cursor-pointer transition hover:bg-slate-800 ${
+                      downloadFormat === fmt ? "text-emerald-300 font-bold" : "text-slate-200"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
 
           <button
             onClick={handleSaveAndCompleteFlow}
@@ -3178,7 +3203,11 @@ export const POWModalContent: React.FC<PowModalProps> = ({
             }`}
           >
             <CheckCircle2 className="w-4 h-4" />
-            <span>{isSaving ? "Saving..." : "Save & Download PDF"}</span>
+            <span>
+              {isSaving
+                ? "Saving..."
+                : "Save"}
+            </span>
           </button>
 
           {onClose && (
@@ -3193,7 +3222,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
       </div>
 
       {/* Tracking Identifier & Workflow Routing Strip */}
-      <div className="px-6 py-2.5 bg-slate-950 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs shrink-0">
+      <div className="px-3 sm:px-6 py-2.5 bg-slate-950 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs shrink-0">
         <div className="flex flex-wrap items-center gap-2.5">
           <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
             <Tag className="w-3.5 h-3.5 text-blue-400" />
@@ -3214,45 +3243,12 @@ export const POWModalContent: React.FC<PowModalProps> = ({
             </div>
           </div>
 
-          {/* Purpose Switch */}
-          <div className="flex items-center bg-slate-900 p-0.5 rounded-lg border border-slate-800 ml-1">
-            <button
-              type="button"
-              onClick={() => {
-                setProcurementPurpose("BIDDING");
-                handleSaveState(undefined, undefined, undefined, undefined, {
-                  procurementPurpose: "BIDDING",
-                });
-              }}
-              className={`px-2.5 py-1 rounded text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer ${
-                procurementPurpose === "BIDDING"
-                  ? "bg-blue-600 text-white shadow"
-                  : "text-slate-400 hover:text-white"
-              }`}
-            >
-              <span>🎯 For Public Bidding (Section VI)</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setProcurementPurpose("DIRECT_PURCHASE");
-                handleSaveState(undefined, undefined, undefined, undefined, {
-                  procurementPurpose: "DIRECT_PURCHASE",
-                });
-              }}
-              className={`px-2.5 py-1 rounded text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer ${
-                procurementPurpose === "DIRECT_PURCHASE"
-                  ? "bg-emerald-600 text-white shadow"
-                  : "text-slate-400 hover:text-white"
-              }`}
-            >
-              <span>📦 For Direct Purchase (Delivery Receipt)</span>
-            </button>
-          </div>
         </div>
 
         {/* Approval Status & Role-Based Actions */}
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2 sm:gap-3 min-w-0 max-w-full">
+          {showApproval ? (
+          <>
           <div className="flex items-center gap-2">
             <span className="text-[11px] text-slate-400 font-medium">
               Approval:
@@ -3350,23 +3346,33 @@ export const POWModalContent: React.FC<PowModalProps> = ({
               )}
             </div>
           )}
-
-          {procurementPurpose === "BIDDING" && (
-            <button
-              type="button"
-              onClick={handleOpenOpportunityModal}
-              className="px-3 py-1 rounded-lg text-xs font-bold text-white bg-linear-to-r from-blue-600 via-indigo-600 to-purple-600 hover:from-blue-500 hover:to-indigo-500 shadow-md shadow-indigo-600/25 flex items-center gap-1.5 cursor-pointer transition hover:scale-105 active:scale-95 border border-indigo-400/30"
-              title="Create Bidding Opportunity in Opportunity Finder & Upload PhilGEPS PDF"
-            >
-              <FolderPlus className="w-3.5 h-3.5 text-amber-300" />
-              <span>Create Opportunity &amp; PhilGEPS PDF ➔</span>
-            </button>
+          </>
+          ) : (
+            /* Single-user tenant: no approval row / AMO-President check, just prepared by the owner. */
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] text-slate-400 font-medium">
+                Prepared by: {currentUser?.fullName || preparedByName}
+              </span>
+              {(
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleApproveAndSync("Prepared and issued by the company owner")
+                  }
+                  className="px-3 py-1 rounded-lg text-xs font-bold text-white bg-slate-700 hover:bg-slate-600 border border-slate-600 flex items-center gap-1.5 cursor-pointer transition"
+                  title="Generate the Delivery Receipt for this direct purchase"
+                >
+                  <ArrowRight className="w-3.5 h-3.5" />
+                  <span>Generate Delivery Receipt</span>
+                </button>
+              )}
+            </div>
           )}
         </div>
       </div>
 
       {/* Statutory Tax Regime & BIR Withholding Deductions Bar */}
-      <div className="px-6 py-2 bg-slate-900/90 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs shrink-0">
+      <div className="px-3 sm:px-6 py-2 bg-slate-900/90 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs shrink-0">
         <div className="flex flex-wrap items-center gap-4">
           {/* VAT Status Switch */}
           <div className="flex items-center gap-1.5">
@@ -3393,9 +3399,9 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                     ? "bg-blue-600 text-white shadow"
                     : "text-slate-400 hover:text-white"
                 }`}
-                title="VATable: Net Base = Direct Cost / 1.12; 5% Final Withholding VAT applies"
+                title="VATable: 12% VAT is added on top of the subtotal of each line"
               >
-                <span>🏢 VATable (Base: Direct Cost / 1.12)</span>
+                <span>🏢 VATable (12% VAT on top)</span>
               </button>
               <button
                 type="button"
@@ -3483,7 +3489,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                 }`}
                 title="Infrastructure & Civil Works: 5% Final VAT + 2% EWT + Retention"
               >
-                <span>🏗️ Infra (5% VAT + 2% EWT)</span>
+                <span>🏗️ Infra (2% EW.TAX + 5% W.Tax)</span>
               </button>
             </div>
           </div>
@@ -3533,6 +3539,47 @@ export const POWModalContent: React.FC<PowModalProps> = ({
               </div>
             </div>
           </div>
+          {/* MCIT 2% on the final total - clickable ON / OFF */}
+          <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800 text-[11px]">
+            <button
+              type="button"
+              onClick={() => {
+                const next = !mcitOn;
+                setMcitOn(next);
+                handleSaveState(undefined, undefined, undefined, undefined, undefined, undefined, {
+                  mcitOn: next,
+                });
+              }}
+              aria-pressed={mcitOn}
+              className={`px-2 py-0.5 rounded text-[10px] font-black transition cursor-pointer ${
+                mcitOn ? "bg-rose-500 text-white shadow-sm" : "bg-slate-800 text-slate-400 hover:text-white"
+              }`}
+              title="MCIT (Minimum Corporate Income Tax) on the final total cost. OFF = no MCIT on any row. ON = each row uses its own MCIT% (default 2%)."
+            >
+              MCIT {mcitOn ? "ON" : "OFF"}
+            </button>
+          </div>
+
+          {/* OCM tier hint + reset to auto rates */}
+          <div className="flex items-center gap-1.5 bg-slate-950 px-2 py-1 rounded-lg border border-slate-800 text-[11px]">
+            <span
+              className="text-sky-300 font-semibold"
+              title="OCM (Overhead, Contingencies and Miscellaneous) tier by total direct cost: up to 5M = 12%, 5M-50M = 9%, 50M-150M = 7%, above 150M = 6%"
+            >
+              OCM tier: {ocmTier.rate}%
+            </span>
+            <span className="text-slate-500 hidden 2xl:inline">
+              (₱{fmtPeso(ocmBasis)} {ocmTier.label})
+            </span>
+            <button
+              type="button"
+              onClick={handleApplyAutoRatesAll}
+              className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[10px] font-bold text-slate-200 border border-slate-700 cursor-pointer"
+              title="Reset every row to automatic rates (OCM tier, W.Tax 5%, EW.Tax 1%/2%, VAT 12%, RET 5%, W.M 10%, Warranty 25%, Delivery 6%)"
+            >
+              Auto rates
+            </button>
+          </div>
         </div>
 
         {/* Live Statutory Tax Summary Pill */}
@@ -3540,14 +3587,14 @@ export const POWModalContent: React.FC<PowModalProps> = ({
           <span>
             Base:{" "}
             <strong className="text-white">
-              {taxType === "VATABLE" ? "DC ÷ 1.12" : "DC"}
+              {taxType === "VATABLE" ? "12% VAT on top" : "No VAT"}
             </strong>
           </span>
           <span className="text-slate-600">•</span>
           <span>
             Deductions:{" "}
             <strong className="text-emerald-400">
-              {taxType === "VATABLE" ? "5% VAT" : "0% VAT"}
+              {taxType === "VATABLE" ? "12% VAT" : "0% VAT"}
             </strong>{" "}
             +{" "}
             <strong className="text-purple-400">
@@ -3555,34 +3602,17 @@ export const POWModalContent: React.FC<PowModalProps> = ({
             </strong>{" "}
             + <strong className="text-amber-400">{retentionRate}% Ret</strong>
           </span>
-          <span className="text-slate-600">•</span>
-          <span>
-            Labor Deductions:{" "}
-            <strong className="text-blue-400">
-              ₱{fmtPeso(totals.laborTotalDeductions)}
-            </strong>
-          </span>
         </div>
       </div>
 
       {/* Sync Confirmation Banner */}
       {syncNotification && (
-        <div className="px-6 py-2.5 bg-emerald-950/70 border-b border-emerald-500/40 flex flex-wrap items-center justify-between gap-3 text-xs text-emerald-300 shrink-0">
+        <div className="px-3 sm:px-6 py-2.5 bg-emerald-950/70 border-b border-emerald-500/40 flex flex-wrap items-center justify-between gap-3 text-xs text-emerald-300 shrink-0">
           <div className="flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
             <span className="font-semibold">{syncNotification}</span>
           </div>
           <div className="flex items-center gap-2">
-            {procurementPurpose === "BIDDING" && (
-              <button
-                type="button"
-                onClick={handleOpenOpportunityModal}
-                className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center gap-1.5 shadow transition cursor-pointer"
-              >
-                <FolderPlus className="w-3.5 h-3.5 text-amber-200" />
-                <span>Upload PhilGEPS PDF &amp; Register Opportunity ➔</span>
-              </button>
-            )}
             <button
               onClick={() => setSyncNotification("")}
               className="p-1 text-emerald-400 hover:text-white cursor-pointer"
@@ -3594,8 +3624,8 @@ export const POWModalContent: React.FC<PowModalProps> = ({
       )}
 
       {/* Navigation Sub-Tabs */}
-      <div className="px-6 py-2 bg-slate-900/60 border-b border-slate-800 flex items-center justify-between shrink-0">
-        <div className="flex items-center gap-2">
+      <div className="px-3 sm:px-6 py-2 bg-slate-900/60 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2 max-w-full overflow-x-auto [&>button]:shrink-0 [&>button]:whitespace-nowrap">
           <button
             onClick={() => setActiveTab("matrix")}
             className={`px-3.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 cursor-pointer transition ${
@@ -3665,71 +3695,6 @@ export const POWModalContent: React.FC<PowModalProps> = ({
             </span>
           </button>
         </div>
-
-        {/* Project Quick Selector */}
-        {oppProjects.length > 0 && (
-          <div className="flex items-center gap-2">
-            <span className="text-[11px] text-slate-400 font-medium">Linked Project:</span>
-            <select
-              value={selectedOppId}
-              onChange={(e) => {
-                const id = e.target.value;
-                setSelectedOppId(id);
-                if (!id) {
-                  // User selected not to link / standalone
-                  handleSaveState(undefined, undefined, undefined, undefined, { selectedOppId: "" });
-                  return;
-                }
-                const found = oppProjects.find((p) => p.id === id);
-                if (found) {
-                  setProjectTitle(found.title);
-                  setProjectRefNo(found.refNo);
-                  setRfqNumber(`RFQ-${found.refNo}`);
-                  setProcuringEntity(found.procuringEntity);
-                  const amt = Number(
-                    (found as any).abc || (found as any).contractAmount || 0,
-                  );
-                  if (amt > 0) setAppropriationAmount(amt * 1.05);
-                  handleSaveState(undefined, undefined, undefined, undefined, { selectedOppId: id });
-                }
-              }}
-              className={`border rounded-lg px-2.5 py-1 text-xs max-w-xs truncate transition font-medium cursor-pointer ${
-                selectedOppId
-                  ? "bg-slate-950 border-emerald-500/50 text-emerald-300 ring-1 ring-emerald-500/20"
-                  : "bg-slate-950 border-slate-700 text-slate-300"
-              }`}
-              title={
-                selectedOppId
-                  ? "Linked to Bidding Opportunity (click to change or choose not to link)"
-                  : "Standalone document not linked to any project (select a project to link)"
-              }
-            >
-              <option value="">-- Do Not Link / Standalone (Unlinked) --</option>
-              {oppProjects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.refNo} - {p.title}
-                </option>
-              ))}
-            </select>
-            {selectedOppId ? (
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedOppId("");
-                  handleSaveState(undefined, undefined, undefined, undefined, { selectedOppId: "" });
-                }}
-                className="px-2 py-1 rounded-md text-[11px] font-medium text-amber-400 hover:text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 cursor-pointer transition flex items-center gap-1"
-                title="Unlink this project (switch to standalone)"
-              >
-                <span>✕ Unlink</span>
-              </button>
-            ) : (
-              <span className="text-[10px] px-2 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700 font-mono">
-                Standalone
-              </span>
-            )}
-          </div>
-        )}
       </div>
 
       {/* Main Content Body */}
@@ -3743,6 +3708,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
             <input
               type="text"
               value={procuringEntity}
+              placeholder="e.g. Department / LGU / Agency name"
               onChange={(e) => {
                 setProcuringEntity(e.target.value);
                 handleSaveState();
@@ -3758,6 +3724,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
             <input
               type="text"
               value={implementingOffice}
+              placeholder="e.g. Implementing office / end-user"
               onChange={(e) => {
                 setImplementingOffice(e.target.value);
                 handleSaveState();
@@ -3773,6 +3740,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
             <input
               type="text"
               value={projectTitle}
+              placeholder="e.g. Name of the project or scope"
               onChange={(e) => {
                 setProjectTitle(e.target.value);
                 handleSaveState();
@@ -3781,23 +3749,22 @@ export const POWModalContent: React.FC<PowModalProps> = ({
             />
           </div>
 
-          <div>
-            <label className="block text-[11px] font-semibold text-slate-400 uppercase mb-1">
-              {docMode === "POW"
-                ? "Project Ref / Contract ID"
-                : "RFQ / Canvass Reference No."}
-            </label>
-            <input
-              type="text"
-              value={docMode === "POW" ? projectRefNo : rfqNumber}
-              onChange={(e) => {
-                if (docMode === "POW") setProjectRefNo(e.target.value);
-                else setRfqNumber(e.target.value);
-                handleSaveState();
-              }}
-              className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono"
-            />
-          </div>
+          <RefNoField
+            label={docMode === "POW" ? "Project Ref / Contract ID" : "RFQ / Quotation Reference No."}
+            value={projectRefNo}
+            auto={refAuto}
+            letters={refLetters}
+            sourceLabel="procuring entity"
+            onEdit={(v) => {
+              setProjectRefNo(v);
+              setRefAuto(false);
+            }}
+            onAuto={() => setRefAuto(true)}
+            onLetters={(n) => {
+              setRefLetters(n);
+              setRefAuto(true);
+            }}
+          />
 
           <div>
             <label className="block text-[11px] font-semibold text-slate-400 uppercase mb-1">
@@ -3806,6 +3773,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
             <input
               type="text"
               value={projectLocation}
+              placeholder="e.g. City / Province"
               onChange={(e) => {
                 setProjectLocation(e.target.value);
                 handleSaveState();
@@ -3823,6 +3791,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
             <input
               type="text"
               value={docMode === "POW" ? projectDurationDays : priceValidity}
+              placeholder="e.g. 150 Calendar Days"
               onChange={(e) => {
                 if (docMode === "POW") setProjectDurationDays(e.target.value);
                 else setPriceValidity(e.target.value);
@@ -3839,6 +3808,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
             <input
               type="text"
               value={docMode === "POW" ? sourceOfFunds : deliveryPeriod}
+              placeholder="e.g. Source of funds / delivery period"
               onChange={(e) => {
                 if (docMode === "POW") setSourceOfFunds(e.target.value);
                 else setDeliveryPeriod(e.target.value);
@@ -3849,8 +3819,88 @@ export const POWModalContent: React.FC<PowModalProps> = ({
           </div>
         </div>
 
+        {/* ABC, discount, taxes, logo */}
+        <div className="p-4 rounded-xl bg-slate-900/80 border border-slate-800 grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+          <AbcField
+            mode={abcMode}
+            manual={appropriationAmount}
+            powTotal={totals.grandTotal}
+            value={abcValue}
+            onMode={setAbcMode}
+            onManual={setAppropriationAmount}
+          />
+          <div className="space-y-3">
+            <DiscountField
+              value={discount}
+              onChange={setDiscount}
+              note={`off the materials before taxes${discountAlloc.discount > 0 ? `: -₱${fmtPeso(discountAlloc.discount)}` : ""}`}
+            />
+            <LogoField
+              logo={logo}
+              useTenantLogo={useTenantLogo}
+              tenantLogo={tenant?.logoUrl}
+              tenantId={tenant?.id}
+              onChange={(v) => {
+                setLogo(v.logo);
+                setUseTenantLogo(v.useTenantLogo);
+              }}
+            />
+          </div>
+          <div className="md:col-span-2">
+            <TaxesPanel
+              vatable={taxType === "VATABLE"}
+              onVatable={(v) => setTaxType(v ? "VATABLE" : "NON_VAT")}
+              mcitOn={mcitOn}
+              onMcit={setMcitOn}
+              excluded={excludedTaxes}
+              onToggle={(k, included) =>
+                setExcludedTaxes((cur) => (included ? cur.filter((x) => x !== k) : cur.includes(k) ? cur : [...cur, k]))
+              }
+            />
+          </div>
+        </div>
+
+        {/* STEP 0: Goods or Infra - asked once, before the matrix is created */}
+        {activeTab === "matrix" && !scopeChosen && (
+          <div className="p-8 rounded-2xl bg-slate-900 border border-blue-500/40 shadow-xl max-w-3xl mx-auto text-center space-y-5">
+            <Layers className="w-8 h-8 text-blue-400 mx-auto" />
+            <div>
+              <h3 className="text-base font-bold text-white">
+                Is this POW for Goods or Infrastructure?
+              </h3>
+              <p className="text-xs text-slate-400 mt-1">
+                Pick one before the matrix is created. Every rate below is then computed automatically
+                (EW.Tax 1% Goods / 2% Infra, W.Tax 5%, VAT 12%, Retention 5%, W.M 10%, Warranty 25%,
+                Delivery 6%, OCM by amount tier, MCIT 2%). You can still edit any row afterwards.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <button
+                type="button"
+                onClick={() => handleChooseScope("GOODS")}
+                className={`p-5 rounded-xl border text-left cursor-pointer transition hover:bg-slate-800 ${
+                  projectTaxCategory === "GOODS" ? "border-purple-500 bg-purple-500/10" : "border-slate-700 bg-slate-950"
+                }`}
+              >
+                <span className="block text-sm font-bold text-purple-300">📦 Goods &amp; Services</span>
+                <span className="block text-[11px] text-slate-400 mt-1">EW.Tax 1% · supply of equipment, IT, general goods</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleChooseScope("INFRA")}
+                className={`p-5 rounded-xl border text-left cursor-pointer transition hover:bg-slate-800 ${
+                  projectTaxCategory === "INFRA" ? "border-indigo-500 bg-indigo-500/10" : "border-slate-700 bg-slate-950"
+                }`}
+              >
+                <span className="block text-sm font-bold text-indigo-300">🏗️ Infrastructure</span>
+                <span className="block text-[11px] text-slate-400 mt-1">EW.Tax 2% · civil works, roads, buildings</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* TAB 1: MASTER MATRIX (POW OR QUOTATION) */}
-        {activeTab === "matrix" && (
+        {activeTab === "matrix" && scopeChosen && (
           <div className="space-y-4">
             {/* Toolbar */}
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -3862,8 +3912,11 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                   <>
                     <button
                       onClick={() => {
-                        setItems(PRESET_ROAD_DRAINAGE);
-                        handleSaveState(PRESET_ROAD_DRAINAGE);
+                        {
+                          const next = applyAutoRates(PRESET_ROAD_DRAINAGE, projectTaxCategory);
+                          setItems(next);
+                          handleSaveState(next);
+                        }
                       }}
                       className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-xs text-blue-400 border border-slate-700 cursor-pointer"
                     >
@@ -3871,8 +3924,11 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                     </button>
                     <button
                       onClick={() => {
-                        setItems(PRESET_GOODS_QUOTATION);
-                        handleSaveState(PRESET_GOODS_QUOTATION);
+                        {
+                          const next = applyAutoRates(PRESET_GOODS_QUOTATION, projectTaxCategory);
+                          setItems(next);
+                          handleSaveState(next);
+                        }
                       }}
                       className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-xs text-purple-400 border border-slate-700 cursor-pointer"
                     >
@@ -3883,8 +3939,11 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                   <>
                     <button
                       onClick={() => {
-                        setItems(PRESET_GOODS_QUOTATION);
-                        handleSaveState(PRESET_GOODS_QUOTATION);
+                        {
+                          const next = applyAutoRates(PRESET_GOODS_QUOTATION, projectTaxCategory);
+                          setItems(next);
+                          handleSaveState(next);
+                        }
                       }}
                       className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-xs text-emerald-400 border border-slate-700 cursor-pointer"
                     >
@@ -3892,8 +3951,11 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                     </button>
                     <button
                       onClick={() => {
-                        setItems(PRESET_ROAD_DRAINAGE);
-                        handleSaveState(PRESET_ROAD_DRAINAGE);
+                        {
+                          const next = applyAutoRates(PRESET_ROAD_DRAINAGE, projectTaxCategory);
+                          setItems(next);
+                          handleSaveState(next);
+                        }
                       }}
                       className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-xs text-blue-400 border border-slate-700 cursor-pointer"
                     >
@@ -3904,45 +3966,18 @@ export const POWModalContent: React.FC<PowModalProps> = ({
               </div>
 
               <div className="flex items-center gap-2 flex-wrap">
-                <label
-                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800/80 border border-slate-700 text-xs text-slate-300 cursor-pointer select-none hover:bg-slate-700/80 transition"
-                  title="When checked, row Labor Cost is automatically calculated from Material Cost using the active labor percentage"
-                >
-                  <input
-                    type="checkbox"
-                    checked={autoSyncLaborWithMaterials}
-                    onChange={(e) => {
-                      const checked = e.target.checked;
-                      setAutoSyncLaborWithMaterials(checked);
-                      if (checked) {
-                        handleApplyLaborPercentageToAll(laborPercentage);
-                      }
-                    }}
-                    className="rounded border-slate-600 text-blue-500 focus:ring-0 w-3.5 h-3.5"
-                  />
-                  <span className="text-[11px] font-medium flex items-center gap-1">
-                    <span>Auto-derive Labor ({laborPercentage}%)</span>
-                  </span>
-                </label>
-
                 <button
                   type="button"
-                  onClick={() => handleAddLaborCostItem()}
-                  className="px-3 py-1.5 rounded-lg text-xs font-semibold text-white bg-linear-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 flex items-center gap-1.5 cursor-pointer shadow border border-blue-400/40 transition"
-                  title={`Add dedicated Labor Cost item computed as ${laborPercentage}% of materials with words description`}
-                >
-                  <Briefcase className="w-3.5 h-3.5 text-blue-200" />
-                  <span>+ Add Labor Cost Item ({laborPercentage}%)</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setShowLaborModal(true)}
+                  onClick={openLaborModal}
                   className="px-3 py-1.5 rounded-lg text-xs font-semibold text-blue-300 bg-slate-800 hover:bg-slate-700 border border-blue-500/40 hover:border-blue-400 flex items-center gap-1.5 cursor-pointer transition shadow"
-                  title="Configure Labor Cost percentage (e.g. 10%, 25%, 35%) and editable words descriptions"
+                  title="Add labor: description, % of materials or a fixed amount, with the amount in words"
                 >
                   <Sparkles className="w-3.5 h-3.5 text-blue-400" />
-                  <span>⚡ Labor Cost (% &amp; Words)</span>
+                  <span>
+                    {labor && totals.laborLine
+                      ? `Labor ₱${fmtPeso(totals.laborLine.base)} (edit)`
+                      : "Add Labor"}
+                  </span>
                 </button>
 
                 <button
@@ -3961,9 +3996,24 @@ export const POWModalContent: React.FC<PowModalProps> = ({
               </div>
             </div>
 
+            <PowWatermarkControl
+              value={watermark}
+              onChange={handleWatermarkChange}
+              lines={buildWatermarkLines(procuringEntity, projectTitle, projectRefNo)}
+            />
+
+            <PowAttachments
+              attachments={attachments}
+              busy={attachBusy}
+              onAdd={handleAttachFiles}
+              onView={handleViewAttachment}
+              onRemove={handleRemoveAttachment}
+            />
+
             {/* Matrix Table */}
             <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-900/60 shadow">
-              <table className="w-full text-left border-collapse text-xs">
+              {/* min width: with the rate columns the table scrolls sideways instead of squeezing Item No./Qty/Unit */}
+              <table className={`w-full text-left border-collapse text-xs ${docMode === "POW" ? "min-w-[1560px]" : ""}`}>
                 <thead>
                   <tr className="bg-slate-800/90 text-[11px] text-slate-300 uppercase border-b border-slate-700">
                     <th className="p-2.5 w-20">Item No.</th>
@@ -3983,14 +4033,14 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                       <>
                         <th
                           className="p-2.5 text-right w-36 cursor-pointer hover:text-white"
-                          title="Direct Cost (EDC) = Material (Base) + Labor + Equipment. Click any row to expand breakdown editor."
+                          title="Direct Cost (EDC) = Materials. Click any row to expand the breakdown editor."
                         >
                           <div>Direct Cost ▾</div>
                           <div className="text-[8px] font-normal text-blue-300 normal-case">
-                            Mat + Lab ({laborPercentage}%)
+                            Materials
                           </div>
                         </th>
-                        <th className="p-2.5 text-right w-16">OCM%</th>
+                        <th className="p-2.5 text-right w-16" title="Overhead, Contingencies and Miscellaneous: auto 12% up to 5M, 9% to 50M, 7% to 150M, 6% above">OCM%</th>
                         <th className="p-2.5 text-right w-16">W.Tax%</th>
                         <th className="p-2.5 text-right w-16">EW.TAX%</th>
                         <th className="p-2.5 text-right w-16">VAT%</th>
@@ -4002,9 +4052,21 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                         </th>
                         <th
                           className="p-2.5 text-right w-16"
-                          title="Warranty Mark Up % (W.M)"
+                          title="W.M mark up on materials % (default 10%)"
                         >
                           W.M%
+                        </th>
+                        <th
+                          className="p-2.5 text-right w-16"
+                          title="Warranty (equipment) % - default 25% of materials"
+                        >
+                          Warr.%
+                        </th>
+                        <th
+                          className="p-2.5 text-right w-16"
+                          title="Delivery / shipping % of direct cost - default 6%"
+                        >
+                          Deliv.%
                         </th>
                       </>
                     ) : (
@@ -4016,6 +4078,14 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                       </>
                     )}
                     <th className="p-2.5 text-right w-28">Total Cost</th>
+                    {docMode === "POW" && (
+                      <th
+                        className="p-2.5 text-right w-16"
+                        title="MCIT % of the final total cost (default 2%). Only applies while the MCIT switch is ON."
+                      >
+                        MCIT%
+                      </th>
+                    )}
                     {docMode === "POW" && (
                       <th className="p-2.5 text-right w-28">Unit Cost</th>
                     )}
@@ -4108,7 +4178,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                                   ? "bg-blue-600/30 text-blue-300 border-blue-500/50 ring-1 ring-blue-500/30"
                                   : "text-slate-200 border-transparent hover:text-white hover:bg-slate-800 hover:border-slate-700"
                               }`}
-                              title="Click to view and edit Materials (Base), Labor, and Equipment breakdown"
+                              title="Click to view and edit the Materials (Base) breakdown"
                             >
                               <div className="flex items-center gap-1">
                                 <span className="font-bold">₱{fmtPeso(row.directCost)}</span>
@@ -4121,23 +4191,43 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                                 />
                               </div>
                               <span className="text-[9px] text-slate-400 font-mono">
-                                Mat: ₱{fmtPeso(row.materialCost)} | Lab: ₱{fmtPeso(row.laborCost)}
+                                Materials: ₱{fmtPeso(row.materialCost)}
                               </span>
                             </button>
                           </td>
                           <td className="p-2 text-right">
-                            <input
-                              type="number"
-                              value={row.ocmRate}
-                              onChange={(e) =>
-                                handleUpdateItem(
-                                  row.id,
-                                  "ocmRate",
-                                  parseFloat(e.target.value) || 0,
-                                )
-                              }
-                              className="w-12 bg-slate-950 border border-slate-800 rounded px-1 py-1 text-xs text-right text-slate-300 font-mono"
-                            />
+                            <div className="flex items-center justify-end gap-0.5">
+                              <input
+                                type="number"
+                                value={row.ocmRate}
+                                onChange={(e) =>
+                                  handleUpdateItemMultiple(row.id, {
+                                    ocmRate: parseFloat(e.target.value) || 0,
+                                    ocmAuto: false,
+                                  })
+                                }
+                                className={`w-12 bg-slate-950 border rounded px-1 py-1 text-xs text-right font-mono ${
+                                  row.ocmAuto
+                                    ? "border-sky-600/60 text-sky-300"
+                                    : "border-slate-800 text-slate-300"
+                                }`}
+                                title={
+                                  row.ocmAuto
+                                    ? `Auto OCM tier ${ocmTier.rate}% (${ocmTier.label}). Type to override.`
+                                    : "Manual OCM. Click A to follow the tier again."
+                                }
+                              />
+                              {!row.ocmAuto && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleUpdateItem(row.id, "ocmAuto", true)}
+                                  className="text-[9px] font-black text-sky-400 hover:text-sky-200 cursor-pointer"
+                                  title={`Back to auto tier (${ocmTier.rate}%)`}
+                                >
+                                  A
+                                </button>
+                              )}
+                            </div>
                           </td>
                           <td className="p-2 text-right">
                             <input
@@ -4181,7 +4271,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                                 )
                               }
                               className="w-12 bg-slate-950 border border-slate-800 rounded px-1 py-1 text-xs text-right text-slate-300 font-mono"
-                              title="VAT % (derived from Direct Cost ÷ 1.12)"
+                              title="VAT % (12%, added on top of the row subtotal)"
                             />
                           </td>
                           <td className="p-2 text-right">
@@ -4214,7 +4304,37 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                                 )
                               }
                               className="w-12 bg-slate-950 border border-slate-800 rounded px-1 py-1 text-xs text-right text-slate-300 font-mono"
-                              title="Warranty Mark Up % (W.M)"
+                              title="W.M mark up on materials % (default 10%)"
+                            />
+                          </td>
+                          <td className="p-2 text-right">
+                            <input
+                              type="number"
+                              value={row.equipWarrantyRate}
+                              onChange={(e) =>
+                                handleUpdateItem(
+                                  row.id,
+                                  "equipWarrantyRate",
+                                  parseFloat(e.target.value) || 0,
+                                )
+                              }
+                              className="w-12 bg-slate-950 border border-slate-800 rounded px-1 py-1 text-xs text-right text-slate-300 font-mono"
+                              title="Warranty (equipment) % of materials (default 25%)"
+                            />
+                          </td>
+                          <td className="p-2 text-right">
+                            <input
+                              type="number"
+                              value={row.deliveryRate}
+                              onChange={(e) =>
+                                handleUpdateItem(
+                                  row.id,
+                                  "deliveryRate",
+                                  parseFloat(e.target.value) || 0,
+                                )
+                              }
+                              className="w-12 bg-slate-950 border border-slate-800 rounded px-1 py-1 text-xs text-right text-slate-300 font-mono"
+                              title="Delivery % of direct cost (default 6%)"
                             />
                           </td>
                         </>
@@ -4252,6 +4372,31 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                       </td>
                       {docMode === "POW" && (
                         <td className="p-2 text-right">
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.5"
+                            value={row.mcitRate}
+                            onChange={(e) =>
+                              handleUpdateItem(
+                                row.id,
+                                "mcitRate",
+                                parseFloat(e.target.value) || 0,
+                              )
+                            }
+                            className={`w-12 bg-slate-950 border border-slate-800 rounded px-1 py-1 text-xs text-right font-mono ${
+                              mcitOn ? "text-rose-300" : "text-slate-600"
+                            }`}
+                            title={
+                              mcitOn
+                                ? `MCIT ${row.mcitRate}% of this row's final total = ₱${fmtPeso(row.mcitCost)}`
+                                : "MCIT switch is OFF: no MCIT on this row"
+                            }
+                          />
+                        </td>
+                      )}
+                      {docMode === "POW" && (
+                        <td className="p-2 text-right">
                           <UnitCostInput
                             calculatedValue={row.unitCost}
                             customValue={row.customUnitCost}
@@ -4276,10 +4421,10 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                       </td>
                     </tr>
 
-                    {/* Collapsible Direct Cost Breakdown Editor (Materials, Labor, Equipment) */}
+                    {/* Collapsible Direct Cost Breakdown Editor (Materials only) */}
                     {expandedCostId === row.id && docMode === "POW" && (
                       <tr className="bg-slate-950/90 border-b border-blue-500/40">
-                        <td colSpan={15} className="p-3">
+                        <td colSpan={18} className="p-3">
                           <div className="flex flex-wrap items-center justify-between gap-4 bg-slate-900/90 p-3 rounded-xl border border-slate-800 shadow-inner">
                             <div className="flex items-center gap-2">
                               <span className="w-2.5 h-2.5 rounded-full bg-blue-400 animate-pulse" />
@@ -4288,7 +4433,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                                   Item {row.itemNo} Direct Cost Breakdown:
                                 </span>
                                 <span className="text-[9px] text-slate-400">
-                                  Total Materials is the base for Labor ({laborPercentage}%) &amp; statutory taxes
+                                  Materials are the base for every rate and statutory tax
                                 </span>
                               </div>
                             </div>
@@ -4307,75 +4452,15 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                                         materialCost: newMat,
                                         ...(row.customUnitCost !== undefined ? { customUnitCost: undefined } : {}),
                                       };
-                                      if (autoSyncLaborWithMaterials) {
-                                        updates.laborCost = Math.round(newMat * (laborPercentage / 100));
-                                      }
                                       handleUpdateItemMultiple(row.id, updates);
                                     }}
                                     className="w-28 bg-transparent text-xs text-right font-mono text-white focus:outline-none"
-                                    title="Material Cost for this item (Primary base for Labor and Taxes)"
+                                    title="Material Cost for this item (base for every rate and tax)"
                                   />
                                 </div>
                                 <span className="text-[9px] text-slate-500">
                                   Primary Goods Base
                                 </span>
-                              </div>
-
-                              <div className="flex flex-col gap-1 bg-slate-950 px-2.5 py-1.5 rounded-lg border border-slate-800">
-                                <div className="flex items-center gap-1.5">
-                                  <label className="text-[11px] font-bold text-emerald-300">
-                                    👷 Labor ({row.materialCost > 0 ? Math.round(((row.laborCost || 0) / row.materialCost) * 100) : 0}% of Mat):
-                                  </label>
-                                  <span className="text-slate-500 text-xs">₱</span>
-                                  <input
-                                    type="number"
-                                    value={row.laborCost}
-                                    onChange={(e) => {
-                                      const newLabor = parseFloat(e.target.value) || 0;
-                                      handleUpdateItemMultiple(row.id, {
-                                        laborCost: newLabor,
-                                        ...(row.customUnitCost !== undefined ? { customUnitCost: undefined } : {}),
-                                      });
-                                    }}
-                                    className="w-28 bg-transparent text-xs text-right font-mono text-white focus:outline-none"
-                                    title="Labor Cost for this item (Derived from Materials)"
-                                  />
-                                </div>
-                                <div className="flex items-center gap-1 pt-0.5 border-t border-slate-800/80">
-                                  <span className="text-[9px] text-slate-500 font-semibold uppercase">Set % of Mat:</span>
-                                  {[10, 15, 20, 25, 30, 35, 40].map((pct) => (
-                                    <button
-                                      key={`row-pct-${row.id}-${pct}`}
-                                      type="button"
-                                      onClick={() => handleApplyLaborPercentageToRow(row.id, pct)}
-                                      className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold transition cursor-pointer ${
-                                        row.materialCost > 0 && Math.round(((row.laborCost || 0) / row.materialCost) * 100) === pct
-                                          ? "bg-blue-600 text-white shadow"
-                                          : "bg-slate-800 hover:bg-blue-600 text-slate-300 hover:text-white"
-                                      }`}
-                                      title={`Set labor to ${pct}% of material cost (₱${fmtPeso(Math.round((row.materialCost || 0) * (pct / 100)))})`}
-                                    >
-                                      {pct}%
-                                    </button>
-                                  ))}
-                                </div>
-                              </div>
-
-                              <div className="flex items-center gap-1.5 bg-slate-950 px-2 py-1 rounded-lg border border-slate-800">
-                                <label className="text-[11px] font-semibold text-slate-400">🚜 Equipment:</label>
-                                <span className="text-slate-500 text-xs">₱</span>
-                                <input
-                                  type="number"
-                                  value={row.equipmentCost}
-                                  onChange={(e) => {
-                                    handleUpdateItemMultiple(row.id, {
-                                      equipmentCost: parseFloat(e.target.value) || 0,
-                                      ...(row.customUnitCost !== undefined ? { customUnitCost: undefined } : {}),
-                                    });
-                                  }}
-                                  className="w-28 bg-transparent text-xs text-right font-mono text-white focus:outline-none"
-                                  title="Equipment Rental & Operating Cost (feeds Equipment Total in Section A)"
-                                />
                               </div>
                             </div>
 
@@ -4402,6 +4487,81 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                     )}
                   </React.Fragment>
                 ))}
+                {labor && totals.laborLine && (
+                  <tr className="bg-sky-950/50 border-t-2 border-sky-500/40 font-bold" data-testid="total-material-row">
+                    <td
+                      colSpan={docMode === "POW" ? 13 : 7}
+                      className="p-2.5 text-right uppercase text-xs text-sky-300"
+                    >
+                      Total Material Cost
+                    </td>
+                    <td className="p-2.5 text-right font-mono text-sm text-white whitespace-nowrap">
+                      ₱{fmtPeso(totals.totalMaterial)}
+                    </td>
+                    <td colSpan={docMode === "POW" ? 4 : 2} />
+                  </tr>
+                )}
+                {labor && totals.laborLine && (
+                  <tr className="bg-blue-950/30 border-t border-blue-500/30">
+                    <td className="p-2 font-mono text-xs text-blue-300">Labor</td>
+                    <td className="p-2 text-xs text-slate-200" colSpan={docMode === "QUOTATION" ? 2 : 1}>
+                      {labor.description}
+                      <span className="block text-[10px] text-blue-300 font-mono">
+                        {totals.laborLine.pctText}
+                      </span>
+                    </td>
+                    <td className="p-2 text-center font-mono text-xs">1</td>
+                    <td className="p-2 text-center text-xs text-slate-300">l.s.</td>
+                    {docMode === "POW" ? (
+                      <>
+                        <td className="p-2 text-right font-mono text-xs text-slate-200">
+                          ₱{fmtPeso(totals.laborLine.base)}
+                        </td>
+                        <td colSpan={8} className="p-2 text-center text-[10px] text-slate-400 font-mono">
+                          OCM {totals.laborLine.rates.ocmRate}% · W.Tax {totals.laborLine.rates.wTaxRate}% · EW.Tax{" "}
+                          {totals.laborLine.rates.ewTaxRate}% · VAT {pricingOpts.vatable ? totals.laborLine.rates.vatRate : 0}% ·
+                          RET {totals.laborLine.rates.retentionRate}%
+                        </td>
+                      </>
+                    ) : (
+                      <>
+                        <td className="p-2 text-right font-mono text-xs text-emerald-300">
+                          ₱{fmtPeso(totals.laborLine.result.unitCost)}
+                        </td>
+                        <td className="p-2 text-center text-xs text-slate-400">-</td>
+                      </>
+                    )}
+                    <td className="p-2 text-right font-mono font-bold text-white">
+                      ₱{fmtPeso(totals.laborLine.result.totalCost)}
+                    </td>
+                    {docMode === "POW" && (
+                      <td className="p-2 text-right font-mono text-xs text-rose-300">
+                        {mcitOn ? `${totals.laborLine.rates.mcitRate}%` : "OFF"}
+                      </td>
+                    )}
+                    {docMode === "POW" && (
+                      <td className="p-2 text-right font-mono text-xs text-slate-200">
+                        ₱{fmtPeso(totals.laborLine.result.unitCost)}
+                      </td>
+                    )}
+                    <td className="p-2 text-center font-mono text-[11px] text-blue-400">
+                      {totals.grandTotal > 0
+                        ? ((totals.laborLine.result.totalCost / totals.grandTotal) * 100).toFixed(2)
+                        : "0.00"}
+                      %
+                    </td>
+                    <td className="p-2 text-center">
+                      <button
+                        type="button"
+                        onClick={handleRemoveLabor}
+                        className="p-1 rounded text-red-400 hover:text-red-300 hover:bg-red-500/20 cursor-pointer"
+                        title="Remove labor"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </td>
+                  </tr>
+                )}
                 </tbody>
                 <tfoot>
                   <tr className="bg-slate-900 font-bold border-t-2 border-slate-700 text-xs">
@@ -4419,7 +4579,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                           ₱{fmtPeso(totals.totalDirect)}
                         </td>
                         <td
-                          colSpan={6}
+                          colSpan={8}
                           className="p-3 text-right font-mono text-amber-400"
                         >
                           ₱{fmtPeso(totals.totalIndirect)}
@@ -4430,6 +4590,11 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                     <td className="p-3 text-right font-mono text-emerald-400 text-sm">
                       ₱{fmtPeso(totals.grandTotal)}
                     </td>
+                    {docMode === "POW" && (
+                      <td className="p-3 text-right font-mono text-rose-300 text-[11px]">
+                        {mcitOn ? `₱${fmtPeso(totals.totalMcit)}` : ""}
+                      </td>
+                    )}
                     {docMode === "POW" && <td></td>}
                     <td className="p-3 text-center font-mono text-blue-400">
                       100.00%
@@ -4440,7 +4605,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
               </table>
             </div>
 
-            {/* Quick Direct Cost Details & Statutory Tax / Labor Deductions Panel */}
+            {/* Quick Direct Cost Details & Statutory Tax Panel */}
             <div className="space-y-3">
               {/* Direct Cost Components & Total */}
               <div className="p-4 rounded-xl bg-slate-900/80 border border-slate-800 flex flex-wrap items-center justify-between gap-4">
@@ -4458,33 +4623,20 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                       ₱{fmtPeso(totals.totalMaterial)}
                     </span>
                     <span className="text-[9px] text-slate-400 block">
-                      Primary origin for labor &amp; taxes
+                      Base for every rate &amp; tax
                     </span>
                   </div>
-                  <div>
-                    <div className="flex items-center gap-1.5">
+                  {totals.laborLine && (
+                    <div>
                       <span className="text-[10px] uppercase text-emerald-400 block font-bold tracking-wider">
                         Total Labor
                       </span>
-                      <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                        {laborPercentage}% of Mat
+                      <span className="font-mono text-sm font-bold text-white">
+                        ₱{fmtPeso(totals.laborLine.base)}
                       </span>
+                      <span className="text-[9px] text-slate-400 block">{totals.laborLine.pctText}</span>
                     </div>
-                    <span className="font-mono text-sm font-bold text-white">
-                      ₱{fmtPeso(totals.totalLabor)}
-                    </span>
-                    <span className="text-[9px] text-slate-400 block font-mono">
-                      ₱{fmtPeso(totals.totalMaterial)} × {laborPercentage}%
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-[10px] uppercase text-slate-400 block font-semibold">
-                      Total Equipment
-                    </span>
-                    <span className="font-mono text-sm font-bold text-white">
-                      ₱{fmtPeso(totals.totalEquipment)}
-                    </span>
-                  </div>
+                  )}
                   <div className="border-l border-slate-700 pl-6">
                     <span className="text-[10px] uppercase text-slate-400 block font-semibold">
                       Total Direct Cost (EDC)
@@ -4507,7 +4659,10 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                 </div>
               </div>
 
-              {/* Statutory Government Taxes & Retention Schedule (Direct Cost, Materials & Labor) */}
+              {/* Bottom summary: material, shipping, taxes, retention, markup, OCM (+ warranty, MCIT) */}
+              {renderPricingSummary("screen")}
+
+              {/* Statutory Government Taxes & Retention Schedule (Direct Cost & Materials) */}
               <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs space-y-3">
                 <div className="flex items-center justify-between border-b border-slate-800 pb-2">
                   <div className="flex items-center gap-2">
@@ -4531,7 +4686,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                   </span>
                 </div>
 
-                {/* Dual schedules: Materials Base Taxes & Labor Taxes side by side */}
+                {/* Dual schedules: Materials Base Taxes */}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px]">
                   {/* Materials Tax schedule */}
                   <div className="p-3 rounded-lg bg-slate-900/80 border border-slate-800 space-y-1.5">
@@ -4571,48 +4726,6 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                       <span>Net Materials Payable:</span>
                       <span className="font-mono">
                         ₱{fmtPeso(totals.netMaterialsPayable)}
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Labor Tax schedule */}
-                  <div className="p-3 rounded-lg bg-slate-900/80 border border-slate-800 space-y-1.5">
-                    <div className="flex items-center justify-between border-b border-slate-800 pb-1">
-                      <span className="font-bold text-emerald-300 uppercase text-[10px]">
-                        👷 Statutory Taxes on Labor ({laborPercentage}% of Mat)
-                      </span>
-                      <span className="font-mono font-bold text-slate-300 text-[10px]">
-                        Base: ₱{fmtPeso(totals.totalLabor)}
-                      </span>
-                    </div>
-                    <div className="flex justify-between text-slate-400">
-                      <span>Labor Base ({totals.isVatable ? "÷ 1.12" : "Full"}):</span>
-                      <span className="font-mono font-semibold text-slate-200">
-                        ₱{fmtPeso(totals.laborNetBase)}
-                      </span>
-                    </div>
-                    <div className="flex justify-between text-red-400">
-                      <span>5% Final VAT on Labor:</span>
-                      <span className="font-mono font-bold">
-                        - ₱{fmtPeso(totals.laborFinalVat5)}
-                      </span>
-                    </div>
-                    <div className="flex justify-between text-red-400">
-                      <span>{totals.ewtRate}% EWT (Labor &amp; Services):</span>
-                      <span className="font-mono font-bold">
-                        - ₱{fmtPeso(totals.laborEwt)}
-                      </span>
-                    </div>
-                    <div className="flex justify-between text-amber-400">
-                      <span>{totals.retentionRate}% Retention on Labor:</span>
-                      <span className="font-mono font-bold">
-                        - ₱{fmtPeso(totals.laborRetention)}
-                      </span>
-                    </div>
-                    <div className="flex justify-between pt-1 border-t border-slate-800 text-emerald-400 font-bold">
-                      <span>Net Take-Home Labor:</span>
-                      <span className="font-mono">
-                        ₱{fmtPeso(totals.netLaborPayable)}
                       </span>
                     </div>
                   </div>
@@ -4671,252 +4784,8 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                 </div>
               </div>
 
-              {/* Dedicated Direct Labor Cost Schedule at Bottom with Editable Percentage & Words Descriptions */}
-              <div className="p-4 rounded-xl bg-linear-to-r from-blue-950/40 via-slate-950 to-slate-950 border border-blue-500/30 text-xs space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
-                  <div className="flex items-center gap-2">
-                    <span className="w-2.5 h-2.5 rounded-full bg-blue-400 animate-pulse" />
-                    <span className="font-bold text-white uppercase text-[11px] tracking-wide">
-                      Direct Labor Cost &amp; Statutory Labor Taxes (At Bottom)
-                    </span>
-                    <span className="text-[10px] text-blue-300 bg-blue-950 px-2 py-0.5 rounded border border-blue-500/30 font-mono">
-                      Derived from Materials (₱{fmtPeso(totals.totalMaterial)})
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setShowLaborModal(true)}
-                      className="px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer shadow transition"
-                    >
-                      <Sparkles className="w-3 h-3" />
-                      <span>Configure Labor (% &amp; Words)</span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Interactive Labor Rate & Actions Bar */}
-                <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-900/90 p-3 rounded-lg border border-slate-800">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[11px] font-bold text-slate-300 flex items-center gap-1">
-                      <Percent className="w-3.5 h-3.5 text-blue-400" />
-                      <span>Labor Rate (% of Materials):</span>
-                    </span>
-                    <div className="flex items-center gap-1">
-                      {[10, 15, 20, 25, 30, 35, 40].map((pct) => (
-                        <button
-                          key={`bottom-pct-${pct}`}
-                          type="button"
-                          onClick={() => handleLaborRateChange(pct, true)}
-                          className={`px-2 py-0.5 rounded text-[11px] font-mono font-bold cursor-pointer transition ${
-                            laborPercentage === pct
-                              ? "bg-blue-600 text-white shadow"
-                              : "bg-slate-800 text-slate-300 hover:bg-slate-700"
-                          }`}
-                        >
-                          {pct}%
-                        </button>
-                      ))}
-                    </div>
-                    <div className="flex items-center gap-1 bg-slate-950 px-2 py-0.5 rounded border border-slate-700 ml-1">
-                      <input
-                        type="number"
-                        min={0}
-                        max={100}
-                        value={laborPercentage}
-                        onChange={(e) => {
-                          const val = Math.max(
-                            0,
-                            Math.min(100, parseFloat(e.target.value) || 0),
-                          );
-                          handleLaborRateChange(val);
-                        }}
-                        className="w-12 bg-transparent text-right font-mono font-bold text-white text-xs focus:outline-none"
-                      />
-                      <span className="text-slate-400 font-bold text-xs">%</span>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <label
-                      className="flex items-center gap-1.5 px-2 py-1 rounded bg-slate-950 border border-slate-700 text-[11px] text-slate-300 cursor-pointer select-none"
-                      title="When active, row Labor Cost updates automatically whenever Material Cost is modified"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={autoSyncLaborWithMaterials}
-                        onChange={(e) => {
-                          const checked = e.target.checked;
-                          setAutoSyncLaborWithMaterials(checked);
-                          if (checked) {
-                            handleApplyLaborPercentageToAll(laborPercentage);
-                          }
-                        }}
-                        className="rounded border-slate-600 text-blue-500 focus:ring-0 w-3.5 h-3.5"
-                      />
-                      <span>Auto-derive from Materials</span>
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() => handleAddLaborCostItem()}
-                      className="px-2.5 py-1 rounded bg-blue-700 hover:bg-blue-600 text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition shadow"
-                      title="Add a separate Labor Cost row item to the matrix"
-                    >
-                      <Plus className="w-3 h-3" />
-                      <span>+ Add Labor Item ({laborPercentage}%)</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        handleApplyLaborPercentageToAll(laborPercentage)
-                      }
-                      className="px-2.5 py-1 rounded bg-emerald-700 hover:bg-emerald-600 text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition shadow"
-                      title="Set every row's labor cost to this percentage of its material cost"
-                    >
-                      <Sparkles className="w-3 h-3" />
-                      <span>Apply % to All Rows</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleResetAllLabor}
-                      className="px-2 py-1 rounded bg-slate-800 hover:bg-red-950/60 text-slate-400 hover:text-red-300 text-[10px] font-semibold cursor-pointer transition border border-slate-700"
-                      title="Reset all rows' labor cost to 0"
-                    >
-                      Reset Labor
-                    </button>
-                  </div>
-                </div>
-
-                {/* Editable Words Description & Amount in Words */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 bg-slate-900/60 p-3 rounded-lg border border-slate-800">
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between">
-                      <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wide flex items-center gap-1">
-                        <FileText className="w-3 h-3 text-blue-400" />
-                        <span>Labor Scope / Words Description (Editable):</span>
-                      </label>
-                      <span className="text-[9px] text-slate-500 font-mono">
-                        Included in Quotation &amp; Section D
-                      </span>
-                    </div>
-                    <input
-                      type="text"
-                      value={laborWordsDescription}
-                      onChange={(e) => {
-                        setLaborWordsDescription(e.target.value);
-                        handleSaveState(
-                          undefined,
-                          undefined,
-                          undefined,
-                          undefined,
-                          undefined,
-                          undefined,
-                          { laborWordsDescription: e.target.value },
-                        );
-                      }}
-                      className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-slate-200 text-xs focus:outline-none focus:border-blue-500"
-                      placeholder="e.g. Logistic, Delivery, Labor, Installation, Commissioning..."
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between">
-                      <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wide flex items-center gap-1">
-                        <DollarSign className="w-3 h-3 text-emerald-400" />
-                        <span>Labor Amount in Words (Editable):</span>
-                      </label>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setLaborCustomWordsAmount(defaultLaborWords);
-                          handleSaveState(
-                            undefined,
-                            undefined,
-                            undefined,
-                            undefined,
-                            undefined,
-                            undefined,
-                            { laborCustomWordsAmount: defaultLaborWords },
-                          );
-                        }}
-                        className="text-[9px] text-blue-400 hover:text-blue-300 underline cursor-pointer"
-                        title="Auto-regenerate words from total labor cost"
-                      >
-                        Auto-Sync
-                      </button>
-                    </div>
-                    <input
-                      type="text"
-                      value={activeLaborWords}
-                      onChange={(e) => {
-                        setLaborCustomWordsAmount(e.target.value);
-                        handleSaveState(
-                          undefined,
-                          undefined,
-                          undefined,
-                          undefined,
-                          undefined,
-                          undefined,
-                          { laborCustomWordsAmount: e.target.value },
-                        );
-                      }}
-                      className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-amber-300 font-medium text-xs focus:outline-none focus:border-emerald-500"
-                      placeholder="e.g. FIFTY-TWO THOUSAND FIVE HUNDRED PESOS ONLY"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 md:grid-cols-6 gap-3 text-[11px] pt-1">
-                  <div>
-                    <span className="text-slate-400 block text-[10px]">
-                      Materials Base:
-                    </span>
-                    <span className="font-mono font-bold text-blue-300">
-                      ₱{fmtPeso(totals.totalMaterial)}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-slate-400 block text-[10px]">
-                      Labor ({laborPercentage}% of Mat):
-                    </span>
-                    <span className="font-mono font-bold text-white">
-                      ₱{fmtPeso(totals.totalLabor)}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-slate-400 block text-[10px]">
-                      5% Labor VAT:
-                    </span>
-                    <span className="font-mono font-bold text-red-400">
-                      - ₱{fmtPeso(totals.laborFinalVat5)}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-slate-400 block text-[10px]">
-                      {totals.ewtRate}% Labor EWT:
-                    </span>
-                    <span className="font-mono font-bold text-red-400">
-                      - ₱{fmtPeso(totals.laborEwt)}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-slate-400 block text-[10px]">
-                      {totals.retentionRate}% Labor Retention:
-                    </span>
-                    <span className="font-mono font-bold text-amber-400">
-                      - ₱{fmtPeso(totals.laborRetention)}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-slate-400 block text-[10px]">
-                      Net Take-Home Labor:
-                    </span>
-                    <span className="font-mono font-bold text-emerald-400">
-                      ₱{fmtPeso(totals.netLaborPayable)}
-                    </span>
-                  </div>
-                </div>
-              </div>
+              {/* How to read this sheet */}
+              {renderPowLegend("screen")}
             </div>
           </div>
         )}
@@ -4952,34 +4821,23 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                           1. Total Material Cost (Base):
                         </span>
                         <span className="text-[10px] text-slate-400">
-                          Primary origin where labor cost &amp; taxes are derived
+                          Base for every rate and statutory tax
                         </span>
                       </div>
                       <span className="font-mono font-bold text-white text-sm">
                         ₱{fmtPeso(totals.totalMaterial)}
                       </span>
                     </div>
-                    <div className="flex justify-between py-1.5 border-b border-slate-800/60">
-                      <div>
-                        <span className="text-slate-200 font-semibold block">
-                          2. Total Labor Cost ({laborPercentage}% of Mat):
+                    {labor && totals.laborLine && (
+                      <div className="flex justify-between py-1.5 border-b border-slate-800/60">
+                        <span className="text-slate-400">
+                          2. Labor ({totals.laborLine.pctText}):
                         </span>
-                        <span className="text-[10px] text-blue-400 font-mono">
-                          ₱{fmtPeso(totals.totalMaterial)} × {laborPercentage}%
+                        <span className="font-mono font-semibold text-white">
+                          ₱{fmtPeso(totals.laborLine.base)}
                         </span>
                       </div>
-                      <span className="font-mono font-bold text-white text-sm">
-                        ₱{fmtPeso(totals.totalLabor)}
-                      </span>
-                    </div>
-                    <div className="flex justify-between py-1.5 border-b border-slate-800/60">
-                      <span className="text-slate-400">
-                        3. Total Equipment Operating Cost:
-                      </span>
-                      <span className="font-mono font-semibold text-white">
-                        ₱{fmtPeso(totals.totalEquipment)}
-                      </span>
-                    </div>
+                    )}
                     <div className="flex justify-between pt-2 text-sm font-bold text-blue-300">
                       <span>Subtotal Direct Cost (EDC):</span>
                       <span className="font-mono">
@@ -5035,7 +4893,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                     </div>
                     <div className="flex justify-between py-1.5 border-b border-slate-800/60">
                       <span className="text-slate-400">
-                        4. Value-Added Tax (VAT - Direct Cost ÷ 1.12):
+                        4. Value-Added Tax (VAT 12% on top of the subtotal):
                       </span>
                       <span className="font-mono font-semibold text-white">
                         ₱{fmtPeso(totals.totalVat)}
@@ -5051,12 +4909,26 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                     </div>
                     <div className="flex justify-between py-1.5 border-b border-slate-800/60">
                       <span className="text-slate-400">
-                        6. Warranty Mark Up (W.M):
+                        6. W.M Mark Up on Materials:
                       </span>
                       <span className="font-mono font-semibold text-white">
                         ₱{fmtPeso(totals.totalWarranty)}
                       </span>
                     </div>
+                    <div className="flex justify-between py-1.5 border-b border-slate-800/60">
+                      <span className="text-slate-400">7. Warranty (Equipment):</span>
+                      <span className="font-mono font-semibold text-white">₱{fmtPeso(totals.totalEquipWarranty)}</span>
+                    </div>
+                    <div className="flex justify-between py-1.5 border-b border-slate-800/60">
+                      <span className="text-slate-400">8. Delivery / Shipping for Equipment:</span>
+                      <span className="font-mono font-semibold text-white">₱{fmtPeso(totals.totalDelivery)}</span>
+                    </div>
+                    {mcitOn && (
+                      <div className="flex justify-between py-1.5 border-b border-slate-800/60">
+                        <span className="text-slate-400">9. MCIT ({mcitRate}% on final total):</span>
+                        <span className="font-mono font-semibold text-white">₱{fmtPeso(totals.totalMcit)}</span>
+                      </div>
+                    )}
                     <div className="flex justify-between pt-2 text-sm font-bold text-amber-300">
                       <span>Subtotal Indirect Cost:</span>
                       <span className="font-mono">
@@ -5083,6 +4955,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                     <input
                       type="text"
                       value={paymentTerms}
+                      placeholder="e.g. Net 30 days after acceptance"
                       onChange={(e) => {
                         setPaymentTerms(e.target.value);
                         handleSaveState();
@@ -5098,6 +4971,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                     <input
                       type="text"
                       value={warrantyTerms}
+                      placeholder="e.g. 1 year on equipment"
                       onChange={(e) => {
                         setWarrantyTerms(e.target.value);
                         handleSaveState();
@@ -5145,11 +5019,11 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                   Approved Budget for Contract (ABC)
                 </span>
                 <p className="text-lg font-bold text-slate-200 font-mono">
-                  ₱{fmtPeso(appropriationAmount)}
+                  ₱{fmtPeso(abcValue)}
                 </p>
                 <span className="text-[11px] text-emerald-400 font-semibold">
                   Variance to ABC: ₱
-                  {fmtPeso(appropriationAmount - totals.grandTotal)} (Within
+                  {fmtPeso(abcValue - totals.grandTotal)} (Within
                   Statutory Limit)
                 </span>
               </div>
@@ -5285,162 +5159,6 @@ export const POWModalContent: React.FC<PowModalProps> = ({
               </div>
             </div>
 
-            {/* D. Direct Labor Cost & Statutory Taxes Schedule (At Bottom) */}
-            <div className="p-6 rounded-2xl bg-linear-to-r from-blue-950/30 via-slate-900 to-slate-900 border border-blue-500/40 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
-                <div className="flex items-center gap-2">
-                  <span className="w-3 h-3 rounded-full bg-blue-400 animate-pulse" />
-                  <h3 className="text-sm font-bold text-white uppercase tracking-wider">
-                    D. Direct Labor Cost &amp; Statutory Labor Taxes Schedule
-                    (At Bottom)
-                  </h3>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowLaborModal(true)}
-                    className="px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer shadow transition"
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>Configure Labor (% &amp; Words)</span>
-                  </button>
-                  <span className="text-[11px] font-mono text-blue-300 bg-blue-950 px-2.5 py-0.5 rounded border border-blue-500/30">
-                    {laborPercentage}% Labor Rate
-                  </span>
-                </div>
-              </div>
-
-              {/* Formula Connection Banner */}
-              <div className="p-3 rounded-xl bg-blue-950/40 border border-blue-500/30 flex flex-wrap items-center justify-between gap-3 text-xs">
-                <div className="flex items-center gap-2">
-                  <Sparkles className="w-4 h-4 text-blue-400" />
-                  <span className="text-slate-200 font-semibold">
-                    Derivation from Materials:
-                  </span>
-                </div>
-                <div className="flex items-center gap-2 font-mono text-[11px]">
-                  <span className="text-slate-300 bg-slate-900 px-2 py-0.5 rounded border border-slate-700">
-                    Materials: ₱{fmtPeso(totals.totalMaterial)}
-                  </span>
-                  <span className="text-blue-400 font-bold">×</span>
-                  <span className="text-blue-300 bg-blue-950 px-2 py-0.5 rounded border border-blue-500/40 font-bold">
-                    {laborPercentage}% Labor Rate
-                  </span>
-                  <span className="text-emerald-400 font-bold">=</span>
-                  <span className="text-emerald-300 bg-emerald-950 px-2 py-0.5 rounded border border-emerald-500/40 font-bold">
-                    Labor: ₱{fmtPeso(totals.totalLabor)}
-                  </span>
-                </div>
-              </div>
-
-              {/* Labor Scope Description & Amount in Words Card */}
-              <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2 text-xs">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-bold text-slate-300 flex items-center gap-1.5">
-                    <FileText className="w-3.5 h-3.5 text-blue-400" />
-                    <span>Labor Scope Specification:</span>
-                  </span>
-                  <span className="text-[10px] text-blue-400 bg-blue-950/60 px-2 py-0.5 rounded border border-blue-500/30 font-mono">
-                    {laborPercentage}% of Materials
-                  </span>
-                </div>
-                <p className="text-slate-300 italic text-[11px] leading-relaxed bg-slate-900/60 p-2 rounded border border-slate-800/80">
-                  "{laborWordsDescription}"
-                </p>
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-800/60">
-                  <span className="text-slate-400 text-[10px] font-semibold">
-                    Amount in Words:
-                  </span>
-                  <span className="text-amber-300 font-medium text-[11px] font-mono">
-                    {activeLaborWords}
-                  </span>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-6 text-xs">
-                <div className="space-y-3 bg-slate-950 p-4 rounded-xl border border-slate-800">
-                  <div className="flex justify-between py-1 border-b border-slate-800/80">
-                    <span className="text-slate-400">
-                      Total Direct Labor Component:
-                    </span>
-                    <span className="font-mono font-bold text-white">
-                      ₱{fmtPeso(totals.totalLabor)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between py-1 border-b border-slate-800/80">
-                    <span className="text-slate-400">
-                      Labor Tax Base (
-                      {totals.isVatable ? "Labor ÷ 1.12" : "Full Labor"}):
-                    </span>
-                    <span className="font-mono font-bold text-blue-300">
-                      ₱{fmtPeso(totals.laborNetBase)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between py-1 border-b border-slate-800/80 text-red-400">
-                    <span>
-                      1. 5% Labor Withholding VAT (
-                      {totals.isVatable ? "5% of Labor Base" : "0% (Non-VAT)"}):
-                    </span>
-                    <span className="font-mono font-bold">
-                      - ₱{fmtPeso(totals.laborFinalVat5)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between py-1 border-b border-slate-800/80 text-red-400">
-                    <span>
-                      2. {totals.ewtRate}% Labor EWT (
-                      {totals.isInfra ? "2% Infra" : "1% Goods"}):
-                    </span>
-                    <span className="font-mono font-bold">
-                      - ₱{fmtPeso(totals.laborEwt)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between py-1 border-b border-slate-800/80 text-amber-400">
-                    <span>3. {totals.retentionRate}% Labor Retention Money:</span>
-                    <span className="font-mono font-bold">
-                      - ₱{fmtPeso(totals.laborRetention)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between pt-1 font-bold text-red-300 text-sm">
-                    <span>Total Labor Taxes &amp; Retention:</span>
-                    <span className="font-mono">
-                      - ₱{fmtPeso(totals.laborTotalDeductions)}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="flex flex-col justify-between bg-linear-to-br from-blue-950/40 via-slate-950 to-slate-950 p-5 rounded-xl border border-blue-500/30">
-                  <div>
-                    <span className="text-[11px] font-bold text-blue-400 uppercase tracking-wider block mb-1">
-                      Net Take-Home Labor / Labor Payable
-                    </span>
-                    <p className="text-2xl font-black text-white font-mono">
-                      ₱{fmtPeso(totals.netLaborPayable)}
-                    </p>
-                    <p className="text-[11px] text-slate-400 mt-2 leading-relaxed">
-                      Symmetric government tax computation applied specifically
-                      to the project labor force and technical service component
-                      ({totals.isVatable ? "5% VAT + " : ""}
-                      {totals.ewtRate}% EWT + {totals.retentionRate}% Retention).
-                    </p>
-                  </div>
-                  <div className="pt-4 border-t border-slate-800/80 mt-4 text-[11px] text-slate-300 flex justify-between">
-                    <span className="text-slate-400">
-                      Labor Share of Total Direct Cost:
-                    </span>
-                    <strong className="text-blue-300 font-mono">
-                      {totals.totalDirect > 0
-                        ? (
-                            (totals.totalLabor / totals.totalDirect) *
-                            100
-                          ).toFixed(1)
-                        : 0}
-                      % of EDC
-                    </strong>
-                  </div>
-                </div>
-              </div>
-            </div>
-
             {/* Embedded Signatories Control */}
             {renderSignatoriesEditor("embedded")}
           </div>
@@ -5464,15 +5182,17 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                 <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
                   {deliveryReceiptNo}
                 </span>
-                <span
-                  className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
-                    approvalStatus === "APPROVED"
-                      ? "bg-emerald-500/20 text-emerald-300"
-                      : "bg-amber-500/20 text-amber-300"
-                  }`}
-                >
-                  {approvalStatus}
-                </span>
+                {showApproval && (
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                      approvalStatus === "APPROVED"
+                        ? "bg-emerald-500/20 text-emerald-300"
+                        : "bg-amber-500/20 text-amber-300"
+                    }`}
+                  >
+                    {approvalStatus}
+                  </span>
+                )}
               </div>
 
               <div className="flex items-center gap-2">
@@ -5487,7 +5207,60 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                     {isExportingDr ? "Compiling..." : "Download DR PDF (Legal)"}
                   </span>
                 </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadDrWord}
+                  disabled={isExportingDr}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 flex items-center gap-1.5 cursor-pointer shadow transition disabled:opacity-50"
+                >
+                  <FileText className="w-3.5 h-3.5 text-blue-300" />
+                  <span>Download DR Word (.doc)</span>
+                </button>
               </div>
+            </div>
+
+            {/* Optional receiver / inspector: leave blank to write name, signature and date by hand after printing */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 p-3 rounded-xl bg-slate-900/80 border border-slate-800 text-xs">
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-400 uppercase mb-1">
+                  Received by (optional)
+                </label>
+                <input
+                  type="text"
+                  value={drReceivedByName}
+                  onChange={(e) => {
+                    setDrReceivedByName(e.target.value);
+                    handleSaveState(undefined, undefined, undefined, undefined, undefined, undefined, {
+                      drReceivedByName: e.target.value,
+                    });
+                  }}
+                  placeholder="Leave blank to sign by hand after printing"
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-400 uppercase mb-1">
+                  Inspected by (optional)
+                </label>
+                <input
+                  type="text"
+                  value={drInspectedByName}
+                  onChange={(e) => {
+                    setDrInspectedByName(e.target.value);
+                    handleSaveState(undefined, undefined, undefined, undefined, undefined, undefined, {
+                      drInspectedByName: e.target.value,
+                    });
+                  }}
+                  placeholder="Leave blank to sign by hand after printing"
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                />
+              </div>
+              <p className="md:col-span-2 text-[10px] text-slate-500">
+                Blank names print empty Name / Signature / Date lines for the receiver and inspector to fill in.
+              </p>
+              <SignatureField label="Delivered by signature" value={signatures.submitter} tenantId={tenant?.id} onChange={(v) => setSignature("submitter", v)} />
+              <SignatureField label="Received by signature" value={signatures.drReceived} tenantId={tenant?.id} onChange={(v) => setSignature("drReceived", v)} />
+              <SignatureField label="Inspected by signature" value={signatures.drInspected} tenantId={tenant?.id} onChange={(v) => setSignature("drInspected", v)} />
             </div>
 
             {/* Official DR Printable Sheet */}
@@ -5499,19 +5272,22 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                   backgroundColor: "#ffffff",
                   color: "#0f172a",
                   fontFamily: '"Times New Roman", Times, serif',
-                  padding: "36px 44px",
+                  padding: "20px 24px",
                   boxShadow: "0 10px 25px rgba(0,0,0,0.5)",
                 }}
                 className="select-text"
               >
                 {/* Letterhead */}
                 <div className="text-center space-y-1 border-b-2 border-black pb-3 mb-4">
-                  <h2 className="text-[13pt] font-black uppercase tracking-wide">
+                  <div style={{ textAlign: "center" }}>
+                        <PrintedLogo src={printLogo} />
+                      </div>
+                      <h2 className="text-[13pt] font-black uppercase tracking-wide">
                     {contractorName}
                   </h2>
                   <p className="text-[8.5pt] italic">{contractorAddress}</p>
                   <p className="text-[8pt] font-mono">
-                    VAT Reg. TIN: {contractorTin} | PhilGEPS Platinum:{" "}
+                    VAT Reg. TIN: {contractorTin} | PhilGEPS / mGEPS Platinum:{" "}
                     {contractorPhilgeps}
                   </p>
                   <div className="pt-2">
@@ -5616,7 +5392,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                         Total Amount of Delivered Goods (VAT Inclusive):
                       </td>
                       <td className="border border-black p-1.5 text-right font-mono text-[9pt]">
-                        ₱{fmtPeso(totals.grandTotal)}
+                        ₱{fmtPeso(totals.goodsTotal)}
                       </td>
                     </tr>
                   </tfoot>
@@ -5635,54 +5411,27 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                   </p>
                   <p className="italic">
                     Total Delivered Amount in Words:{" "}
-                    <strong>{numberToWords(totals.grandTotal)}</strong>
+                    <strong>{numberToWords(totals.goodsTotal)}</strong>
                   </p>
                 </div>
 
-                {/* 3 Signatures Block */}
+                {/* 3 Signatures Block: name (optional), signature and date lines are always printed */}
                 <div className="grid grid-cols-3 gap-6 text-[7.5pt] pt-2 border-t border-black text-center">
-                  <div>
-                    <p className="uppercase text-slate-500 mb-8">
-                      Delivered by / Carrier:
-                    </p>
-                    <p className="font-bold uppercase border-b border-black pb-0.5">
-                      {signatoryName}
-                    </p>
-                    <p className="text-[7pt]">{signatoryTitle}</p>
-                    <p className="text-[6.5pt] text-slate-500">
-                      {contractorName}
-                    </p>
-                  </div>
-
-                  <div>
-                    <p className="uppercase text-slate-500 mb-8">
-                      Received in Good Order by:
-                    </p>
-                    <p className="font-bold uppercase border-b border-black pb-0.5">
-                      {canvasserName || "Property Custodian"}
-                    </p>
-                    <p className="text-[7pt]">
-                      Property &amp; Supply Custodian / Authorized Receiver
-                    </p>
-                    <p className="text-[6.5pt] text-slate-500">
-                      {procuringEntity}
-                    </p>
-                  </div>
-
-                  <div>
-                    <p className="uppercase text-slate-500 mb-8">
-                      Inspected &amp; Verified by:
-                    </p>
-                    <p className="font-bold uppercase border-b border-black pb-0.5">
-                      {checkedByName || "Inspector"}
-                    </p>
-                    <p className="text-[7pt]">
-                      Inspection &amp; Acceptance Committee (IAR)
-                    </p>
-                    <p className="text-[6.5pt] text-slate-500">
-                      Government Inspection Unit
-                    </p>
-                  </div>
+                  {renderDrSignature("Delivered by / Carrier:", signatoryName, signatoryTitle, contractorName, signatures.submitter)}
+                  {renderDrSignature(
+                    "Received in Good Order by:",
+                    drReceivedByName.trim(),
+                    "Property & Supply Custodian / Authorized Receiver",
+                    procuringEntity,
+                    signatures.drReceived,
+                  )}
+                  {renderDrSignature(
+                    "Inspected & Verified by:",
+                    drInspectedByName.trim(),
+                    "Inspection & Acceptance Committee (IAR)",
+                    "Government Inspection Unit",
+                    signatures.drInspected,
+                  )}
                 </div>
 
                 <div className="pt-4 text-center text-[6.5pt] text-slate-500 border-t border-slate-200 mt-6">
@@ -5740,7 +5489,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                   backgroundColor: "#ffffff",
                   color: "#0f172a",
                   fontFamily: '"Times New Roman", Times, serif',
-                  padding: "36px 44px",
+                  padding: "20px 24px",
                   boxShadow: "0 10px 25px rgba(0,0,0,0.5)",
                 }}
                 className="select-text"
@@ -5749,6 +5498,9 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                   /* ─── POW GOVERNMENT SHEET ─── */
                   <>
                     <div className="text-center space-y-1 border-b-2 border-black pb-3 mb-4">
+                      <div style={{ textAlign: "center" }}>
+                        <PrintedLogo src={printLogo} />
+                      </div>
                       <p className="text-[10pt] uppercase tracking-widest font-normal">
                         Republic of the Philippines
                       </p>
@@ -5800,7 +5552,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                             Appropriation (ABC):
                           </td>
                           <td className="py-0.5 font-mono font-bold">
-                            ₱{fmtPeso(appropriationAmount)}
+                            ₱{fmtPeso(abcValue)}
                           </td>
                           <td className="font-bold py-0.5">Calendar Days:</td>
                           <td className="py-0.5 font-mono">
@@ -5840,9 +5592,12 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                           <th className="border border-black p-1 w-12">VAT</th>
                           <th className="border border-black p-1 w-12">RET</th>
                           <th className="border border-black p-1 w-12">W.M</th>
+                          <th className="border border-black p-1 w-12">Warr.</th>
+                          <th className="border border-black p-1 w-12">Deliv.</th>
                           <th className="border border-black p-1 w-24">
                             Total Cost
                           </th>
+                          <th className="border border-black p-1 w-12">MCIT</th>
                           <th className="border border-black p-1 w-20">
                             Unit Cost
                           </th>
@@ -5877,7 +5632,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                               {it.profitRate}%
                             </td>
                             <td className="border border-black p-1 text-right font-mono">
-                              {it.vatRate}%
+                              {it.vatRateApplied}%
                             </td>
                             <td className="border border-black p-1 text-right font-mono">
                               {it.retentionRate ?? 0}%
@@ -5885,8 +5640,17 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                             <td className="border border-black p-1 text-right font-mono">
                               {it.warrantyRate ?? 0}%
                             </td>
+                            <td className="border border-black p-1 text-right font-mono">
+                              {it.equipWarrantyRate}%
+                            </td>
+                            <td className="border border-black p-1 text-right font-mono">
+                              {it.deliveryRate}%
+                            </td>
                             <td className="border border-black p-1 text-right font-mono font-bold">
                               ₱{fmtPeso(it.totalCost)}
+                            </td>
+                            <td className="border border-black p-1 text-right font-mono">
+                              {mcitOn ? `${it.mcitRate}%` : "OFF"}
                             </td>
                             <td className="border border-black p-1 text-right font-mono">
                               ₱{fmtPeso(it.unitCost)}
@@ -5896,6 +5660,59 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                             </td>
                           </tr>
                         ))}
+                        {labor && totals.laborLine && (
+                          <tr className="bg-slate-100 font-bold border-t-2 border-black">
+                            <td
+                              colSpan={13}
+                              className="border border-black p-1.5 text-right uppercase"
+                            >
+                              Total Material Cost
+                            </td>
+                            <td className="border border-black p-1.5 text-right font-mono">
+                              ₱{fmtPeso(totals.totalMaterial)}
+                            </td>
+                            <td colSpan={3} className="border border-black p-1.5" />
+                          </tr>
+                        )}
+                        {labor && totals.laborLine && (
+                          <tr className="border-b border-slate-300">
+                            <td className="border border-black p-1 text-center font-mono font-semibold">Labor</td>
+                            <td className="border border-black p-1 text-left">
+                              {labor.description}
+                              <span className="block text-[7pt] text-slate-600">{totals.laborLine.pctText}</span>
+                            </td>
+                            <td className="border border-black p-1 text-center font-mono">1</td>
+                            <td className="border border-black p-1 text-center">l.s.</td>
+                            <td className="border border-black p-1 text-right font-mono">
+                              ₱{fmtPeso(totals.laborLine.base)}
+                            </td>
+                            <td className="border border-black p-1 text-right font-mono">{totals.laborLine.rates.ocmRate}%</td>
+                            <td className="border border-black p-1 text-right font-mono">{totals.laborLine.rates.wTaxRate}%</td>
+                            <td className="border border-black p-1 text-right font-mono">{totals.laborLine.rates.ewTaxRate}%</td>
+                            <td className="border border-black p-1 text-right font-mono">
+                              {pricingOpts.vatable ? totals.laborLine.rates.vatRate : 0}%
+                            </td>
+                            <td className="border border-black p-1 text-right font-mono">{totals.laborLine.rates.retentionRate}%</td>
+                            <td className="border border-black p-1 text-right font-mono">-</td>
+                            <td className="border border-black p-1 text-right font-mono">-</td>
+                            <td className="border border-black p-1 text-right font-mono">-</td>
+                            <td className="border border-black p-1 text-right font-mono font-bold">
+                              ₱{fmtPeso(totals.laborLine.result.totalCost)}
+                            </td>
+                            <td className="border border-black p-1 text-right font-mono">
+                              {mcitOn ? `${totals.laborLine.rates.mcitRate}%` : "OFF"}
+                            </td>
+                            <td className="border border-black p-1 text-right font-mono">
+                              ₱{fmtPeso(totals.laborLine.result.unitCost)}
+                            </td>
+                            <td className="border border-black p-1 text-center font-mono">
+                              {totals.grandTotal > 0
+                                ? ((totals.laborLine.result.totalCost / totals.grandTotal) * 100).toFixed(2)
+                                : "0.00"}
+                              %
+                            </td>
+                          </tr>
+                        )}
                       </tbody>
                       <tfoot>
                         <tr className="bg-slate-100 font-bold border-t-2 border-black">
@@ -5909,13 +5726,16 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                             ₱{fmtPeso(totals.totalDirect)}
                           </td>
                           <td
-                            colSpan={6}
+                            colSpan={8}
                             className="border border-black p-1.5 text-right font-mono"
                           >
                             ₱{fmtPeso(totals.totalIndirect)}
                           </td>
                           <td className="border border-black p-1.5 text-right font-mono text-[9pt]">
                             ₱{fmtPeso(totals.grandTotal)}
+                          </td>
+                          <td className="border border-black p-1.5 text-right font-mono">
+                            {mcitOn ? `₱${fmtPeso(totals.totalMcit)}` : "-"}
                           </td>
                           <td className="border border-black p-1.5 text-center">
                             -
@@ -5927,6 +5747,10 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                       </tfoot>
                     </table>
 
+                    {renderPricingSummary("print")}
+
+                    {renderLaborNote()}
+
                     <div className="grid grid-cols-2 gap-4 text-[8pt] border border-black p-2.5 mb-5 bg-slate-50">
                       <div>
                         <p className="font-bold underline mb-1">
@@ -5936,18 +5760,6 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                           <span>Materials Total (Foundation Base):</span>
                           <span className="font-mono font-bold text-blue-950">
                             ₱{fmtPeso(totals.totalMaterial)}
-                          </span>
-                        </div>
-                        <div className="flex justify-between py-0.5">
-                          <span>Labor Total ({laborPercentage}% of Materials Base):</span>
-                          <span className="font-mono font-semibold">
-                            ₱{fmtPeso(totals.totalLabor)}
-                          </span>
-                        </div>
-                        <div className="flex justify-between py-0.5">
-                          <span>Equipment Rental Total:</span>
-                          <span className="font-mono font-semibold">
-                            ₱{fmtPeso(totals.totalEquipment)}
                           </span>
                         </div>
                         <div className="flex justify-between pt-1 border-t border-black font-bold">
@@ -5986,7 +5798,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                         </div>
                         <div className="flex justify-between py-0.5">
                           <span>
-                            Output VAT Component (Direct Cost ÷ 1.12):
+                            Value Added Tax (12% on top of the subtotal):
                           </span>
                           <span className="font-mono font-semibold">
                             ₱{fmtPeso(totals.totalVat)}
@@ -6071,71 +5883,19 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                           </span>
                         </div>
                       </div>
-
-                      <div className="pt-2 border-t border-black">
-                        <p className="font-bold underline mb-0.5">
-                          D. DIRECT LABOR COST &amp; LABOR TAXES (DERIVED FROM MATERIALS):
-                        </p>
-                        <div className="text-[6.8pt] text-blue-900 font-bold bg-blue-50/80 px-1.5 py-0.5 rounded border border-blue-200 mb-1 leading-tight">
-                          Derivation: ₱{fmtPeso(totals.totalMaterial)} (Total Materials) × {laborPercentage}% = ₱{fmtPeso(totals.totalLabor)}
-                        </div>
-                        <div className="text-[6.8pt] text-slate-700 italic mb-0.5 leading-tight">
-                          Scope Specification: {laborWordsDescription}
-                        </div>
-                        <div className="text-[6.8pt] text-slate-900 font-semibold mb-1">
-                          Labor Amount in Words: {activeLaborWords}
-                        </div>
-                        <div className="flex justify-between py-0.5">
-                          <span>Total Direct Labor Component ({laborPercentage}% of Materials):</span>
-                          <span className="font-mono font-semibold">
-                            ₱{fmtPeso(totals.totalLabor)}
-                          </span>
-                        </div>
-                        <div className="flex justify-between py-0.5">
-                          <span>
-                            Labor Net Base (
-                            {totals.isVatable ? "Labor ÷ 1.12" : "Full Labor"}):
-                          </span>
-                          <span className="font-mono font-semibold">
-                            ₱{fmtPeso(totals.laborNetBase)}
-                          </span>
-                        </div>
-                        <div className="flex justify-between py-0.5 text-red-800">
-                          <span>5% Labor Withholding VAT:</span>
-                          <span className="font-mono font-semibold">
-                            - ₱{fmtPeso(totals.laborFinalVat5)}
-                          </span>
-                        </div>
-                        <div className="flex justify-between py-0.5 text-red-800">
-                          <span>
-                            {totals.ewtRate}% Labor EWT (
-                            {totals.isInfra ? "2% Infra" : "1% Goods"}):
-                          </span>
-                          <span className="font-mono font-semibold">
-                            - ₱{fmtPeso(totals.laborEwt)}
-                          </span>
-                        </div>
-                        <div className="flex justify-between py-0.5 text-red-800">
-                          <span>{totals.retentionRate}% Labor Retention Money:</span>
-                          <span className="font-mono font-semibold">
-                            - ₱{fmtPeso(totals.laborRetention)}
-                          </span>
-                        </div>
-                        <div className="flex justify-between pt-1 border-t border-black font-bold">
-                          <span>Net Disbursable Labor Amount:</span>
-                          <span className="font-mono text-emerald-900">
-                            ₱{fmtPeso(totals.netLaborPayable)}
-                          </span>
-                        </div>
-                      </div>
                     </div>
+
+                    {renderPowLegend("print")}
 
                     <div className="grid grid-cols-4 gap-4 text-[8pt] pt-2 border-t border-black text-center">
                       <div>
-                        <p className="text-[7.5pt] uppercase text-slate-500 mb-6">
+                        <p className="text-[7.5pt] uppercase text-slate-500 mb-1">
                           Prepared by:
                         </p>
-                        <p className="font-bold uppercase border-b border-black pb-0.5">
+                        <div style={{ minHeight: "36px" }}>
+                          <PrintedSignature src={signatures.preparedBy} />
+                        </div>
+                        <p className="font-bold uppercase border-b border-black pb-0.5" style={{ minHeight: "18px" }}>
                           {preparedByName}
                         </p>
                         <p className="text-[7pt]">{preparedByTitle}</p>
@@ -6145,44 +5905,52 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                       </div>
 
                       <div>
-                        <p className="text-[7.5pt] uppercase text-slate-500 mb-6">
+                        <p className="text-[7.5pt] uppercase text-slate-500 mb-1">
                           Checked / Reviewed by:
                         </p>
-                        <p className="font-bold uppercase border-b border-black pb-0.5">
+                        <div style={{ minHeight: "36px" }}>
+                          <PrintedSignature src={signatures.checkedBy} />
+                        </div>
+                        <p className="font-bold uppercase border-b border-black pb-0.5" style={{ minHeight: "18px" }}>
                           {checkedByName}
                         </p>
                         <p className="text-[7pt]">{checkedByTitle}</p>
                         <p className="text-[6.5pt] text-slate-500">
-                          {checkedByOffice || "Planning & Design Section"}
+                          {checkedByOffice}
                         </p>
                       </div>
 
                       <div>
-                        <p className="text-[7.5pt] uppercase text-slate-500 mb-6">
+                        <p className="text-[7.5pt] uppercase text-slate-500 mb-1">
                           Recommending Approval:
                         </p>
-                        <p className="font-bold uppercase border-b border-black pb-0.5">
+                        <div style={{ minHeight: "36px" }}>
+                          <PrintedSignature src={signatures.recommending} />
+                        </div>
+                        <p className="font-bold uppercase border-b border-black pb-0.5" style={{ minHeight: "18px" }}>
                           {recommendingApprovalName}
                         </p>
                         <p className="text-[7pt]">
                           {recommendingApprovalTitle}
                         </p>
                         <p className="text-[6.5pt] text-slate-500">
-                          {recommendingApprovalOffice ||
-                            "Bids and Awards Committee"}
+                          {recommendingApprovalOffice}
                         </p>
                       </div>
 
                       <div>
-                        <p className="text-[7.5pt] uppercase text-slate-500 mb-6">
+                        <p className="text-[7.5pt] uppercase text-slate-500 mb-1">
                           Approved by:
                         </p>
-                        <p className="font-bold uppercase border-b border-black pb-0.5">
+                        <div style={{ minHeight: "36px" }}>
+                          <PrintedSignature src={signatures.approvedBy} />
+                        </div>
+                        <p className="font-bold uppercase border-b border-black pb-0.5" style={{ minHeight: "18px" }}>
                           {approvedByName}
                         </p>
                         <p className="text-[7pt]">{approvedByTitle}</p>
                         <p className="text-[6.5pt] text-slate-500">
-                          {approvedByOffice || "Head of the Procuring Entity"}
+                          {approvedByOffice}
                         </p>
                       </div>
                     </div>
@@ -6192,12 +5960,15 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                   <>
                     {/* Contractor Letterhead */}
                     <div className="text-center space-y-1 border-b-2 border-black pb-3 mb-4">
+                      <div style={{ textAlign: "center" }}>
+                        <PrintedLogo src={printLogo} />
+                      </div>
                       <h2 className="text-[13pt] font-black uppercase tracking-wide">
                         {contractorName}
                       </h2>
                       <p className="text-[9pt] italic">{contractorAddress}</p>
                       <p className="text-[8pt] font-mono">
-                        TIN: {contractorTin} | PhilGEPS Registration No.:{" "}
+                        TIN: {contractorTin} | PhilGEPS / mGEPS Registration No.:{" "}
                         {contractorPhilgeps}
                       </p>
                       <div className="pt-2 mb-3">
@@ -6225,7 +5996,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                             Quotation Ref No.:
                           </td>
                           <td className="w-40 font-mono font-bold py-0.5">
-                            {rfqNumber}
+                            {projectRefNo}
                           </td>
                         </tr>
                         <tr>
@@ -6306,6 +6077,39 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                             </td>
                           </tr>
                         ))}
+                        {labor && totals.laborLine && (
+                          <tr className="bg-slate-100 font-bold border-t-2 border-black">
+                            <td
+                              colSpan={6}
+                              className="border border-black p-1.5 text-right uppercase"
+                            >
+                              Total Material Cost
+                            </td>
+                            <td className="border border-black p-1.5 text-right font-mono">
+                              ₱{fmtPeso(totals.totalMaterial)}
+                            </td>
+                            <td colSpan={1} className="border border-black p-1.5" />
+                          </tr>
+                        )}
+                        {labor && totals.laborLine && (
+                          <tr className="border-b border-slate-300">
+                            <td className="border border-black p-1 text-center font-mono font-semibold">Labor</td>
+                            <td className="border border-black p-1 text-left">
+                              {labor.description}
+                              <span className="block text-[7pt] text-slate-600">{totals.laborLine.pctText}</span>
+                            </td>
+                            <td className="border border-black p-1 text-left font-mono text-[7.5pt]">-</td>
+                            <td className="border border-black p-1 text-center font-mono">1</td>
+                            <td className="border border-black p-1 text-center">l.s.</td>
+                            <td className="border border-black p-1 text-right font-mono">
+                              ₱{fmtPeso(totals.laborLine.result.unitCost)}
+                            </td>
+                            <td className="border border-black p-1 text-right font-mono font-bold">
+                              ₱{fmtPeso(totals.laborLine.result.totalCost)}
+                            </td>
+                            <td className="border border-black p-1 text-center font-bold text-[7.5pt]">-</td>
+                          </tr>
+                        )}
                       </tbody>
                       <tfoot>
                         <tr className="bg-slate-100 font-bold border-t-2 border-black">
@@ -6326,7 +6130,11 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                       </tfoot>
                     </table>
 
-                    {/* Statutory Taxes & Labor Schedule Breakdown */}
+                    {renderPricingSummary("print")}
+
+                    {renderLaborNote()}
+
+                    {/* Statutory Taxes Schedule Breakdown */}
                     <div className="grid grid-cols-2 gap-4 text-[7.5pt] border border-black p-2.5 mb-4 bg-slate-50">
                       <div>
                         <p className="font-bold underline mb-1">
@@ -6337,7 +6145,7 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                           ):
                         </p>
                         <div className="text-[6.8pt] text-blue-900 bg-blue-50/80 px-1.5 py-0.5 rounded border border-blue-200 mb-1 leading-tight font-medium">
-                          Materials Base: ₱{fmtPeso(totals.totalMaterial)} | Labor ({laborPercentage}% of Mat): ₱{fmtPeso(totals.totalLabor)}
+                          Materials Base: ₱{fmtPeso(totals.totalMaterial)}
                         </div>
                         <div className="flex justify-between py-0.5">
                           <span>Gross Quotation Amount:</span>
@@ -6398,63 +6206,6 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                           </span>
                         </div>
                       </div>
-
-                      <div>
-                        <p className="font-bold underline mb-0.5">
-                          DIRECT LABOR COST &amp; LABOR TAXES (DERIVED FROM MATERIALS):
-                        </p>
-                        <div className="text-[6.8pt] text-blue-900 font-bold bg-blue-50/80 px-1.5 py-0.5 rounded border border-blue-200 mb-1 leading-tight">
-                          Derivation: ₱{fmtPeso(totals.totalMaterial)} (Total Materials) × {laborPercentage}% = ₱{fmtPeso(totals.totalLabor)}
-                        </div>
-                        <div className="text-[6.8pt] text-slate-700 italic mb-0.5 leading-tight">
-                          Scope Specification: {laborWordsDescription}
-                        </div>
-                        <div className="text-[6.8pt] text-slate-900 font-semibold mb-1">
-                          Labor Amount in Words: {activeLaborWords}
-                        </div>
-                        <div className="flex justify-between py-0.5">
-                          <span>Total Labor Component ({laborPercentage}% of Materials):</span>
-                          <span className="font-mono font-semibold">
-                            ₱{fmtPeso(totals.totalLabor)}
-                          </span>
-                        </div>
-                        <div className="flex justify-between py-0.5">
-                          <span>
-                            Labor Net Base (
-                            {totals.isVatable ? "Labor ÷ 1.12" : "100% Base"}):
-                          </span>
-                          <span className="font-mono font-semibold">
-                            ₱{fmtPeso(totals.laborNetBase)}
-                          </span>
-                        </div>
-                        <div className="flex justify-between py-0.5 text-red-800">
-                          <span>Less: 5% Labor Withholding VAT:</span>
-                          <span className="font-mono font-semibold">
-                            - ₱{fmtPeso(totals.laborFinalVat5)}
-                          </span>
-                        </div>
-                        <div className="flex justify-between py-0.5 text-red-800">
-                          <span>
-                            Less: {totals.ewtRate}% Labor EWT (
-                            {totals.isInfra ? "2% Infra" : "1% Goods"}):
-                          </span>
-                          <span className="font-mono font-semibold">
-                            - ₱{fmtPeso(totals.laborEwt)}
-                          </span>
-                        </div>
-                        <div className="flex justify-between py-0.5 text-red-800">
-                          <span>Less: {totals.retentionRate}% Labor Retention Money:</span>
-                          <span className="font-mono font-semibold">
-                            - ₱{fmtPeso(totals.laborRetention)}
-                          </span>
-                        </div>
-                        <div className="flex justify-between pt-1 border-t border-black font-bold text-emerald-900">
-                          <span>Net Labor Payable / Take-Home:</span>
-                          <span className="font-mono">
-                            ₱{fmtPeso(totals.netLaborPayable)}
-                          </span>
-                        </div>
-                      </div>
                     </div>
 
                     {/* Commercial Undertaking Clauses */}
@@ -6464,22 +6215,22 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                       </p>
                       <p>
                         1. All prices quoted above are valid for{" "}
-                        <strong>{priceValidity}</strong> from the date of
+                        <strong>{priceValidity || "________"}</strong> from the date of
                         submission and are inclusive of 12% VAT, government
                         taxes, freight, handling, and delivery to project
                         location.
                       </p>
                       <p>
                         2. Delivery shall be made strictly within{" "}
-                        <strong>{deliveryPeriod}</strong> upon receipt of the
+                        <strong>{deliveryPeriod || "________"}</strong> upon receipt of the
                         approved Purchase Order / Notice to Proceed.
                       </p>
                       <p>
-                        3. Warranty coverage: <strong>{warrantyTerms}</strong>{" "}
+                        3. Warranty coverage: <strong>{warrantyTerms || "________"}</strong>{" "}
                         against defects in materials and workmanship.
                       </p>
                       <p>
-                        4. Payment terms: <strong>{paymentTerms}</strong>{" "}
+                        4. Payment terms: <strong>{paymentTerms || "________"}</strong>{" "}
                         through government check / ADA after final inspection,
                         testing, and acceptance.
                       </p>
@@ -6489,28 +6240,35 @@ export const POWModalContent: React.FC<PowModalProps> = ({
                       </p>
                     </div>
 
+                    {renderPowLegend("print")}
+
                     {/* Quotation Signatures Block */}
                     <div className="grid grid-cols-2 gap-8 text-[8pt] pt-2 border-t border-black">
                       <div>
-                        <p className="text-[7.5pt] uppercase text-slate-500 mb-8">
+                        <p className="text-[7.5pt] uppercase text-slate-500 mb-1">
                           Canvassed &amp; Acknowledged by:
                         </p>
-                        <p className="font-bold uppercase border-b border-black pb-0.5">
+                        <div style={{ minHeight: "36px" }}>
+                          <PrintedSignature src={signatures.canvasser} />
+                        </div>
+                        <p className="font-bold uppercase border-b border-black pb-0.5" style={{ minHeight: "18px" }}>
                           {canvasserName}
                         </p>
                         <p className="text-[7pt]">
-                          {canvasserTitle ||
-                            "BAC Secretariat / Official Canvasser"}
+                          {canvasserTitle}
                         </p>
                         <p className="text-[6.5pt] text-slate-500">
-                          {canvasserOffice || procuringEntity}
+                          {canvasserOffice}
                         </p>
                       </div>
 
                       <div className="text-right">
-                        <p className="text-[7.5pt] uppercase text-slate-500 mb-8">
+                        <p className="text-[7.5pt] uppercase text-slate-500 mb-1">
                           Submitted by / Authorized Representative:
                         </p>
+                        <div style={{ minHeight: "36px" }}>
+                          <PrintedSignature src={signatures.submitter} />
+                        </div>
                         <p className="font-bold uppercase border-b border-black pb-0.5 inline-block min-w-55 text-center">
                           {signatoryName}
                         </p>
@@ -6568,801 +6326,191 @@ export const POWModalContent: React.FC<PowModalProps> = ({
         </div>
       )}
 
-      {/* 🚀 CREATE BIDDING OPPORTUNITY & UPLOAD PHILGEPS PDF MODAL */}
-      {showCreateOpportunityModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-4">
-          <div className="bg-slate-900 border border-slate-700/80 rounded-2xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
-            {/* Modal Header */}
-            <div className="px-6 py-4 bg-linear-to-r from-slate-950 via-blue-950/40 to-slate-950 border-b border-slate-800 flex items-center justify-between shrink-0">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-blue-600/20 border border-blue-500/40 text-blue-400 flex items-center justify-center font-bold">
-                  <FolderPlus className="w-5 h-5 text-blue-400" />
-                </div>
-                <div>
-                  <h3 className="text-base font-bold text-white flex items-center gap-2">
-                    <span>
-                      Create Bidding Opportunity &amp; Ingest PhilGEPS PDF
-                    </span>
-                    <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-blue-500/20 text-blue-300 border border-blue-500/30 font-semibold">
-                      {trackingNumber}
-                    </span>
-                  </h3>
-                  <p className="text-xs text-slate-400">
-                    Register this project into Opportunity Finder, upload the
-                    official PhilGEPS tender notice, and initialize complete
-                    Bidding Documents.
-                  </p>
-                </div>
-              </div>
-              <button
-                onClick={() => {
-                  setShowCreateOpportunityModal(false);
-                  setCreatedOppResult(null);
-                }}
-                className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 cursor-pointer transition"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
 
-            {/* Modal Body */}
-            <div className="p-6 overflow-y-auto space-y-6 flex-1 text-xs">
-              {createdOppResult ? (
-                /* SUCCESS VIEW */
-                <div className="space-y-6 py-4 text-center">
-                  <div className="w-16 h-16 rounded-2xl bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 flex items-center justify-center mx-auto shadow-lg shadow-emerald-500/20">
-                    <CheckCircle2 className="w-10 h-10 text-emerald-400" />
-                  </div>
-                  <div className="space-y-1.5">
-                    <h4 className="text-lg font-bold text-white">
-                      Bidding Opportunity Successfully Created &amp; Linked!
-                    </h4>
-                    <p className="text-slate-300 max-w-lg mx-auto">
-                      <strong>{createdOppResult.title}</strong> has been
-                      registered in Opportunity Finder and set as the{" "}
-                      <strong>Active Bidding Project</strong> across BiDOCS.
-                    </p>
-                  </div>
 
-                  {/* Highlights Card */}
-                  <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-left max-w-lg mx-auto space-y-2.5 font-mono text-[11px]">
-                    <div className="flex justify-between border-b border-slate-800/80 pb-1.5">
-                      <span className="text-slate-400">
-                        Project Reference No:
-                      </span>
-                      <span className="text-blue-300 font-bold">
-                        {createdOppResult.projectReferenceNumber}
-                      </span>
-                    </div>
-                    <div className="flex justify-between border-b border-slate-800/80 pb-1.5">
-                      <span className="text-slate-400">
-                        PhilGEPS Reference No:
-                      </span>
-                      <span className="text-emerald-400 font-bold">
-                        {createdOppResult.philgepsRefNo}
-                      </span>
-                    </div>
-                    <div className="flex justify-between border-b border-slate-800/80 pb-1.5">
-                      <span className="text-slate-400">Procuring Entity:</span>
-                      <span className="text-slate-200">
-                        {createdOppResult.procuringEntity}
-                      </span>
-                    </div>
-                    <div className="flex justify-between border-b border-slate-800/80 pb-1.5">
-                      <span className="text-slate-400">
-                        Approved Budget (ABC):
-                      </span>
-                      <span className="text-amber-400 font-bold">
-                        ₱{fmtPeso(createdOppResult.approvedBudget)}
-                      </span>
-                    </div>
-                    <div className="flex justify-between border-b border-slate-800/80 pb-1.5">
-                      <span className="text-slate-400">PhilGEPS PDF File:</span>
-                      <span className="text-slate-200 font-semibold truncate max-w-50">
-                        {createdOppResult.pdfFileName || "Attached"}
-                      </span>
-                    </div>
-                    <div className="flex justify-between pt-0.5">
-                      <span className="text-slate-400">
-                        Section VI Deliverables:
-                      </span>
-                      <span className="text-purple-300 font-bold">
-                        {items.length} Items Auto-Inputted ✓
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Navigation Choice Buttons */}
-                  <div className="space-y-3 pt-2 max-w-lg mx-auto">
-                    <p className="text-xs text-slate-400 uppercase tracking-wider font-semibold">
-                      Where would you like to go next?
-                    </p>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setShowCreateOpportunityModal(false);
-                          if (setAppActiveTab) setAppActiveTab("vault");
-                        }}
-                        className="p-3.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold flex flex-col items-center justify-center gap-1.5 shadow-lg shadow-blue-600/30 cursor-pointer transition hover:scale-102"
-                      >
-                        <div className="flex items-center gap-2">
-                          <FileSpreadsheet className="w-4 h-4" />
-                          <span>Document Vault</span>
-                        </div>
-                        <span className="text-[10px] font-normal text-blue-200">
-                          Generate Bidding Docs (Sec VI, Tech Specs, Bid Form)
-                        </span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setShowCreateOpportunityModal(false);
-                          if (setAppActiveTab) setAppActiveTab("opportunities");
-                        }}
-                        className="p-3.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold flex flex-col items-center justify-center gap-1.5 border border-slate-700 cursor-pointer transition hover:scale-102"
-                      >
-                        <div className="flex items-center gap-2">
-                          <Building2 className="w-4 h-4 text-emerald-400" />
-                          <span>Opportunity Finder</span>
-                        </div>
-                        <span className="text-[10px] font-normal text-slate-400">
-                          View in Opportunity Registry
-                        </span>
-                      </button>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowCreateOpportunityModal(false);
-                        if (setAppActiveTab) setAppActiveTab("bids");
-                      }}
-                      className="w-full py-2.5 rounded-xl bg-purple-600/20 hover:bg-purple-600/30 text-purple-300 border border-purple-500/30 font-semibold flex items-center justify-center gap-2 cursor-pointer transition"
-                    >
-                      <Layers className="w-4 h-4 text-purple-400" />
-                      <span>Assemble 3-Envelope Sealed Bid Package</span>
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                /* FORM INPUT VIEW */
-                <div className="space-y-5">
-                  {/* STEP 1: UPLOAD PHILGEPS PDF */}
-                  <div className="p-4 rounded-xl bg-slate-950 border border-blue-500/30 space-y-3">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <span className="w-5 h-5 rounded-full bg-blue-600 text-white font-bold text-xs flex items-center justify-center">
-                          1
-                        </span>
-                        <label className="text-xs font-bold text-white uppercase tracking-wider">
-                          Upload Official PhilGEPS Notice / Tender PDF
-                        </label>
-                      </div>
-                      <span className="text-[10px] text-blue-300 font-mono font-medium">
-                        RA 9184 / RA 12009 Standard
-                      </span>
-                    </div>
-
-                    <div
-                      onClick={() => philgepsInputRef.current?.click()}
-                      className={`border-2 border-dashed rounded-xl p-4 text-center cursor-pointer transition-all ${
-                        philgepsNoticePdfName
-                          ? "border-emerald-500/60 bg-emerald-950/20"
-                          : "border-slate-700 hover:border-blue-500/60 bg-slate-900/50 hover:bg-slate-900"
-                      }`}
-                    >
-                      <input
-                        ref={philgepsInputRef}
-                        type="file"
-                        accept="application/pdf,.pdf"
-                        onChange={handlePhilgepsPdfUpload}
-                        className="hidden"
-                      />
-                      {philgepsNoticePdfName ? (
-                        <div className="flex items-center justify-center gap-3 text-emerald-300">
-                          <FileCheck className="w-6 h-6 text-emerald-400 shrink-0" />
-                          <div className="text-left">
-                            <p className="font-bold text-xs text-white">
-                              {philgepsNoticePdfName}
-                            </p>
-                            <p className="text-[10px] text-emerald-400 font-mono">
-                              {philgepsNoticePdfFile
-                                ? `${(philgepsNoticePdfFile.size / (1024 * 1024)).toFixed(2)} MB`
-                                : "Attached"}{" "}
-                              • Ready for Ingestion
-                            </p>
-                          </div>
-                          <span className="ml-auto text-[10px] px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 font-semibold">
-                            Click to change
-                          </span>
-                        </div>
-                      ) : (
-                        <div className="space-y-1.5 py-2">
-                          <FileUp className="w-8 h-8 text-blue-400 mx-auto" />
-                          <p className="text-xs font-bold text-slate-200">
-                            Drop PhilGEPS Bid Notice Abstract, Invitation to
-                            Bid, or Bidding Documents PDF here
-                          </p>
-                          <p className="text-[11px] text-slate-500">
-                            Accepts official PDF up to 100MB (PCAB, ITB, or Bid
-                            Bulletin)
-                          </p>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* STEP 2: OPPORTUNITY METADATA */}
-                  <div className="space-y-3">
-                    <div className="flex items-center gap-2">
-                      <span className="w-5 h-5 rounded-full bg-blue-600 text-white font-bold text-xs flex items-center justify-center">
-                        2
-                      </span>
-                      <label className="text-xs font-bold text-white uppercase tracking-wider">
-                        Confirm Bidding Opportunity Details (Auto-Filled from{" "}
-                        {docMode})
-                      </label>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 bg-slate-950/60 p-4 rounded-xl border border-slate-800">
-                      <div>
-                        <label className="text-slate-400 font-mono text-[11px] block mb-1">
-                          PhilGEPS Reference Number *
-                        </label>
-                        <input
-                          type="text"
-                          value={oppPhilgepsRefNo}
-                          onChange={(e) => setOppPhilgepsRefNo(e.target.value)}
-                          placeholder="e.g. 11823901"
-                          className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white font-mono text-xs focus:border-blue-500 focus:outline-none"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="text-slate-400 font-mono text-[11px] block mb-1">
-                          Project Reference Number (POW/RFQ Tracking) *
-                        </label>
-                        <input
-                          type="text"
-                          value={trackingNumber}
-                          readOnly
-                          className="w-full bg-slate-900/60 border border-slate-800 rounded-lg px-3 py-2 text-blue-300 font-mono text-xs cursor-not-allowed font-bold"
-                        />
-                      </div>
-
-                      <div className="sm:col-span-2">
-                        <label className="text-slate-400 font-mono text-[11px] block mb-1">
-                          Bidding Project Title *
-                        </label>
-                        <input
-                          type="text"
-                          value={oppTitle}
-                          onChange={(e) => setOppTitle(e.target.value)}
-                          className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white text-xs focus:border-blue-500 focus:outline-none font-medium"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="text-slate-400 font-mono text-[11px] block mb-1">
-                          Procuring Entity (Agency / LGU) *
-                        </label>
-                        <input
-                          type="text"
-                          value={oppProcuringEntity}
-                          onChange={(e) =>
-                            setOppProcuringEntity(e.target.value)
-                          }
-                          className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white text-xs focus:border-blue-500 focus:outline-none"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="text-slate-400 font-mono text-[11px] block mb-1">
-                          Approved Budget for Contract (ABC in PHP) *
-                        </label>
-                        <input
-                          type="number"
-                          value={oppAbc}
-                          onChange={(e) =>
-                            setOppAbc(parseFloat(e.target.value) || 0)
-                          }
-                          className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-emerald-400 font-mono font-bold text-xs focus:border-blue-500 focus:outline-none"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="text-slate-400 font-mono text-[11px] block mb-1">
-                          Procurement Category / Type *
-                        </label>
-                        <select
-                          value={oppProcurementType}
-                          onChange={(e) =>
-                            setOppProcurementType(
-                              e.target.value as ProcurementType,
-                            )
-                          }
-                          className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white text-xs focus:border-blue-500 focus:outline-none cursor-pointer"
-                        >
-                          <option value="Infrastructure">
-                            Infrastructure (Civil Works / POW)
-                          </option>
-                          <option value="Goods & Supply">
-                            Goods &amp; Supply
-                          </option>
-                          <option value="Goods & Supply with Installation">
-                            Goods &amp; Supply with Installation
-                          </option>
-                          <option value="Consulting">Consulting</option>
-                        </select>
-                      </div>
-
-                      <div>
-                        <label className="text-slate-400 font-mono text-[11px] block mb-1">
-                          Area of Delivery / Project Location
-                        </label>
-                        <input
-                          type="text"
-                          value={oppLocation}
-                          onChange={(e) => setOppLocation(e.target.value)}
-                          className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white text-xs focus:border-blue-500 focus:outline-none"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="text-slate-400 font-mono text-[11px] block mb-1">
-                          Submission Deadline &amp; Bid Opening Date/Time
-                        </label>
-                        <input
-                          type="datetime-local"
-                          value={oppDeadline}
-                          onChange={(e) => setOppDeadline(e.target.value)}
-                          className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white text-xs focus:border-blue-500 focus:outline-none font-mono"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="text-slate-400 font-mono text-[11px] block mb-1">
-                          Solicitation Number
-                        </label>
-                        <input
-                          type="text"
-                          value={oppSolicitationNo}
-                          onChange={(e) => setOppSolicitationNo(e.target.value)}
-                          className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white font-mono text-xs focus:border-blue-500 focus:outline-none"
-                        />
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Auto-Sync Deliverables Info Callout */}
-                  <div className="p-3 rounded-xl bg-purple-950/40 border border-purple-500/30 text-purple-300 flex items-center gap-2.5">
-                    <Sparkles className="w-5 h-5 text-purple-400 shrink-0" />
-                    <span>
-                      All <strong>{items.length} item deliverables</strong> with
-                      units, costs, and terms from this{" "}
-                      {docMode === "POW" ? "Program of Work" : "Quotation"} will
-                      be automatically imported into{" "}
-                      <strong>Section VI (Schedule of Requirements)</strong> and
-                      the <strong>Framework Agreement</strong>.
-                    </span>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Modal Footer */}
-            {!createdOppResult && (
-              <div className="px-6 py-3.5 bg-slate-950 border-t border-slate-800 flex items-center justify-between shrink-0">
+      {/* LABOR (optional): description, % of materials or fixed amount, amount in words */}
+      {showLaborModal && laborDraft && (() => {
+        const base = laborBaseAmount(laborDraft, itemsMaterialTotal);
+        const priced = laborTotalFor(laborDraft);
+        const words = laborDraft.wordsOverride?.trim() || (base > 0 ? numberToWords(base) : "Zero Pesos Only");
+        const setDraft = (patch: Partial<PowLabor>) =>
+          setLaborDraft((d) => (d ? { ...d, ...patch } : d));
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-4">
+            <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
+              <div className="px-6 py-4 border-b border-blue-500/30 flex items-center justify-between shrink-0 bg-slate-950">
+                <span className="text-sm font-bold text-white flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-blue-400" /> Labor Cost
+                </span>
                 <button
                   type="button"
-                  onClick={() => setShowCreateOpportunityModal(false)}
-                  className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer transition"
+                  onClick={() => setShowLaborModal(false)}
+                  className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+                  aria-label="Close"
                 >
-                  Cancel
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleCreateOpportunityFromPow}
-                  disabled={isCreatingOpp}
-                  className="px-5 py-2 rounded-xl text-xs font-bold text-white bg-linear-to-r from-blue-600 via-indigo-600 to-purple-600 hover:from-blue-500 hover:to-indigo-500 disabled:opacity-50 flex items-center gap-2 shadow-lg shadow-indigo-600/30 cursor-pointer transition"
-                >
-                  {isCreatingOpp ? (
-                    <>
-                      <RefreshCw className="w-4 h-4 animate-spin" />
-                      <span>Creating Opportunity &amp; Ingesting PDF...</span>
-                    </>
-                  ) : (
-                    <>
-                      <FolderPlus className="w-4 h-4 text-amber-300" />
-                      <span>
-                        Create Opportunity &amp; Launch Bidding Documents ➔
-                      </span>
-                    </>
-                  )}
+                  <X className="w-4 h-4" />
                 </button>
               </div>
-            )}
-          </div>
-        </div>
-      )}
 
-      {/* ⚡ INTERACTIVE LABOR COST & WORDS DESCRIPTION MANAGER MODAL */}
-      {showLaborModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-4 animate-fadeIn">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden shadow-2xl animate-scaleIn">
-            {/* Header */}
-            <div className="px-6 py-4 bg-linear-to-r from-blue-950 via-slate-900 to-slate-950 border-b border-blue-500/30 flex items-center justify-between shrink-0">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-blue-600/20 border border-blue-500/40 text-blue-400 flex items-center justify-center shrink-0">
-                  <Briefcase className="w-5 h-5" />
-                </div>
+              <div className="p-6 space-y-4 overflow-y-auto text-xs">
                 <div>
-                  <h3 className="text-base font-bold text-white flex items-center gap-2">
-                    <span>Labor Cost &amp; Specification Manager</span>
-                    <span className="text-[10px] bg-blue-950 text-blue-300 border border-blue-500/40 px-2 py-0.5 rounded font-mono">
-                      {laborPercentage}% Rate
-                    </span>
-                  </h3>
-                  <p className="text-xs text-blue-300/80">
-                    Statutory direct labor estimation, percentage allocation &amp; words description
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowLaborModal(false)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            {/* Body */}
-            <div className="p-6 overflow-y-auto space-y-5 text-xs">
-              {/* 0. Total Materials Foundation Baseline Card */}
-              <div className="p-4 rounded-xl bg-linear-to-r from-blue-950/60 via-slate-900 to-slate-900 border border-blue-500/40 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Building2 className="w-4 h-4 text-blue-400" />
-                    <span className="font-bold text-white text-xs uppercase tracking-wide">
-                      Total Materials Baseline (Source for Labor &amp; Taxes)
-                    </span>
-                  </div>
-                  <span className="font-mono text-sm font-black text-blue-300">
-                    ₱{fmtPeso(totals.totalMaterial)}
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-300 leading-relaxed">
-                  In Philippine government procurement estimation, Total Materials forms the foundational baseline from which Direct Labor Cost and statutory BIR tax schedules (Goods EWT 1%, Services EWT 2%, Final VAT 5%, and Retention {totals.retentionRate}%) are derived.
-                </p>
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800">
-                  <div className="flex items-center gap-2 font-mono text-xs">
-                    <span className="text-slate-400">Formula:</span>
-                    <span className="text-white font-bold">₱{fmtPeso(totals.totalMaterial)}</span>
-                    <span className="text-blue-400 font-bold">×</span>
-                    <span className="text-blue-300 font-bold">{laborPercentage}%</span>
-                    <span className="text-emerald-400 font-bold">=</span>
-                    <span className="text-emerald-400 font-bold">₱{fmtPeso(computedLaborByPercentage)}</span>
-                  </div>
-                  <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={autoSyncLaborWithMaterials}
-                      onChange={(e) => {
-                        const checked = e.target.checked;
-                        setAutoSyncLaborWithMaterials(checked);
-                        if (checked) {
-                          handleApplyLaborPercentageToAll(laborPercentage);
-                        }
-                      }}
-                      className="rounded border-slate-600 text-blue-500 focus:ring-0 w-3.5 h-3.5"
-                    />
-                    <span className="text-[11px] font-medium">Auto-sync row labor from materials</span>
+                  <label className="block text-[11px] font-semibold text-slate-400 uppercase mb-1">
+                    Labor scope / description
                   </label>
-                </div>
-              </div>
-
-              {/* 1. Percentage Configuration */}
-              <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
-                <div className="flex items-center justify-between">
-                  <label className="font-bold text-slate-200 text-xs flex items-center gap-1.5">
-                    <Percent className="w-4 h-4 text-blue-400" />
-                    <span>Labor Cost Rate (% of Materials Cost):</span>
-                  </label>
-                  <span className="text-[11px] font-mono text-emerald-400 font-bold">
-                    Calculated Labor: ₱{fmtPeso(computedLaborByPercentage)}
-                  </span>
-                </div>
-
-                {/* Preset Pills */}
-                <div className="flex flex-wrap items-center gap-2">
-                  {[10, 15, 20, 25, 30, 35, 40].map((pct) => (
-                    <button
-                      key={`modal-pct-${pct}`}
-                      type="button"
-                      onClick={() => {
-                        setLaborPercentage(pct);
-                        const updatedDesc = laborWordsDescription.replace(
-                          /\(\d+% of Materials Cost\)/i,
-                          `(${pct}% of Materials Cost)`,
-                        );
-                        setLaborWordsDescription(updatedDesc);
-                      }}
-                      className={`px-3 py-1 rounded-lg text-xs font-mono font-bold cursor-pointer transition ${
-                        laborPercentage === pct
-                          ? "bg-blue-600 text-white shadow-lg shadow-blue-600/30 scale-105"
-                          : "bg-slate-800 text-slate-300 hover:bg-slate-700"
-                      }`}
-                    >
-                      {pct}%
-                    </button>
-                  ))}
-                  <div className="flex items-center gap-1 bg-slate-900 px-2.5 py-1 rounded-lg border border-slate-700 ml-auto">
-                    <span className="text-slate-400 text-xs">Custom:</span>
-                    <input
-                      type="number"
-                      min={0}
-                      max={100}
-                      value={laborPercentage}
-                      onChange={(e) => {
-                        const val = Math.max(0, Math.min(100, parseFloat(e.target.value) || 0));
-                        setLaborPercentage(val);
-                      }}
-                      className="w-14 bg-transparent text-right font-mono font-bold text-white text-xs focus:outline-none"
-                    />
-                    <span className="text-slate-400 font-bold text-xs">%</span>
-                  </div>
-                </div>
-
-                {/* Range Slider */}
-                <div className="pt-1">
-                  <input
-                    type="range"
-                    min={0}
-                    max={50}
-                    step={1}
-                    value={laborPercentage}
-                    onChange={(e) => {
-                      const val = parseFloat(e.target.value) || 0;
-                      setLaborPercentage(val);
-                    }}
-                    className="w-full accent-blue-500 cursor-pointer"
+                  <textarea
+                    rows={3}
+                    value={laborDraft.description}
+                    onChange={(e) => setDraft({ description: e.target.value })}
+                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
                   />
-                  <div className="flex justify-between text-[10px] text-slate-500 font-mono">
-                    <span>0% (Materials Only)</span>
-                    <span>15% (Supervision)</span>
-                    <span>25% (Civil Labor)</span>
-                    <span>35% (Full Turnkey)</span>
-                    <span>50% (Max Rate)</span>
-                  </div>
-                </div>
-              </div>
-
-              {/* 2. Editable Words Description */}
-              <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
-                <div className="flex items-center justify-between">
-                  <label className="font-bold text-slate-200 text-xs flex items-center gap-1.5">
-                    <FileText className="w-4 h-4 text-blue-400" />
-                    <span>Statutory Scope &amp; Words Description:</span>
-                  </label>
-                  <span className="text-[10px] text-slate-400">
-                    Customizable line description
-                  </span>
-                </div>
-
-                {/* Preset description buttons */}
-                <div className="space-y-1.5">
-                  <span className="text-[10px] text-slate-400 uppercase font-semibold block">
-                    Quick Preset Scopes:
-                  </span>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                    {PRESET_LABOR_DESCRIPTIONS.map((preset, pIdx) => (
+                  <div className="flex flex-wrap gap-1.5 mt-1.5">
+                    {PRESET_LABOR_DESCRIPTIONS.map((pr) => (
                       <button
-                        key={`preset-desc-${pIdx}`}
+                        key={pr.pct}
                         type="button"
-                        onClick={() => {
-                          setLaborPercentage(preset.pct);
-                          setLaborWordsDescription(preset.text);
-                        }}
-                        className="p-2 rounded-lg bg-slate-900 hover:bg-slate-850 border border-slate-800 hover:border-blue-500/50 text-left cursor-pointer transition text-[11px] text-slate-300"
+                        onClick={() => setDraft({ description: pr.text, pct: pr.pct, mode: "pct" })}
+                        className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] text-blue-300 cursor-pointer"
                       >
-                        <span className="font-semibold text-blue-400 block truncate">
-                          {preset.label}
-                        </span>
+                        {pr.label}
                       </button>
                     ))}
                   </div>
                 </div>
 
-                {/* Textarea */}
-                <div className="space-y-1">
-                  <textarea
-                    rows={3}
-                    value={laborWordsDescription}
-                    onChange={(e) => setLaborWordsDescription(e.target.value)}
-                    className="w-full p-2.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs focus:outline-none focus:border-blue-500 font-mono leading-relaxed"
-                    placeholder="Enter formal statutory words description for the labor component..."
+                <div className="flex items-center gap-2">
+                  {(
+                    [
+                      ["pct", "% of materials"],
+                      ["amount", "Fixed amount"],
+                    ] as const
+                  ).map(([m, label]) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setDraft({ mode: m })}
+                      className={`px-3 py-1 rounded-lg font-semibold cursor-pointer border ${
+                        laborDraft.mode === m
+                          ? "bg-blue-600 text-white border-blue-500"
+                          : "bg-slate-950 text-slate-400 border-slate-700"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                {laborDraft.mode === "pct" ? (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {LABOR_PCT_PRESETS.map((pct) => (
+                      <button
+                        key={pct}
+                        type="button"
+                        onClick={() =>
+                          setDraft({
+                            pct,
+                            description: laborDraft.description.replace(
+                              /\(\d+(\.\d+)?% of Materials Cost\)/i,
+                              `(${pct}% of Materials Cost)`,
+                            ),
+                          })
+                        }
+                        className={`px-2 py-0.5 rounded font-mono font-bold cursor-pointer ${
+                          laborDraft.pct === pct ? "bg-blue-600 text-white" : "bg-slate-800 text-slate-300 hover:bg-slate-700"
+                        }`}
+                      >
+                        {pct}%
+                      </button>
+                    ))}
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      step="0.5"
+                      value={laborDraft.pct}
+                      onChange={(e) => setDraft({ pct: Math.max(0, Math.min(100, parseFloat(e.target.value) || 0)) })}
+                      className="w-16 bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-right font-mono text-white"
+                    />
+                    <span className="text-slate-400">% × materials ₱{fmtPeso(itemsMaterialTotal)}</span>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <span className="text-slate-400">₱</span>
+                    <input
+                      type="number"
+                      min={0}
+                      value={laborDraft.amount}
+                      onChange={(e) => setDraft({ amount: Math.max(0, parseFloat(e.target.value) || 0) })}
+                      className="w-40 bg-slate-950 border border-slate-700 rounded px-2 py-1 text-right font-mono text-white"
+                    />
+                  </div>
+                )}
+
+                <div>
+                  <div className="flex items-center justify-between">
+                    <label className="text-[11px] font-semibold text-slate-400 uppercase mb-1">
+                      Labor amount (before taxes) in words
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setDraft({ wordsOverride: "" })}
+                      className="text-[10px] text-blue-400 hover:text-blue-300 underline cursor-pointer"
+                    >
+                      Auto-sync
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    value={words}
+                    onChange={(e) => setDraft({ wordsOverride: e.target.value })}
+                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-amber-300"
                   />
                 </div>
+
+                <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 font-mono text-[11px] text-slate-300 space-y-0.5">
+                  <div className="flex justify-between">
+                    <span>Labor before taxes</span>
+                    <span>₱{fmtPeso(base)}</span>
+                  </div>
+                  <div className="flex justify-between text-emerald-300 font-bold">
+                    <span>Labor line total (OCM, W.Tax, EW.Tax, RET, VAT{mcitOn ? ", MCIT" : ""} added)</span>
+                    <span>₱{fmtPeso(priced)}</span>
+                  </div>
+                </div>
               </div>
 
-              {/* 3. Editable Amount in Words */}
-              <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-2">
-                <div className="flex items-center justify-between">
-                  <label className="font-bold text-slate-200 text-xs flex items-center gap-1.5">
-                    <DollarSign className="w-4 h-4 text-emerald-400" />
-                    <span>Statutory Amount in Words (Editable):</span>
-                  </label>
+              <div className="px-6 py-3 border-t border-slate-800 flex items-center justify-between gap-2 shrink-0 bg-slate-950">
+                {labor ? (
                   <button
                     type="button"
-                    onClick={() => setLaborCustomWordsAmount(defaultLaborWords)}
-                    className="text-[10px] text-blue-400 hover:text-blue-300 underline cursor-pointer"
+                    onClick={handleRemoveLabor}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold text-red-300 bg-red-950/40 hover:bg-red-900/40 border border-red-500/30 cursor-pointer"
                   >
-                    Reset to Auto-Generated Words
+                    Remove labor
+                  </button>
+                ) : (
+                  <span />
+                )}
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowLaborModal(false)}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-300 bg-slate-800 hover:bg-slate-700 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveLabor}
+                    className="px-4 py-1.5 rounded-lg text-xs font-bold text-white bg-blue-600 hover:bg-blue-500 cursor-pointer"
+                  >
+                    {labor ? "Update labor" : "Add labor"}
                   </button>
                 </div>
-                <input
-                  type="text"
-                  value={activeLaborWords}
-                  onChange={(e) => setLaborCustomWordsAmount(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-amber-300 font-mono text-xs font-semibold focus:outline-none focus:border-emerald-500"
-                  placeholder="e.g. FIFTY-TWO THOUSAND FIVE HUNDRED PESOS ONLY"
-                />
-              </div>
-
-              {/* 4. Live Statutory Deductions Summary Card (Materials & Labor) */}
-              <div className="p-4 rounded-xl bg-linear-to-br from-blue-950/40 via-slate-950 to-slate-950 border border-blue-500/30 text-xs space-y-3">
-                <div className="flex items-center justify-between border-b border-slate-800 pb-1.5">
-                  <span className="font-bold text-white uppercase text-[10px] tracking-wider block">
-                    Statutory Deductions Preview: Materials Base vs Derived Labor ({laborPercentage}%)
-                  </span>
-                  <span className="font-mono text-[10px] text-blue-300">
-                    RA 9184 / RA 12009 Statutory Deductions
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px]">
-                  {/* Materials Taxes */}
-                  <div className="p-2.5 rounded bg-slate-900 border border-slate-800 space-y-1">
-                    <div className="flex justify-between font-bold text-blue-300 border-b border-slate-800 pb-1 text-[10px]">
-                      <span>🧱 Materials Base (Goods)</span>
-                      <span className="font-mono">₱{fmtPeso(totals.totalMaterial)}</span>
-                    </div>
-                    <div className="flex justify-between text-slate-400 text-[10px]">
-                      <span>Net Base:</span>
-                      <span className="font-mono text-slate-200">₱{fmtPeso(totals.materialsNetBase)}</span>
-                    </div>
-                    <div className="flex justify-between text-red-400 text-[10px]">
-                      <span>5% VAT:</span>
-                      <span className="font-mono">-₱{fmtPeso(totals.materialsFinalVat5)}</span>
-                    </div>
-                    <div className="flex justify-between text-red-400 text-[10px]">
-                      <span>1% EWT (Goods):</span>
-                      <span className="font-mono">-₱{fmtPeso(totals.materialsEwt)}</span>
-                    </div>
-                    <div className="flex justify-between text-amber-400 text-[10px]">
-                      <span>{totals.retentionRate}% Retention:</span>
-                      <span className="font-mono">-₱{fmtPeso(totals.materialsRetention)}</span>
-                    </div>
-                  </div>
-
-                  {/* Labor Taxes */}
-                  <div className="p-2.5 rounded bg-slate-900 border border-slate-800 space-y-1">
-                    <div className="flex justify-between font-bold text-emerald-300 border-b border-slate-800 pb-1 text-[10px]">
-                      <span>👷 Derived Labor (Services)</span>
-                      <span className="font-mono">₱{fmtPeso(computedLaborByPercentage)}</span>
-                    </div>
-                    <div className="flex justify-between text-slate-400 text-[10px]">
-                      <span>Net Base:</span>
-                      <span className="font-mono text-slate-200">
-                        ₱{fmtPeso(totals.isVatable ? computedLaborByPercentage / 1.12 : computedLaborByPercentage)}
-                      </span>
-                    </div>
-                    <div className="flex justify-between text-red-400 text-[10px]">
-                      <span>5% VAT:</span>
-                      <span className="font-mono">-₱{fmtPeso(totals.isVatable ? (computedLaborByPercentage / 1.12) * 0.05 : 0)}</span>
-                    </div>
-                    <div className="flex justify-between text-red-400 text-[10px]">
-                      <span>{totals.ewtRate}% EWT (Services):</span>
-                      <span className="font-mono">
-                        -₱{fmtPeso((totals.isVatable ? computedLaborByPercentage / 1.12 : computedLaborByPercentage) * (totals.ewtRate / 100))}
-                      </span>
-                    </div>
-                    <div className="flex justify-between text-amber-400 text-[10px]">
-                      <span>{totals.retentionRate}% Retention:</span>
-                      <span className="font-mono">-₱{fmtPeso(computedLaborByPercentage * (totals.retentionRate / 100))}</span>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Footer Actions */}
-            <div className="px-6 py-3.5 bg-slate-950 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  handleSaveState(
-                    undefined,
-                    undefined,
-                    undefined,
-                    undefined,
-                    undefined,
-                    undefined,
-                    {
-                      laborPercentage,
-                      laborWordsDescription,
-                      laborCustomWordsAmount: activeLaborWords,
-                      autoSyncLaborWithMaterials,
-                    },
-                  );
-                  setShowLaborModal(false);
-                }}
-                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700 cursor-pointer transition"
-              >
-                Save Settings
-              </button>
-
-              <div className="flex items-center gap-2 flex-wrap">
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleApplyLaborPercentageToAll(laborPercentage);
-                    handleSaveState(
-                      undefined,
-                      undefined,
-                      undefined,
-                      undefined,
-                      undefined,
-                      undefined,
-                      {
-                        laborPercentage,
-                        laborWordsDescription,
-                        laborCustomWordsAmount: activeLaborWords,
-                        autoSyncLaborWithMaterials,
-                      },
-                    );
-                    setShowLaborModal(false);
-                  }}
-                  className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-500 shadow-md shadow-emerald-600/30 flex items-center gap-1.5 cursor-pointer transition"
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  <span>Apply {laborPercentage}% to All Rows</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleAddLaborCostItem(laborPercentage, laborWordsDescription);
-                    handleSaveState(
-                      undefined,
-                      undefined,
-                      undefined,
-                      undefined,
-                      undefined,
-                      undefined,
-                      {
-                        laborPercentage,
-                        laborWordsDescription,
-                        laborCustomWordsAmount: activeLaborWords,
-                        autoSyncLaborWithMaterials,
-                      },
-                    );
-                    setShowLaborModal(false);
-                  }}
-                  className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-linear-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 shadow-md shadow-blue-600/30 flex items-center gap-1.5 cursor-pointer transition"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>+ Add as Labor Line Item</span>
-                </button>
               </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* 🔒 OWNER / HIGHER MANAGER APPROVAL GATE MODAL */}
       <ApprovalGateModal
@@ -7399,16 +6547,185 @@ export const POWModalContent: React.FC<PowModalProps> = ({
           setShowApprovalGateModal(false);
         }}
       />
+
+      {/* 📥 SAVE SUCCESS MODAL */}
+      {saveSuccessModal && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-700 rounded-3xl max-w-md w-full p-6 text-center shadow-2xl space-y-4 animate-scaleIn">
+            <div className="w-14 h-14 rounded-full bg-emerald-500/20 text-emerald-400 mx-auto flex items-center justify-center">
+              <CheckCircle2 className="w-8 h-8" />
+            </div>
+            <div>
+              <h3 className="text-base font-bold text-white">Document Successfully Saved</h3>
+              <p className="text-xs text-slate-400 mt-1">
+                Saved under Ref: <span className="font-mono text-sky-400 font-bold">{projectRefNo || trackingNumber}</span>
+              </p>
+            </div>
+            <div className="pt-2 flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setSaveSuccessModal(false);
+                  handleDownload(downloadFormat);
+                }}
+                className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-bold text-xs flex items-center justify-center gap-2 cursor-pointer shadow-md"
+              >
+                <Download className="w-4 h-4" /> Download Official File ({downloadFormat.toUpperCase()})
+              </button>
+              {onNavigateToDashboard && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSaveSuccessModal(false);
+                    onNavigateToDashboard();
+                  }}
+                  className="w-full py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-sky-300 font-bold text-xs flex items-center justify-center gap-2 border border-slate-700 cursor-pointer"
+                >
+                  <FolderOpen className="w-4 h-4" /> View All Saved POWs &amp; Transactions
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setSaveSuccessModal(false)}
+                className="w-full py-2 px-4 rounded-xl bg-slate-950 hover:bg-slate-800 text-slate-400 hover:text-white text-xs font-semibold cursor-pointer"
+              >
+                Continue Editing
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
 
 export const PowModal: React.FC<PowModalProps> = (props) => {
-  return (
+  // Dashboard + editor switching is only for the standalone POW tab (not project / dialog usage).
+  const standalone = !props.activeProjectRefNo && !props.onClose && !props.docScope;
+  const tenantId = props.tenant?.id || "default";
+  const { currentUser } = useAuth();
+  const actor = currentUser?.fullName;
+  const [view, setView] = useState<"dashboard" | "editor">(standalone ? "dashboard" : "editor");
+  const [current, setCurrent] = useState<{ scope?: string; nonce: number; mode?: PowDocumentMode; blank?: boolean }>({ nonce: 0 });
+  const [saved, setSaved] = useState<SavedPowSummary[]>(() => (standalone ? listSavedPows(tenantId) : []));
+  const [job, setJob] = useState<{ doc: SavedPowSummary; format: "pdf" | "word"; nonce: number } | null>(null);
+
+  const refreshList = () => setSaved(listSavedPows(tenantId));
+  const openDoc = (scope?: string, mode?: PowDocumentMode, blank = false) => {
+    setCurrent((c) => ({ scope, mode, blank, nonce: c.nonce + 1 }));
+    setView("editor");
+  };
+  const backToDashboard = () => {
+    refreshList();
+    setView("dashboard");
+  };
+  const company = { name: props.tenant?.companyName, address: props.tenant?.address, tin: props.tenant?.tin };
+  const isSimple = (m?: PowDocumentMode) => m === "INVOICE" || m === "DELIVERY_RECEIPT";
+  const newDoc = (mode: PowDocumentMode) => openDoc(createBlankPow(tenantId, new Date(), localStorage, mode, actor).scope, mode);
+
+  const content = isSimple(current.mode) && current.scope ? (
+    <VaultErrorBoundary fallbackTitle="Invoice & Delivery Receipt Module">
+      <PowSimpleDoc key={current.nonce} tenant={props.tenant} scope={current.scope} onNewDocument={(m) => newDoc(m)} />
+    </VaultErrorBoundary>
+  ) : (
     <VaultErrorBoundary fallbackTitle="Program of Work & Quotation Module">
-      <POWModalContent {...props} />
+      <POWModalContent
+        key={current.nonce}
+        {...props}
+        onNavigateToDashboard={backToDashboard}
+        initialMode={(current.mode === "QUOTATION" ? "QUOTATION" : current.mode === "POW" ? "POW" : undefined) ?? props.initialMode}
+        docScope={current.scope ?? props.docScope}
+        startBlank={current.scope || current.blank ? true : props.startBlank}
+        newModes={standalone ? ["POW", "QUOTATION", "INVOICE", "DELIVERY_RECEIPT"] : ["POW", "QUOTATION"]}
+        onNewDocument={(mode, replaced) => {
+          if (standalone) {
+            // The current document stays in the transactions list (it auto-saves); an unused empty one is dropped.
+            if (replaced.wasEmpty && current.scope) {
+              deleteSavedPow(tenantId, current.scope);
+              deletePdfData(replaced.torKey).catch(console.error);
+            }
+            refreshList();
+            newDoc(mode);
+          } else if (mode === "POW" || mode === "QUOTATION") {
+            // Project / dialog use: this document IS the project's draft, so New replaces it with a clean one.
+            try {
+              localStorage.removeItem(replaced.storageKey);
+            } catch {
+              /* storage blocked */
+            }
+            deletePdfData(replaced.torKey).catch(console.error);
+            openDoc(undefined, mode, true);
+          }
+        }}
+      />
     </VaultErrorBoundary>
   );
-};
+  if (!standalone) return content;
 
+  if (view === "dashboard") {
+    return (
+      <>
+        <PowDashboard
+          docs={saved}
+          busyKey={job?.doc.key}
+          onNew={newDoc}
+          onNewFrom={(target, source) => {
+            const made = createSimpleDocFromSource(tenantId, source.scope, target, new Date(), localStorage, company, actor);
+            if (made) openDoc(made.scope, target);
+            else {
+              alert("That document could not be found any more.");
+              refreshList();
+            }
+          }}
+          onEdit={(d) => openDoc(d.scope, d.mode)}
+          onDuplicate={(d) => {
+            const made = duplicateSavedPow(tenantId, d.scope, new Date(), localStorage, actor);
+            refreshList();
+            if (made) openDoc(made.scope, d.mode);
+          }}
+          onDownload={(d, format) => setJob({ doc: d, format, nonce: Date.now() })}
+          onDelete={(d) => {
+            if (!window.confirm(`Delete "${d.title}" (${d.refNo || d.scope})? It is removed from the list and recorded in the audit trail.`)) return;
+            softDeleteSavedPow(tenantId, d.scope, new Date(), localStorage, actor);
+            refreshList();
+          }}
+        />
+        {job && (
+          // Off-screen render of the document so the dashboard can download it without opening it.
+          <div aria-hidden style={{ position: "fixed", left: "-9999px", top: "0px", width: "1400px", zIndex: -1 }}>
+            {job.doc.mode === "INVOICE" || job.doc.mode === "DELIVERY_RECEIPT" ? (
+              <PowSimpleDoc key={job.nonce} tenant={props.tenant} scope={job.doc.scope} autoExport={{ format: job.format }} onAutoExportDone={() => setJob(null)} />
+            ) : (
+              <POWModalContent
+                key={job.nonce}
+                tenant={props.tenant}
+                docScope={job.doc.scope}
+                startBlank
+                initialMode={job.doc.mode === "QUOTATION" ? "QUOTATION" : "POW"}
+                autoExport={job.format}
+                onAutoExportDone={() => setJob(null)}
+              />
+            )}
+          </div>
+        )}
+      </>
+    );
+  }
+
+  return (
+    <>
+      <div className="flex items-center gap-2 px-4 py-2 border-b border-slate-800 bg-slate-900/60">
+        <button
+          type="button"
+          onClick={backToDashboard}
+          className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer"
+        >
+          <FolderOpen className="w-3.5 h-3.5" /> POW Transactions
+        </button>
+        {current.scope && <span className="text-[11px] text-slate-400 font-mono truncate">Editing: {current.scope}</span>}
+      </div>
+      {content}
+    </>
+  );
+};
 export default PowModal;

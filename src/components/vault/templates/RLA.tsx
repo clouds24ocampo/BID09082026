@@ -267,9 +267,9 @@ export const RlaModalContent: React.FC<RlaModalProps> = ({
   return (
     <div className="flex flex-col h-full bg-slate-950 text-slate-100 font-sans">
       {/* Top Action Header */}
-      <div className="flex items-center justify-between px-6 py-3.5 bg-slate-900 border-b border-slate-800 shrink-0">
-        <div className="flex items-center gap-2.5">
-          <div className="p-2 bg-blue-600/20 text-blue-400 rounded-lg border border-blue-500/30">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-6 py-3.5 bg-slate-900 border-b border-slate-800 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="p-2 bg-blue-600/20 text-blue-400 rounded-lg border border-blue-500/30 shrink-0">
             <DollarSign className="w-5 h-5" />
           </div>
           <div>
@@ -367,7 +367,7 @@ export const RlaModalContent: React.FC<RlaModalProps> = ({
 
             <div className="grid grid-cols-2 gap-2">
               <div>
-                <label className="text-[10px] font-semibold text-slate-400 uppercase">PhilGEPS / Ref No.</label>
+                <label className="text-[10px] font-semibold text-slate-400 uppercase">PhilGEPS / mGEPS Ref No.</label>
                 <input
                   type="text"
                   value={projectRefNo}
@@ -598,7 +598,7 @@ export const RlaModalContent: React.FC<RlaModalProps> = ({
               <div className="text-center border-b-2 border-slate-900 pb-4 mb-6">
                 <h1 className="text-lg font-black tracking-wide uppercase text-slate-900">{companyName || 'CONTRACTOR / FIRM NAME'}</h1>
                 <p className="text-[11px] text-slate-600 uppercase tracking-wider">{companyAddress || 'Main Business Office Address, Philippines'}</p>
-                <p className="text-[11px] text-slate-500 font-mono mt-0.5">TIN: {tenant?.tin || 'N/A'} • PhilGEPS: {tenant?.philgepsPlatinumNo || 'N/A'}</p>
+                <p className="text-[11px] text-slate-500 font-mono mt-0.5">TIN: {tenant?.tin || 'N/A'} • PhilGEPS / mGEPS: {tenant?.philgepsPlatinumNo || 'N/A'}</p>
               </div>
 
               {/* Date & Addressee */}

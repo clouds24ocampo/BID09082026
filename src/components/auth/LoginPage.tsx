@@ -254,7 +254,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSwitchToRegister, onBack
             />
 
             {/* Form Header */}
-            <div className="flex items-center justify-between border-b border-slate-800/80 pb-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-4">
               <div>
                 {onBackToLanding && (
                   <button
@@ -276,7 +276,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSwitchToRegister, onBack
               {/* Active Tenant / Base Badge */}
               <motion.div
                 layout
-                className="px-3 py-1.5 rounded-xl border flex items-center gap-2 text-xs font-medium transition-all shadow-inner backdrop-blur-md"
+                className="px-3 py-1.5 rounded-xl border flex items-center gap-2 w-full sm:w-auto text-xs font-medium transition-all shadow-inner backdrop-blur-md"
                 style={{
                   borderColor: `${activeTenantPreview.brandColor || '#0284c7'}60`,
                   backgroundColor: `${activeTenantPreview.brandColor || '#0284c7'}20`,
@@ -335,11 +335,11 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSwitchToRegister, onBack
 
               {/* Password Input */}
               <div>
-                <div className="flex items-center justify-between mb-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 mb-1.5">
                   <label className="block text-xs font-medium text-slate-300">
                     Access Key / Password
                   </label>
-<span className="text-[11px] text-slate-500">Forgot it? Ask your Company Owner or Manager to issue a temporary password.</span>
+<span className="w-full sm:w-auto text-[11px] text-slate-500">Forgot it? Ask your Company Owner or Manager to issue a temporary password.</span>
                 </div>
                 <div className="relative">
                   <input

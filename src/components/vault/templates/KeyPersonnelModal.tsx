@@ -1,9 +1,12 @@
 import React, { useState, useEffect } from 'react';
+import { prepareUpload } from '../../../utils/fileCompression';
 import { Tenant } from '../../../types';
 import { PDFDocument } from 'pdf-lib';
 import { getOpportunityProjects, OpportunityProjectOption } from '../../../utils/opportunityProjects';
 import { savePdfData, loadPdfData, deletePdfData } from '../../../utils/vaultIndexedDB';
 import html2canvas from 'html2canvas';
+import { fitSheetCells } from '../../../utils/fitSheetCells';
+import { generateKeyPersonnelPdf } from '../../../utils/systemDocumentPdfGenerator';
 import {
   X,
   Printer,
@@ -529,6 +532,22 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
   // Tab View Mode: 'all' | 'page-1' | 'page-2' | 'editor'
   const [activeTab, setActiveTab] = useState<'all' | 'page-1' | 'page-2' | 'editor'>('all');
 
+  // Keep every cell readable: text grows the cell instead of being clipped, and no word is cut in the middle.
+  useEffect(() => {
+    let raf = 0;
+    const run = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => fitSheetCells(document));
+    };
+    run();
+    window.addEventListener('resize', run);
+    void document.fonts?.ready.then(run);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('resize', run);
+    };
+  }, [keyPersonnelPages, activeTab]);
+
   // Edit Drawer / Modal Target
   const [editingTarget, setEditingTarget] = useState<{ pageId: string; col: KeyPersonnelMatrixCol } | null>(null);
 
@@ -563,8 +582,9 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
   useEffect(() => {
     const list = getOpportunityProjects(tenant?.id);
     setOppProjects(list);
-    if (list.length > 0 && !selectedOppId) {
-      const first = list[0];
+    // The project the template was opened for (never silently the first opportunity: data would be saved under the wrong project).
+    const first = activeProjectRefNo ? list.find((p) => p.refNo === activeProjectRefNo || p.id === activeProjectRefNo) : list[0];
+    if (first && !selectedOppId) {
       setSelectedOppId(first.id);
       setProjectRefNo(first.refNo);
       setProjectTitle(first.title);
@@ -579,18 +599,19 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
   useEffect(() => {
     if (!tenant?.id) return;
     const storageKey = `bidocs_key_personnel_${tenant.id}_${projectScopeKey}`;
-    const saved = localStorage.getItem(storageKey);
+    const saved = localStorage.getItem(storageKey) || (projectRefNo ? localStorage.getItem(`bidocs_key_personnel_${tenant.id}_${projectRefNo}`) : null);
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length >= 1 && parsed[0].cols.length === 10) {
-          // If already saved with 10 columns, ensure special columns 6, 9, 10 match the exact template notes
+        // Any saved page list is kept (people can be added or removed, so the column count is not fixed).
+        if (Array.isArray(parsed) && parsed.length >= 1 && parsed.every((pg: any) => pg && Array.isArray(pg.cols))) {
+          // Keep the special note columns identical to the template notes
           const updated = parsed.map((page: KeyPersonnelPage) => {
             if (page.id === 'page-1') {
               return {
                 ...page,
-                cols: page.cols.map((col, idx) => {
-                  const tmpl = initialPage1Cols[idx];
+                cols: page.cols.map((col) => {
+                  const tmpl = initialPage1Cols.find((t) => t.id === col.id);
                   if (tmpl && tmpl.isSpecialColumn) {
                     return {
                       ...col,
@@ -664,6 +685,17 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
           scrollY: 0,
           windowWidth: 1300,
           onclone: (clonedDoc) => {
+            // On-screen controls are not part of the printed sheet: take them out so they cannot stretch the layout.
+            clonedDoc.querySelectorAll('.key-personnel-sheet .no-export, .key-personnel-sheet button').forEach((el) => el.remove());
+            // Print the sheet at its full design width (13in x 96dpi = 1248px) whatever the screen/window size is,
+            // so the page keeps its Legal landscape proportions instead of being stretched to fit.
+            clonedDoc.querySelectorAll<HTMLElement>('.key-personnel-sheet').forEach((sheet) => {
+              sheet.style.width = '1248px';
+              sheet.style.minWidth = '1248px';
+              sheet.style.maxWidth = '1248px';
+              sheet.style.margin = '0';
+              sheet.style.borderRadius = '0';
+            });
             clonedDoc.querySelectorAll('input').forEach((inp) => {
               const div = clonedDoc.createElement('div');
               div.textContent = inp.value || '';
@@ -682,6 +714,7 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
               div.style.border = 'none';
               div.style.background = 'transparent';
               div.style.color = '#000000';
+              div.setAttribute('data-fit', '');
               if (inp.parentNode) inp.parentNode.replaceChild(div, inp);
             });
             clonedDoc.querySelectorAll('textarea').forEach((ta) => {
@@ -702,8 +735,16 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
               div.style.border = 'none';
               div.style.background = 'transparent';
               div.style.color = '#000000';
+              div.setAttribute('data-fit', '');
+              if (ta.hasAttribute('data-fit-box')) {
+                div.setAttribute('data-fit-box', '');
+                div.style.width = '';
+                div.style.maxWidth = '';
+              }
               if (ta.parentNode) ta.parentNode.replaceChild(div, ta);
             });
+            // Same fitting as on screen: no word is cut in the middle, nothing runs over a line.
+            fitSheetCells(clonedDoc);
           },
           ignoreElements: (el) => {
             return (
@@ -717,15 +758,20 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
         const imgDataUrl = canvas.toDataURL('image/png');
         const pngImage = await pdfDoc.embedPng(imgDataUrl);
         const page = pdfDoc.addPage(legalLandscape);
+        // A sheet that grew to fit its text is scaled down uniformly (never stretched), centred on the Legal page.
+        const fitScale = Math.min(936 / canvas.width, 612 / canvas.height);
+        const drawW = canvas.width * fitScale;
+        const drawH = canvas.height * fitScale;
         page.drawImage(pngImage, {
-          x: 0,
-          y: 0,
-          width: 936,
-          height: 612
+          x: (936 - drawW) / 2,
+          y: (612 - drawH) / 2,
+          width: drawW,
+          height: drawH
         });
 
         // Append any attached personnel resumes if present
-        const currentPageObj = keyPersonnelPages[i];
+        const pageId = sheetEl.getAttribute('data-kp-page');
+        const currentPageObj = keyPersonnelPages.find((pg) => pg.id === pageId) || keyPersonnelPages[i];
         if (currentPageObj) {
           for (const col of currentPageObj.cols) {
             if (col.resumePdfId) {
@@ -791,7 +837,25 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
   const handleSave = async () => {
     setIsExporting(true);
     try {
-      const dataUrl = await generateKeyPersonnelPdfDataUrl();
+      // Commit what is on screen so the merged bid package prints exactly this matrix.
+      if (tenant?.id) {
+        try {
+          localStorage.setItem(`bidocs_key_personnel_${tenant.id}_${projectScopeKey}`, JSON.stringify(keyPersonnelPages));
+        } catch (e) {
+          console.error('[KeyPersonnel] Error saving to localStorage:', e);
+        }
+      }
+      // The on-screen capture only has every page when the "all pages" tab is showing; otherwise build it from the saved data.
+      const shown = document.querySelectorAll('.key-personnel-sheet').length;
+      let dataUrl = shown === keyPersonnelPages.length ? await generateKeyPersonnelPdfDataUrl() : undefined;
+      if (!dataUrl) {
+        dataUrl = await generateKeyPersonnelPdf({
+          tenant: tenant || null,
+          projectRefNo,
+          projectTitle,
+          activeProject: selectedOppId ? { id: selectedOppId, refNo: projectRefNo, title: projectTitle } : undefined
+        });
+      }
       onSaveAndComplete(dataUrl, `Item ${item.code} — ${item.name}`, projectRefNo, projectTitle);
       onClose();
     } catch (e) {
@@ -871,9 +935,8 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = async (event) => {
-      const dataUrl = event.target?.result as string;
+    prepareUpload(file).then(async (prepared) => {
+      const dataUrl = prepared.dataUrl;
       if (dataUrl) {
         const resumeId = `resume_${activeResumeUploadColId.colId}_${Date.now()}`;
         try {
@@ -894,8 +957,7 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
           alert('Could not save resume PDF due to browser storage issue.');
         }
       }
-    };
-    reader.readAsDataURL(file);
+    }).catch(() => alert('The file could not be read.'));
     e.target.value = '';
   };
 
@@ -1131,9 +1193,9 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
       />
 
       {/* Modal Top Navigation Bar */}
-      <div className="p-3 sm:p-4 border-b border-slate-800 bg-slate-900 flex items-center justify-between print:hidden no-export shrink-0 shadow-lg z-50">
-        <div className="flex items-center gap-3">
-          <div className="p-2 bg-blue-500/10 text-blue-400 rounded-xl border border-blue-500/20">
+      <div className="p-3 sm:p-4 border-b border-slate-800 bg-slate-900 flex flex-wrap items-center justify-between gap-2 print:hidden no-export shrink-0 shadow-lg z-50">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="p-2 bg-blue-500/10 text-blue-400 rounded-xl border border-blue-500/20 shrink-0">
             <UserCheck className="w-5 h-5" />
           </div>
           <div>
@@ -1938,9 +2000,10 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
         {/* ═══════════════════════════════════════════════════════════════════ */}
         {(activeTab === 'all' || activeTab === 'page-1') && (
           <div
-            className="key-personnel-sheet single-page-paper landscape aspect-[13/8.5] bg-white text-slate-950 font-serif px-6 py-4 border-2 border-slate-900 rounded-xl shadow-2xl max-w-[1248px] w-full h-[816px] mx-auto text-left relative flex flex-col justify-between print:m-0 print:border-none print:shadow-none box-border mb-8 overflow-hidden"
+            data-kp-page="page-1"
+            className="key-personnel-sheet single-page-paper landscape bg-white text-slate-950 font-serif px-6 py-4 border-2 border-slate-900 rounded-xl shadow-2xl max-w-[1248px] w-full min-h-[816px] mx-auto text-left relative flex flex-col justify-between print:m-0 print:border-none print:shadow-none box-border mb-8"
           >
-            <div className="flex-1 flex flex-col justify-between overflow-hidden">
+            <div className="flex-1 flex flex-col justify-between">
               <div className="flex-1 flex flex-col">
                 {/* Top Action Bar for Page 1 */}
                 <div className="flex items-center justify-between pb-1 print:hidden no-export">
@@ -2078,12 +2141,13 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
                             <td
                               key={col.id}
                               rowSpan={17}
-                              className="p-2 border border-slate-900 align-middle font-bold text-[9px] text-center bg-white"
+                              className="p-2 border border-slate-900 align-middle font-bold text-[9px] text-center bg-white relative"
                             >
                               <textarea
+                                data-fit-box=""
                                 value={col.specialNote || ''}
                                 onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'specialNote', e.target.value)}
-                                className="w-full h-full bg-transparent border-none text-center font-bold text-[9px] focus:outline-none resize-none leading-relaxed text-slate-950 flex items-center justify-center"
+                                className="absolute inset-1 w-[calc(100%-8px)] h-[calc(100%-8px)] bg-transparent border-none text-center font-bold text-[9px] focus:outline-none resize-none leading-snug text-slate-950 overflow-hidden"
                                 rows={12}
                               />
                             </td>
@@ -2108,12 +2172,7 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
                       <td className="p-1 border border-slate-900 font-bold text-left">Address</td>
                       {keyPersonnelPages[0].cols.filter(c => !c.isSpecialColumn).map((col) => (
                         <td key={col.id} className="p-0.5 border border-slate-900 text-[9px]">
-                          <input
-                            type="text"
-                            value={col.address}
-                            onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'address', e.target.value)}
-                            className="w-full bg-transparent border-none p-0 text-center text-[9px] focus:outline-none focus:bg-blue-50/50"
-                          />
+                          <textarea rows={1} value={col.address} onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'address', e.target.value)} className="w-full bg-transparent border-none p-0 text-center text-[9px] focus:outline-none focus:bg-blue-50/50 resize-none overflow-hidden leading-tight block" />
                         </td>
                       ))}
                     </tr>
@@ -2124,12 +2183,7 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
                       <td className="p-1 border border-slate-900 font-bold text-left">Date of Birth</td>
                       {keyPersonnelPages[0].cols.filter(c => !c.isSpecialColumn).map((col) => (
                         <td key={col.id} className="p-0.5 border border-slate-900 text-[9px]">
-                          <input
-                            type="text"
-                            value={col.dob}
-                            onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'dob', e.target.value)}
-                            className="w-full bg-transparent border-none p-0 text-center text-[9px] focus:outline-none focus:bg-blue-50/50"
-                          />
+                          <textarea rows={1} value={col.dob} onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'dob', e.target.value)} className="w-full bg-transparent border-none p-0 text-center text-[9px] focus:outline-none focus:bg-blue-50/50 resize-none overflow-hidden leading-tight block" />
                         </td>
                       ))}
                     </tr>
@@ -2140,12 +2194,7 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
                       <td className="p-1 border border-slate-900 font-bold text-left">Citizenship</td>
                       {keyPersonnelPages[0].cols.filter(c => !c.isSpecialColumn).map((col) => (
                         <td key={col.id} className="p-0.5 border border-slate-900 text-[9px]">
-                          <input
-                            type="text"
-                            value={col.citizenship}
-                            onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'citizenship', e.target.value)}
-                            className="w-full bg-transparent border-none p-0 text-center text-[9px] focus:outline-none focus:bg-blue-50/50"
-                          />
+                          <textarea rows={1} value={col.citizenship} onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'citizenship', e.target.value)} className="w-full bg-transparent border-none p-0 text-center text-[9px] focus:outline-none focus:bg-blue-50/50 resize-none overflow-hidden leading-tight block" />
                         </td>
                       ))}
                     </tr>
@@ -2156,12 +2205,7 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
                       <td className="p-1 border border-slate-900 font-bold text-left">Civil Status</td>
                       {keyPersonnelPages[0].cols.filter(c => !c.isSpecialColumn).map((col) => (
                         <td key={col.id} className="p-0.5 border border-slate-900 text-[9px]">
-                          <input
-                            type="text"
-                            value={col.civilStatus}
-                            onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'civilStatus', e.target.value)}
-                            className="w-full bg-transparent border-none p-0 text-center text-[9px] focus:outline-none focus:bg-blue-50/50"
-                          />
+                          <textarea rows={1} value={col.civilStatus} onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'civilStatus', e.target.value)} className="w-full bg-transparent border-none p-0 text-center text-[9px] focus:outline-none focus:bg-blue-50/50 resize-none overflow-hidden leading-tight block" />
                         </td>
                       ))}
                     </tr>
@@ -2175,12 +2219,7 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
                       </td>
                       {keyPersonnelPages[0].cols.filter(c => !c.isSpecialColumn).map((col) => (
                         <td key={col.id} className="p-0.5 border border-slate-900 text-[9px]">
-                          <input
-                            type="text"
-                            value={col.yearsExperience || ''}
-                            onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'yearsExperience', e.target.value)}
-                            className="w-full bg-transparent border-none p-0 text-center text-[9px] focus:outline-none focus:bg-blue-50/50"
-                          />
+                          <textarea rows={1} value={col.yearsExperience || ''} onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'yearsExperience', e.target.value)} className="w-full bg-transparent border-none p-0 text-center text-[9px] focus:outline-none focus:bg-blue-50/50 resize-none overflow-hidden leading-tight block" />
                         </td>
                       ))}
                     </tr>
@@ -2221,12 +2260,7 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
                       <td className="p-0.5 border border-slate-900 text-left pl-3 text-[8px] text-slate-700">Year graduated</td>
                       {keyPersonnelPages[0].cols.filter(c => !c.isSpecialColumn).map((col) => (
                         <td key={col.id} className="p-0.5 border border-slate-900 text-[8px]">
-                          <input
-                            type="text"
-                            value={col.education.elementaryYear}
-                            onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'edu.elementaryYear', e.target.value)}
-                            className="w-full bg-transparent border-none p-0 text-center text-[8px] focus:outline-none focus:bg-blue-50/50"
-                          />
+                          <textarea rows={1} value={col.education.elementaryYear} onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'edu.elementaryYear', e.target.value)} className="w-full bg-transparent border-none p-0 text-center text-[8px] focus:outline-none focus:bg-blue-50/50 resize-none overflow-hidden leading-tight block" />
                         </td>
                       ))}
                     </tr>
@@ -2256,12 +2290,7 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
                       <td className="p-0.5 border border-slate-900 text-left pl-3 text-[8px] text-slate-700">Year graduated</td>
                       {keyPersonnelPages[0].cols.filter(c => !c.isSpecialColumn).map((col) => (
                         <td key={col.id} className="p-0.5 border border-slate-900 text-[8px]">
-                          <input
-                            type="text"
-                            value={col.education.highSchoolYear}
-                            onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'edu.highSchoolYear', e.target.value)}
-                            className="w-full bg-transparent border-none p-0 text-center text-[8px] focus:outline-none focus:bg-blue-50/50"
-                          />
+                          <textarea rows={1} value={col.education.highSchoolYear} onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'edu.highSchoolYear', e.target.value)} className="w-full bg-transparent border-none p-0 text-center text-[8px] focus:outline-none focus:bg-blue-50/50 resize-none overflow-hidden leading-tight block" />
                         </td>
                       ))}
                     </tr>
@@ -2291,12 +2320,7 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
                       <td className="p-0.5 border border-slate-900 text-left pl-3 text-[8px] text-slate-700">Year graduated</td>
                       {keyPersonnelPages[0].cols.filter(c => !c.isSpecialColumn).map((col) => (
                         <td key={col.id} className="p-0.5 border border-slate-900 text-[8px]">
-                          <input
-                            type="text"
-                            value={col.education.collegeYear}
-                            onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'edu.collegeYear', e.target.value)}
-                            className="w-full bg-transparent border-none p-0 text-center text-[8px] focus:outline-none focus:bg-blue-50/50"
-                          />
+                          <textarea rows={1} value={col.education.collegeYear} onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'edu.collegeYear', e.target.value)} className="w-full bg-transparent border-none p-0 text-center text-[8px] focus:outline-none focus:bg-blue-50/50 resize-none overflow-hidden leading-tight block" />
                         </td>
                       ))}
                     </tr>
@@ -2310,12 +2334,7 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
                       </td>
                       {keyPersonnelPages[0].cols.filter(c => !c.isSpecialColumn).map((col) => (
                         <td key={col.id} className="p-0.5 border border-slate-900 text-[8px]">
-                          <input
-                            type="text"
-                            value={col.education.postGradSchool}
-                            onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'edu.postGradSchool', e.target.value)}
-                            className="w-full bg-transparent border-none p-0 text-center text-[8px] focus:outline-none focus:bg-blue-50/50"
-                          />
+                          <textarea rows={1} value={col.education.postGradSchool} onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'edu.postGradSchool', e.target.value)} className="w-full bg-transparent border-none p-0 text-center text-[8px] focus:outline-none focus:bg-blue-50/50 resize-none overflow-hidden leading-tight block" />
                         </td>
                       ))}
                     </tr>
@@ -2326,12 +2345,7 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
                       <td className="p-0.5 border border-slate-900 text-left pl-3 text-[8px] text-slate-700">Year graduated</td>
                       {keyPersonnelPages[0].cols.filter(c => !c.isSpecialColumn).map((col) => (
                         <td key={col.id} className="p-0.5 border border-slate-900 text-[8px]">
-                          <input
-                            type="text"
-                            value={col.education.postGradYear}
-                            onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'edu.postGradYear', e.target.value)}
-                            className="w-full bg-transparent border-none p-0 text-center text-[8px] focus:outline-none focus:bg-blue-50/50"
-                          />
+                          <textarea rows={1} value={col.education.postGradYear} onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'edu.postGradYear', e.target.value)} className="w-full bg-transparent border-none p-0 text-center text-[8px] focus:outline-none focus:bg-blue-50/50 resize-none overflow-hidden leading-tight block" />
                         </td>
                       ))}
                     </tr>
@@ -2345,31 +2359,21 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
                       </td>
                       {keyPersonnelPages[0].cols.filter(c => !c.isSpecialColumn).map((col) => (
                         <td key={col.id} className="p-0.5 border border-slate-900 text-[7.5px]">
-                          <input
-                            type="text"
-                            value={col.education.seminars}
-                            onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'edu.seminars', e.target.value)}
-                            className="w-full bg-transparent border-none p-0 text-center text-[7.5px] focus:outline-none focus:bg-blue-50/50"
-                          />
+                          <textarea rows={1} value={col.education.seminars} onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'edu.seminars', e.target.value)} className="w-full bg-transparent border-none p-0 text-center text-[7.5px] focus:outline-none focus:bg-blue-50/50 resize-none overflow-hidden leading-tight block" />
                         </td>
                       ))}
                     </tr>
 
-                    {/* Row 7: PRC License No. */}
+                    {/* Row 8: PRC License No. */}
                     <tr className="h-[28px]">
-                      <td className="p-0.5 border border-slate-900 font-bold">7</td>
+                      <td className="p-0.5 border border-slate-900 font-bold">8</td>
                       <td className="p-1 border border-slate-900 font-bold text-left uppercase text-[8.5px] leading-tight">
                         <div>PRC LICENSE</div>
                         <div>No.</div>
                       </td>
                       {keyPersonnelPages[0].cols.filter(c => !c.isSpecialColumn).map((col) => (
                         <td key={col.id} className="p-0.5 border border-slate-900 text-[9px]">
-                          <input
-                            type="text"
-                            value={col.prcLicenseNo}
-                            onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'prcLicenseNo', e.target.value)}
-                            className="w-full bg-transparent border-none p-0 text-center text-[9px] focus:outline-none focus:bg-blue-50/50"
-                          />
+                          <textarea rows={1} value={col.prcLicenseNo} onChange={(e) => updateKeyPersonnelColInPage('page-1', col.id, 'prcLicenseNo', e.target.value)} className="w-full bg-transparent border-none p-0 text-center text-[9px] focus:outline-none focus:bg-blue-50/50 resize-none overflow-hidden leading-tight block" />
                         </td>
                       ))}
                     </tr>
@@ -2425,9 +2429,10 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
         {/* ═══════════════════════════════════════════════════════════════════ */}
         {hasPage2 && (activeTab === 'all' || activeTab === 'page-2') && keyPersonnelPages.find(p => p.id === 'page-2') && (
           <div
-            className="key-personnel-sheet single-page-paper landscape aspect-[13/8.5] bg-white text-slate-950 font-serif px-6 py-4 border-2 border-slate-900 rounded-xl shadow-2xl max-w-[1248px] w-full h-[816px] mx-auto text-left relative flex flex-col justify-between print:m-0 print:border-none print:shadow-none box-border mb-8 overflow-hidden"
+            data-kp-page="page-2"
+            className="key-personnel-sheet single-page-paper landscape bg-white text-slate-950 font-serif px-6 py-4 border-2 border-slate-900 rounded-xl shadow-2xl max-w-[1248px] w-full min-h-[816px] mx-auto text-left relative flex flex-col justify-between print:m-0 print:border-none print:shadow-none box-border mb-8"
           >
-            <div className="flex-1 flex flex-col justify-between overflow-hidden">
+            <div className="flex-1 flex flex-col justify-between">
               <div className="flex-1 flex flex-col">
                 {/* Top Action Bar for Page 2 */}
                 <div className="flex items-center justify-between pb-1 print:hidden no-export">
@@ -2587,12 +2592,7 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
                       <td className="p-1 border border-slate-900 font-bold text-left">Address</td>
                       {(keyPersonnelPages.find(p => p.id === 'page-2')?.cols || []).map((col) => (
                         <td key={col.id} className="p-0.5 border border-slate-900 text-[9px]">
-                          <input
-                            type="text"
-                            value={col.address}
-                            onChange={(e) => updateKeyPersonnelColInPage('page-2', col.id, 'address', e.target.value)}
-                            className="w-full bg-transparent border-none p-0 text-center text-[9px] focus:outline-none focus:bg-blue-50/50"
-                          />
+                          <textarea rows={1} value={col.address} onChange={(e) => updateKeyPersonnelColInPage('page-2', col.id, 'address', e.target.value)} className="w-full bg-transparent border-none p-0 text-center text-[9px] focus:outline-none focus:bg-blue-50/50 resize-none overflow-hidden leading-tight block" />
                         </td>
                       ))}
                     </tr>
@@ -2603,12 +2603,7 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
                       <td className="p-1 border border-slate-900 font-bold text-left">Date of Birth</td>
                       {(keyPersonnelPages.find(p => p.id === 'page-2')?.cols || []).map((col) => (
                         <td key={col.id} className="p-0.5 border border-slate-900 text-[9px]">
-                          <input
-                            type="text"
-                            value={col.dob}
-                            onChange={(e) => updateKeyPersonnelColInPage('page-2', col.id, 'dob', e.target.value)}
-                            className="w-full bg-transparent border-none p-0 text-center text-[9px] focus:outline-none focus:bg-blue-50/50"
-                          />
+                          <textarea rows={1} value={col.dob} onChange={(e) => updateKeyPersonnelColInPage('page-2', col.id, 'dob', e.target.value)} className="w-full bg-transparent border-none p-0 text-center text-[9px] focus:outline-none focus:bg-blue-50/50 resize-none overflow-hidden leading-tight block" />
                         </td>
                       ))}
                     </tr>
@@ -2619,12 +2614,7 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
                       <td className="p-1 border border-slate-900 font-bold text-left">Citizenship</td>
                       {(keyPersonnelPages.find(p => p.id === 'page-2')?.cols || []).map((col) => (
                         <td key={col.id} className="p-0.5 border border-slate-900 text-[9px]">
-                          <input
-                            type="text"
-                            value={col.citizenship}
-                            onChange={(e) => updateKeyPersonnelColInPage('page-2', col.id, 'citizenship', e.target.value)}
-                            className="w-full bg-transparent border-none p-0 text-center text-[9px] focus:outline-none focus:bg-blue-50/50"
-                          />
+                          <textarea rows={1} value={col.citizenship} onChange={(e) => updateKeyPersonnelColInPage('page-2', col.id, 'citizenship', e.target.value)} className="w-full bg-transparent border-none p-0 text-center text-[9px] focus:outline-none focus:bg-blue-50/50 resize-none overflow-hidden leading-tight block" />
                         </td>
                       ))}
                     </tr>
@@ -2635,12 +2625,7 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
                       <td className="p-1 border border-slate-900 font-bold text-left">Civil Status</td>
                       {(keyPersonnelPages.find(p => p.id === 'page-2')?.cols || []).map((col) => (
                         <td key={col.id} className="p-0.5 border border-slate-900 text-[9px]">
-                          <input
-                            type="text"
-                            value={col.civilStatus}
-                            onChange={(e) => updateKeyPersonnelColInPage('page-2', col.id, 'civilStatus', e.target.value)}
-                            className="w-full bg-transparent border-none p-0 text-center text-[9px] focus:outline-none focus:bg-blue-50/50"
-                          />
+                          <textarea rows={1} value={col.civilStatus} onChange={(e) => updateKeyPersonnelColInPage('page-2', col.id, 'civilStatus', e.target.value)} className="w-full bg-transparent border-none p-0 text-center text-[9px] focus:outline-none focus:bg-blue-50/50 resize-none overflow-hidden leading-tight block" />
                         </td>
                       ))}
                     </tr>
@@ -2654,12 +2639,7 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
                       </td>
                       {(keyPersonnelPages.find(p => p.id === 'page-2')?.cols || []).map((col) => (
                         <td key={col.id} className="p-0.5 border border-slate-900 text-[9px]">
-                          <input
-                            type="text"
-                            value={col.yearsExperience || ''}
-                            onChange={(e) => updateKeyPersonnelColInPage('page-2', col.id, 'yearsExperience', e.target.value)}
-                            className="w-full bg-transparent border-none p-0 text-center text-[9px] focus:outline-none focus:bg-blue-50/50"
-                          />
+                          <textarea rows={1} value={col.yearsExperience || ''} onChange={(e) => updateKeyPersonnelColInPage('page-2', col.id, 'yearsExperience', e.target.value)} className="w-full bg-transparent border-none p-0 text-center text-[9px] focus:outline-none focus:bg-blue-50/50 resize-none overflow-hidden leading-tight block" />
                         </td>
                       ))}
                     </tr>
@@ -2700,12 +2680,7 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
                       <td className="p-0.5 border border-slate-900 text-left pl-3 text-[8px] text-slate-700">Year graduated</td>
                       {(keyPersonnelPages.find(p => p.id === 'page-2')?.cols || []).map((col) => (
                         <td key={col.id} className="p-0.5 border border-slate-900 text-[8px]">
-                          <input
-                            type="text"
-                            value={col.education.elementaryYear}
-                            onChange={(e) => updateKeyPersonnelColInPage('page-2', col.id, 'edu.elementaryYear', e.target.value)}
-                            className="w-full bg-transparent border-none p-0 text-center text-[8px] focus:outline-none focus:bg-blue-50/50"
-                          />
+                          <textarea rows={1} value={col.education.elementaryYear} onChange={(e) => updateKeyPersonnelColInPage('page-2', col.id, 'edu.elementaryYear', e.target.value)} className="w-full bg-transparent border-none p-0 text-center text-[8px] focus:outline-none focus:bg-blue-50/50 resize-none overflow-hidden leading-tight block" />
                         </td>
                       ))}
                     </tr>
@@ -2735,12 +2710,7 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
                       <td className="p-0.5 border border-slate-900 text-left pl-3 text-[8px] text-slate-700">Year graduated</td>
                       {(keyPersonnelPages.find(p => p.id === 'page-2')?.cols || []).map((col) => (
                         <td key={col.id} className="p-0.5 border border-slate-900 text-[8px]">
-                          <input
-                            type="text"
-                            value={col.education.highSchoolYear}
-                            onChange={(e) => updateKeyPersonnelColInPage('page-2', col.id, 'edu.highSchoolYear', e.target.value)}
-                            className="w-full bg-transparent border-none p-0 text-center text-[8px] focus:outline-none focus:bg-blue-50/50"
-                          />
+                          <textarea rows={1} value={col.education.highSchoolYear} onChange={(e) => updateKeyPersonnelColInPage('page-2', col.id, 'edu.highSchoolYear', e.target.value)} className="w-full bg-transparent border-none p-0 text-center text-[8px] focus:outline-none focus:bg-blue-50/50 resize-none overflow-hidden leading-tight block" />
                         </td>
                       ))}
                     </tr>
@@ -2770,12 +2740,7 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
                       <td className="p-0.5 border border-slate-900 text-left pl-3 text-[8px] text-slate-700">Year graduated</td>
                       {(keyPersonnelPages.find(p => p.id === 'page-2')?.cols || []).map((col) => (
                         <td key={col.id} className="p-0.5 border border-slate-900 text-[8px]">
-                          <input
-                            type="text"
-                            value={col.education.collegeYear}
-                            onChange={(e) => updateKeyPersonnelColInPage('page-2', col.id, 'edu.collegeYear', e.target.value)}
-                            className="w-full bg-transparent border-none p-0 text-center text-[8px] focus:outline-none focus:bg-blue-50/50"
-                          />
+                          <textarea rows={1} value={col.education.collegeYear} onChange={(e) => updateKeyPersonnelColInPage('page-2', col.id, 'edu.collegeYear', e.target.value)} className="w-full bg-transparent border-none p-0 text-center text-[8px] focus:outline-none focus:bg-blue-50/50 resize-none overflow-hidden leading-tight block" />
                         </td>
                       ))}
                     </tr>
@@ -2789,12 +2754,7 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
                       </td>
                       {(keyPersonnelPages.find(p => p.id === 'page-2')?.cols || []).map((col) => (
                         <td key={col.id} className="p-0.5 border border-slate-900 text-[8px]">
-                          <input
-                            type="text"
-                            value={col.education.postGradSchool}
-                            onChange={(e) => updateKeyPersonnelColInPage('page-2', col.id, 'edu.postGradSchool', e.target.value)}
-                            className="w-full bg-transparent border-none p-0 text-center text-[8px] focus:outline-none focus:bg-blue-50/50"
-                          />
+                          <textarea rows={1} value={col.education.postGradSchool} onChange={(e) => updateKeyPersonnelColInPage('page-2', col.id, 'edu.postGradSchool', e.target.value)} className="w-full bg-transparent border-none p-0 text-center text-[8px] focus:outline-none focus:bg-blue-50/50 resize-none overflow-hidden leading-tight block" />
                         </td>
                       ))}
                     </tr>
@@ -2805,12 +2765,7 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
                       <td className="p-0.5 border border-slate-900 text-left pl-3 text-[8px] text-slate-700">Year graduated</td>
                       {(keyPersonnelPages.find(p => p.id === 'page-2')?.cols || []).map((col) => (
                         <td key={col.id} className="p-0.5 border border-slate-900 text-[8px]">
-                          <input
-                            type="text"
-                            value={col.education.postGradYear}
-                            onChange={(e) => updateKeyPersonnelColInPage('page-2', col.id, 'edu.postGradYear', e.target.value)}
-                            className="w-full bg-transparent border-none p-0 text-center text-[8px] focus:outline-none focus:bg-blue-50/50"
-                          />
+                          <textarea rows={1} value={col.education.postGradYear} onChange={(e) => updateKeyPersonnelColInPage('page-2', col.id, 'edu.postGradYear', e.target.value)} className="w-full bg-transparent border-none p-0 text-center text-[8px] focus:outline-none focus:bg-blue-50/50 resize-none overflow-hidden leading-tight block" />
                         </td>
                       ))}
                     </tr>
@@ -2824,31 +2779,21 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
                       </td>
                       {(keyPersonnelPages.find(p => p.id === 'page-2')?.cols || []).map((col) => (
                         <td key={col.id} className="p-0.5 border border-slate-900 text-[7.5px]">
-                          <input
-                            type="text"
-                            value={col.education.seminars}
-                            onChange={(e) => updateKeyPersonnelColInPage('page-2', col.id, 'edu.seminars', e.target.value)}
-                            className="w-full bg-transparent border-none p-0 text-center text-[7.5px] focus:outline-none focus:bg-blue-50/50"
-                          />
+                          <textarea rows={1} value={col.education.seminars} onChange={(e) => updateKeyPersonnelColInPage('page-2', col.id, 'edu.seminars', e.target.value)} className="w-full bg-transparent border-none p-0 text-center text-[7.5px] focus:outline-none focus:bg-blue-50/50 resize-none overflow-hidden leading-tight block" />
                         </td>
                       ))}
                     </tr>
 
-                    {/* Row 7: PRC License No. */}
+                    {/* Row 8: PRC License No. */}
                     <tr className="h-[28px]">
-                      <td className="p-0.5 border border-slate-900 font-bold">7</td>
+                      <td className="p-0.5 border border-slate-900 font-bold">8</td>
                       <td className="p-1 border border-slate-900 font-bold text-left uppercase text-[8.5px] leading-tight">
                         <div>PRC LICENSE</div>
                         <div>No.</div>
                       </td>
                       {(keyPersonnelPages.find(p => p.id === 'page-2')?.cols || []).map((col) => (
                         <td key={col.id} className="p-0.5 border border-slate-900 text-[9px]">
-                          <input
-                            type="text"
-                            value={col.prcLicenseNo}
-                            onChange={(e) => updateKeyPersonnelColInPage('page-2', col.id, 'prcLicenseNo', e.target.value)}
-                            className="w-full bg-transparent border-none p-0 text-center text-[9px] focus:outline-none focus:bg-blue-50/50"
-                          />
+                          <textarea rows={1} value={col.prcLicenseNo} onChange={(e) => updateKeyPersonnelColInPage('page-2', col.id, 'prcLicenseNo', e.target.value)} className="w-full bg-transparent border-none p-0 text-center text-[9px] focus:outline-none focus:bg-blue-50/50 resize-none overflow-hidden leading-tight block" />
                         </td>
                       ))}
                     </tr>
@@ -2962,9 +2907,9 @@ export const KeyPersonnelModal: React.FC<KeyPersonnelModalProps> = ({
       {isAttachmentsModalOpen && (
         <div className="fixed inset-0 z-[160] bg-black/85 flex items-center justify-center p-4 backdrop-blur-sm">
           <div className="bg-slate-900 border border-slate-750 rounded-2xl w-full max-w-3xl overflow-hidden shadow-2xl space-y-4 p-5 max-h-[85vh] flex flex-col">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <div className="flex items-center gap-2.5">
-                <div className="p-2 bg-emerald-500/10 text-emerald-400 rounded-xl border border-emerald-500/20">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="p-2 bg-emerald-500/10 text-emerald-400 rounded-xl border border-emerald-500/20 shrink-0">
                   <Paperclip className="w-5 h-5" />
                 </div>
                 <div>

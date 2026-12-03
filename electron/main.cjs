@@ -37,16 +37,17 @@ function isAllowedFrameUrl(url) {
   return url === 'about:blank' || /^(data|blob):/i.test(url) || isAppUrl(url);
 }
 
-// Same policy as the web build (netlify.toml / server.js), adapted so file:// assets load.
+// Zero-leak policy matching server.js / netlify.toml, adapted so local file:// assets load.
 const CSP = [
   "default-src 'self' file:",
   "script-src 'self' file:",
-  "style-src 'self' 'unsafe-inline' file: https://fonts.googleapis.com",
-  "font-src 'self' file: https://fonts.gstatic.com data:",
-  "img-src 'self' file: data: blob: https:",
-  "connect-src 'self' file: https:",
-  "frame-src 'self' file: data: blob: https://drive.google.com",
+  "style-src 'self' 'unsafe-inline' file:",
+  "font-src 'self' file: data:",
+  "img-src 'self' file: data: blob:",
+  "connect-src 'self' file: data: blob: http://127.0.0.1:8000 https://*.supabase.co https://*.supabase.in",
+  "frame-src 'self' file: data: blob:",
   "object-src 'self' data: blob:",
+  "worker-src 'self' file: blob:",
   "base-uri 'self'",
   "form-action 'none'",
 ].join('; ');

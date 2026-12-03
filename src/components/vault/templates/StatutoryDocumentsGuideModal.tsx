@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import VaultErrorBoundary from '../../common/VaultErrorBoundary';
 import {
   X,
@@ -52,8 +52,8 @@ export const STATUTORY_GUIDES: StatutoryDocGuideItem[] = [
       },
       {
         field: 'Invitation to Bid / Reference No.',
-        description: 'Bidding Document Solicitation / Reference Number, PhilGEPS Reference Number, or Contract ID.',
-        recommendedValue: 'e.g. ITB No. 2026-INFRA-048 / PhilGEPS Ref No. 11094821'
+        description: 'Bidding Document Solicitation / Reference Number, PhilGEPS / mGEPS Reference Number, or Contract ID.',
+        recommendedValue: 'e.g. ITB No. 2026-INFRA-048 / PhilGEPS/mGEPS Ref No. 11094821'
       },
       {
         field: 'Affiant / Authorized Signatory',
@@ -127,7 +127,7 @@ b. replacement by the winning bidder of the submitted PSD with a performance sec
       },
       {
         field: 'Contract / Reference No.',
-        description: 'Official Contract ID, Project Reference Number, or PhilGEPS Solicitation Number.',
+        description: 'Official Contract ID, Project Reference Number, or PhilGEPS / mGEPS Solicitation Number.',
         recommendedValue: 'e.g. 26-INFRA-PASIG-008 / PR No. 2026-04-129'
       },
       {
@@ -837,6 +837,14 @@ export const StatutoryDocumentsGuideModal: React.FC<StatutoryDocumentsGuideModal
   const [categoryFilter, setCategoryFilter] = useState<'ALL' | 'MOBILIZATION' | 'PROGRESS_BILLING' | 'PROJECT_CLOSEOUT'>('ALL');
   const [copiedSnippet, setCopiedSnippet] = useState<boolean>(false);
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
   const filteredGuides = STATUTORY_GUIDES.filter(guide => {
     if (categoryFilter !== 'ALL' && guide.category !== categoryFilter) return false;
     if (!searchQuery.trim()) return true;
@@ -862,13 +870,13 @@ export const StatutoryDocumentsGuideModal: React.FC<StatutoryDocumentsGuideModal
       <div className="bg-slate-950 border border-slate-800 rounded-2xl w-full max-w-7xl overflow-hidden shadow-2xl animate-scaleIn my-auto max-h-[96vh] h-[94vh] flex flex-col">
         <VaultErrorBoundary fallbackTitle="Statutory Documents Guide Error">
           {/* Top Modal Header */}
-          <div className="px-6 py-4 border-b border-slate-800 bg-slate-900/80 flex items-center justify-between shrink-0">
-            <div className="flex items-center gap-3">
-              <div className="p-2.5 rounded-xl bg-linear-to-br from-emerald-500/20 to-teal-500/20 text-emerald-400 border border-emerald-500/30">
+          <div className="px-3 sm:px-6 py-4 border-b border-slate-800 bg-slate-900/80 flex items-start sm:items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="p-2.5 rounded-xl bg-linear-to-br from-emerald-500/20 to-teal-500/20 text-emerald-400 border border-emerald-500/30 shrink-0">
                 <BookOpen className="w-5 h-5" />
               </div>
               <div>
-                <h2 className="text-base sm:text-lg font-bold text-white flex items-center gap-2">
+                <h2 className="text-base sm:text-lg font-bold text-white flex flex-wrap items-center gap-x-2 gap-y-1">
                   <span>Philippine Statutory Procurement Documents Guide</span>
                   <span className="px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 text-[10px] font-mono font-bold">
                     RA 9184 & RA 12009 (NGPA) • COA & DPWH Standard
@@ -883,7 +891,8 @@ export const StatutoryDocumentsGuideModal: React.FC<StatutoryDocumentsGuideModal
             <button
               type="button"
               onClick={onClose}
-              className="p-2 text-slate-400 hover:text-white rounded-xl hover:bg-slate-800 transition cursor-pointer"
+              aria-label="Close Guide"
+              className="p-2 shrink-0 text-slate-400 hover:text-white rounded-xl hover:bg-slate-800 transition cursor-pointer"
               title="Close Guide"
             >
               <X className="w-5 h-5" />

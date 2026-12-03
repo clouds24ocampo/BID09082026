@@ -10,6 +10,7 @@ import {
   FileSignature,
   ShieldCheck
 } from 'lucide-react';
+import { NotaryDocketInputs, NotaryDocketLines, blankDocket } from './NotaryDocket';
 
 export interface BidSecuringDeclarationModalProps {
   tenant?: Tenant | null;
@@ -39,6 +40,7 @@ export const BidSecuringDeclarationModal: React.FC<BidSecuringDeclarationModalPr
   const [govIdType] = useState('Passport / Driver\'s License');
   const [govIdNumber] = useState('P-109283029A');
   const [notaryPlace, setNotaryPlace] = useState('');
+  const [docket, setDocket] = useState(blankDocket);
   const [jurisdictionType, setJurisdictionType] = useState<'CITY' | 'MUNICIPALITY' | 'BOTH'>('BOTH');
 
   // Instrument Selection State (OUTSIDE THE PAPER)
@@ -397,6 +399,8 @@ export const BidSecuringDeclarationModal: React.FC<BidSecuringDeclarationModalPr
                     />
                   </div>
 
+                  <NotaryDocketInputs value={docket} onChange={setDocket} />
+
                   <div>
                     <label className="block text-slate-400 font-mono mb-1">Jurisdiction Type</label>
                     <select
@@ -571,10 +575,7 @@ export const BidSecuringDeclarationModal: React.FC<BidSecuringDeclarationModalPr
 
                     <div className="pt-3 flex items-start justify-between text-[9pt] font-mono text-slate-800">
                       <div className="space-y-0.5">
-                        <p>Doc. No. _________;</p>
-                        <p>Page No. _________;</p>
-                        <p>Book No. _________;</p>
-                        <p>Series of 2026.</p>
+                        <NotaryDocketLines value={docket} />
                       </div>
                       <div className="text-right space-y-0.5">
                         <p className="font-bold text-slate-950 uppercase text-[10pt]">NOTARY PUBLIC</p>

@@ -57,6 +57,8 @@ export interface FrsRecord {
   ewtRate: number;
   netOfVat: boolean;
   finalAcceptanceIssued: boolean;
+  /** Pull price / variation orders / current gross billing from the saved Billing Statement (default on). */
+  billingLinked?: boolean;
 }
 
 export const emptyFrs = (originalPrice = 0): FrsRecord => ({

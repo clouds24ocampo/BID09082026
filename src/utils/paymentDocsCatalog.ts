@@ -12,6 +12,8 @@ export interface PaymentDocRow {
   section: PaymentSection;
   label: string;
   source: PaymentDocSource;
+  /** A template row can also be satisfied by an uploaded file (e.g. an existing S-curve). */
+  altUpload?: { category: Exclude<ProjectDocCategory, 'STATUTORY'>; slot: string };
 }
 
 export const PAYMENT_SECTIONS: Record<PaymentSection, string> = {
@@ -49,7 +51,7 @@ export const PAYMENT_DOC_ROWS: PaymentDocRow[] = [
   u('b_defects', 'B', 'Documentation that final-inspection defects were corrected', 'FINAL_PAYMENT', 'defect_correction'),
 
   t('c_pert', 'C', 'Approved construction schedule / PERT-CPM', 'PERT'),
-  u('c_scurve', 'C', 'S-curve', 'FINAL_PAYMENT', 's_curve'),
+  { ...t('c_scurve', 'C', 'S-curve (planned vs actual)', 'SCURVE'), altUpload: { category: 'FINAL_PAYMENT', slot: 's_curve' } },
   u('c_orders', 'C', 'Approved time extension and suspension/resume orders', 'FINAL_PAYMENT', 'time_orders'),
 
   t('d_manpower', 'D', 'Manpower schedule', 'MPDS'),
@@ -72,6 +74,3 @@ export const NEW_FINAL_PAYMENT_SLOTS = [
   { key: 'time_orders', title: 'Time Extension / Suspension Orders', desc: 'Approved time extension, suspension and resume orders' },
   { key: 'turnover_misc', title: 'Turnover Documents (O&M, Warranties, Keys)', desc: 'Operation and maintenance manuals, warranties, keys, accessories and inventory' },
 ];
-
-export const statutorySlotOf = (row: PaymentDocRow): string | null =>
-  row.source.kind === 'template' ? row.source.type.toLowerCase() : null;

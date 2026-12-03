@@ -1,10 +1,9 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useAuth } from "../../context/AuthContext";
 import {
   Building2,
   LayoutDashboard,
   Search,
-  FileText,
   FileCheck,
   FolderKanban,
   Settings,
@@ -27,25 +26,42 @@ import {
   ArrowLeft,
   Globe2,
   Wallet,
+  BookOpenCheck,
+  Boxes,
+  Fingerprint,
   MoreHorizontal,
+  Mail,
+  Truck,
 } from "lucide-react";
 
 import { AuroraBackground } from "../common/AuroraBackground";
 import { SyncBadge, SyncReloadBanner } from "../sync/SyncPanel";
-import { getRoleDisplayName, isApproverRole } from "../../types";
+import { UploadCompressionToast } from "../common/UploadCompressionToast";
+import { setCompressionTenant } from "../../utils/fileCompression";
+import { loadVaultItems } from "../../utils/vaultIndexedDB";
+import { getRoleDisplayName, isApproverRole, hasTabAccess, isSuperAdminRole } from "../../types";
 
 interface AppShellProps {
   activeTab: string;
   setActiveTab: (tab: string) => void;
+  onPrefetchTab?: (tab: string) => void;
   tabHistory?: string[];
   onBack?: () => void;
   onBackToLanding?: () => void;
   children: React.ReactNode;
 }
 
+interface ComplianceAlertItem {
+  id: string;
+  title: string;
+  detail: string;
+  severity: "expired" | "expiring";
+}
+
 export const AppShell: React.FC<AppShellProps> = ({
   activeTab,
   setActiveTab,
+  onPrefetchTab,
   tabHistory = [],
   onBack,
   onBackToLanding,
@@ -58,9 +74,95 @@ export const AppShell: React.FC<AppShellProps> = ({
     updateUserPassword,
     deleteCompany,
   } = useAuth();
+  // Upload handlers read the company's compression setting through this.
+  useEffect(() => {
+    setCompressionTenant(currentTenant?.id);
+  }, [currentTenant?.id]);
+
   const [showNotifications, setShowNotifications] = useState(false);
   const [showUserMenu, setShowUserMenu] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [complianceAlerts, setComplianceAlerts] = useState<ComplianceAlertItem[]>([]);
+  const notifRef = useRef<HTMLDivElement>(null);
+  const userMenuRef = useRef<HTMLDivElement>(null);
+
+  // Load real expiration alerts from the active tenant's Document Vault (never hardcoded fake data)
+  useEffect(() => {
+    const tid = currentTenant?.id;
+    if (!tid) {
+      setComplianceAlerts([]);
+      return;
+    }
+    let cancelled = false;
+    const refreshAlerts = async () => {
+      try {
+        const items = await loadVaultItems(tid);
+        if (cancelled) return;
+        const nowMs = Date.now();
+        const soonMs = 30 * 24 * 60 * 60 * 1000;
+        const alerts: ComplianceAlertItem[] = [];
+        for (const it of items) {
+          if (!it?.expiryDate) continue;
+          const expMs = Date.parse(it.expiryDate);
+          if (!Number.isFinite(expMs)) continue;
+          const diffDays = Math.ceil((expMs - nowMs) / (24 * 60 * 60 * 1000));
+          if (expMs < nowMs) {
+            alerts.push({
+              id: it.id,
+              title: it.documentName || it.documentCode || "Compliance Document",
+              detail: `Expired ${Math.abs(diffDays)} day${Math.abs(diffDays) === 1 ? "" : "s"} ago (${it.expiryDate}). Renewal required.`,
+              severity: "expired",
+            });
+          } else if (expMs - nowMs <= soonMs) {
+            alerts.push({
+              id: it.id,
+              title: it.documentName || it.documentCode || "Compliance Document",
+              detail: `Expires in ${diffDays} day${diffDays === 1 ? "" : "s"} (${it.expiryDate}).`,
+              severity: "expiring",
+            });
+          }
+        }
+        setComplianceAlerts(alerts.slice(0, 8));
+      } catch {
+        if (!cancelled) setComplianceAlerts([]);
+      }
+    };
+    void refreshAlerts();
+    const onRefresh = () => { void refreshAlerts(); };
+    window.addEventListener("storage", onRefresh);
+    window.addEventListener("focus", onRefresh);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("storage", onRefresh);
+      window.removeEventListener("focus", onRefresh);
+    };
+  }, [currentTenant?.id]);
+
+  // Dismiss open header dropdowns when clicking outside or pressing Escape
+  useEffect(() => {
+    if (!showNotifications && !showUserMenu) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (showNotifications && notifRef.current && target && !notifRef.current.contains(target)) {
+        setShowNotifications(false);
+      }
+      if (showUserMenu && userMenuRef.current && target && !userMenuRef.current.contains(target)) {
+        setShowUserMenu(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setShowNotifications(false);
+        setShowUserMenu(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [showNotifications, showUserMenu]);
 
   useEffect(() => {
     if (!mobileMenuOpen) return;
@@ -100,12 +202,6 @@ export const AppShell: React.FC<AppShellProps> = ({
   const navItems = [
     { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
     {
-      id: "tor",
-      label: "Terms of Reference (TOR)",
-      icon: FileText,
-      badge: "Statutory",
-    },
-    {
       id: "pow",
       label: "Program of Work (POW)",
       icon: FileSpreadsheet,
@@ -115,7 +211,7 @@ export const AppShell: React.FC<AppShellProps> = ({
       id: "opportunities",
       label: "Opportunity Finder",
       icon: Search,
-      badge: "Philgeps",
+      badge: "PhilGEPS / mGEPS",
     },
     {
       id: "project-profile",
@@ -136,6 +232,36 @@ export const AppShell: React.FC<AppShellProps> = ({
       icon: Wallet,
       badge: "Final Billing",
     },
+    {
+      id: "ledger",
+      label: "Income & Expenses",
+      icon: BookOpenCheck,
+      badge: "Cheques",
+    },
+    {
+      id: "inventory",
+      label: "Inventory & Assets",
+      icon: Boxes,
+      badge: "Warehouses",
+    },
+    {
+      id: "transport",
+      label: "Transportation & Fleet",
+      icon: Truck,
+      badge: "Vehicles",
+    },
+    {
+      id: "crm",
+      label: "CRM & Email",
+      icon: Mail,
+      badge: "Clients",
+    },
+    {
+      id: "audit-trail",
+      label: "Audit Trail",
+      icon: Fingerprint,
+      badge: "Secured",
+    },
     { id: "covers", label: "Labels & Covers", icon: Box, badge: "Samples" },
     {
       id: "forms",
@@ -151,6 +277,28 @@ export const AppShell: React.FC<AppShellProps> = ({
     },
     { id: "settings", label: "Tenant Settings", icon: Settings },
   ];
+
+  // Restrict navigation items based on current user's permissions
+  const tabAllowed = (id: string) => {
+    if (isSuperAdminRole(currentUser?.role)) return true;
+    return hasTabAccess(currentUser, id);
+  };
+
+  // Restrict navigation items based on current user's permissions
+  const accessibleNavItems = useMemo(
+    () => navItems.filter((item) => (isSuperAdminRole(currentUser?.role) ? true : hasTabAccess(currentUser, item.id))),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [currentUser],
+  );
+
+  // Auto-redirect if user lands on an unauthorized tab
+  useEffect(() => {
+    if (currentUser && !tabAllowed(activeTab)) {
+      const fallback = accessibleNavItems[0]?.id || "dashboard";
+      if (fallback !== activeTab) setActiveTab(fallback);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentUser, activeTab, accessibleNavItems, setActiveTab]);
 
   const brandColor = currentTenant?.brandColor || "#1e40af";
 
@@ -209,8 +357,9 @@ export const AppShell: React.FC<AppShellProps> = ({
           )}
 
           <div
-            className="flex items-center gap-2.5 cursor-pointer group pl-1 sm:pl-2 min-w-0"
-            onClick={() => setActiveTab("profile")}
+            className={`flex items-center gap-2.5 group pl-1 sm:pl-2 min-w-0 ${tabAllowed("profile") ? "cursor-pointer" : "cursor-default"}`}
+            onClick={() => { if (tabAllowed("profile")) setActiveTab("profile"); }}
+            onMouseEnter={() => { if (tabAllowed("profile")) onPrefetchTab?.("profile"); }}
           >
             <div
               className="w-9 h-9 rounded-xl flex items-center justify-center font-black text-white text-sm shadow-lg transition-transform group-hover:scale-105 overflow-hidden p-0.5"
@@ -250,17 +399,24 @@ export const AppShell: React.FC<AppShellProps> = ({
 
         {/* Right Header Actions */}
         <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-          <SyncBadge onClick={() => setActiveTab("settings")} />
+          <SyncBadge onClick={tabAllowed("settings") ? () => setActiveTab("settings") : undefined} />
 
           {/* Expiry Notifications Alert */}
-          <div className="relative">
+          <div className="relative" ref={notifRef}>
             <button
-              onClick={() => setShowNotifications(!showNotifications)}
+              type="button"
+              onClick={() => {
+                setShowUserMenu(false);
+                setShowNotifications((v) => !v);
+              }}
               aria-label="Compliance alerts"
+              aria-expanded={showNotifications}
               className="p-2.5 sm:p-2 rounded-xl bg-slate-900/90 border border-slate-800 text-slate-300 hover:text-white transition relative cursor-pointer hover:border-slate-700"
             >
               <Bell className="w-4 h-4" />
-              <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
+              {complianceAlerts.length > 0 && (
+                <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
+              )}
             </button>
 
             {showNotifications && (
@@ -269,40 +425,61 @@ export const AppShell: React.FC<AppShellProps> = ({
                   <span className="text-xs font-bold text-white">
                     Compliance Alerts
                   </span>
-                  <span className="text-[10px] text-amber-400 font-mono">
-                    2 Expiration Warnings
+                  <span className={`text-[10px] font-mono ${complianceAlerts.length > 0 ? "text-amber-400" : "text-emerald-400"}`}>
+                    {complianceAlerts.length > 0
+                      ? `${complianceAlerts.length} Alert${complianceAlerts.length === 1 ? "" : "s"}`
+                      : "All Clear"}
                   </span>
                 </div>
-                <div className="space-y-2 text-xs">
-                  <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/20 text-slate-200">
-                    <p className="font-semibold text-amber-400">
-                      Tax Clearance Certificate
-                    </p>
-                    <p className="text-[11px] text-slate-400">
-                      Expires in 14 days (Aug 8, 2026). Action required for
-                      Envelope 1.
-                    </p>
-                  </div>
-                  <div className="p-2 rounded-lg bg-blue-500/10 border border-blue-500/20 text-slate-200">
-                    <p className="font-semibold text-blue-400">
-                      Philgeps Scraper Sync
-                    </p>
-                    <p className="text-[11px] text-slate-400">
-                      3 new Goods opportunities imported for Metro Manila.
-                    </p>
-                  </div>
+                <div className="space-y-2 text-xs max-h-64 overflow-y-auto">
+                  {complianceAlerts.length === 0 ? (
+                    <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-slate-200">
+                      <p className="font-semibold text-emerald-400">
+                        No expiring documents
+                      </p>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        All tracked documents in your Document Vault are valid for more than 30 days.
+                      </p>
+                    </div>
+                  ) : (
+                    complianceAlerts.map((al) => (
+                      <button
+                        key={al.id}
+                        type="button"
+                        onClick={() => {
+                          setShowNotifications(false);
+                          if (tabAllowed("vault")) setActiveTab("vault");
+                        }}
+                        className={`w-full text-left p-2 rounded-lg border transition cursor-pointer ${
+                          al.severity === "expired"
+                            ? "bg-rose-500/10 border-rose-500/30 hover:bg-rose-500/15"
+                            : "bg-amber-500/10 border-amber-500/20 hover:bg-amber-500/15"
+                        }`}
+                      >
+                        <p className={`font-semibold ${al.severity === "expired" ? "text-rose-400" : "text-amber-400"}`}>
+                          {al.title}
+                        </p>
+                        <p className="text-[11px] text-slate-400">{al.detail}</p>
+                      </button>
+                    ))
+                  )}
                 </div>
               </div>
             )}
           </div>
 
           {/* User Profile Drawer Toggle */}
-          <div className="relative">
+          <div className="relative" ref={userMenuRef}>
             <button
+              type="button"
               data-testid="user-profile-menu-toggle"
               id="user-profile-menu-btn"
-              onClick={() => setShowUserMenu(!showUserMenu)}
+              onClick={() => {
+                setShowNotifications(false);
+                setShowUserMenu((v) => !v);
+              }}
               aria-label="Account menu"
+              aria-expanded={showUserMenu}
               className="flex items-center gap-2 p-1.5 rounded-xl bg-slate-900/90 border border-slate-800 hover:border-slate-700 transition cursor-pointer"
             >
               <div
@@ -337,27 +514,33 @@ export const AppShell: React.FC<AppShellProps> = ({
                   </span>
                 </div>
 
-                <button
-                  onClick={() => {
-                    setActiveTab("settings");
-                    setShowUserMenu(false);
-                  }}
-                  className="w-full text-left px-3 py-2 text-xs text-slate-300 hover:bg-slate-800 rounded-lg flex items-center gap-2 cursor-pointer"
-                >
-                  <Users className="w-3.5 h-3.5 text-blue-400" />
-                  <span>Team Accounts &amp; Roles</span>
-                </button>
+                {tabAllowed("settings") && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTab("settings");
+                        setShowUserMenu(false);
+                      }}
+                      className="w-full text-left px-3 py-2 text-xs text-slate-300 hover:bg-slate-800 rounded-lg flex items-center gap-2 cursor-pointer"
+                    >
+                      <Users className="w-3.5 h-3.5 text-blue-400" />
+                      <span>Team Accounts &amp; Roles</span>
+                    </button>
 
-                <button
-                  onClick={() => {
-                    setActiveTab("settings");
-                    setShowUserMenu(false);
-                  }}
-                  className="w-full text-left px-3 py-2 text-xs text-slate-300 hover:bg-slate-800 rounded-lg flex items-center gap-2 cursor-pointer"
-                >
-                  <Settings className="w-3.5 h-3.5 text-slate-400" />
-                  <span>Tenant &amp; Branding Settings</span>
-                </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTab("settings");
+                        setShowUserMenu(false);
+                      }}
+                      className="w-full text-left px-3 py-2 text-xs text-slate-300 hover:bg-slate-800 rounded-lg flex items-center gap-2 cursor-pointer"
+                    >
+                      <Settings className="w-3.5 h-3.5 text-slate-400" />
+                      <span>Tenant &amp; Branding Settings</span>
+                    </button>
+                  </>
+                )}
 
                 {onBackToLanding && (
                   <button
@@ -427,12 +610,15 @@ export const AppShell: React.FC<AppShellProps> = ({
               <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-pulse-dot" />
             </div>
 
-            {navItems.map((item) => {
+            {accessibleNavItems.map((item) => {
               const Icon = item.icon;
               const isActive = activeTab === item.id;
               return (
                 <button
                   key={item.id}
+                  type="button"
+                  onMouseEnter={() => onPrefetchTab?.(item.id)}
+                  onFocus={() => onPrefetchTab?.(item.id)}
                   onClick={() => {
                     setActiveTab(item.id);
                     setMobileMenuOpen(false);
@@ -453,7 +639,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                       className={`w-4 h-4 transition-transform ${isActive ? "scale-110" : ""}`}
                       style={{ color: isActive ? brandColor : undefined }}
                     />
-                    <span>{item.label}</span>
+                    <span className="text-left">{item.label}</span>
                   </div>
 
                   {item.badge && (
@@ -501,14 +687,14 @@ export const AppShell: React.FC<AppShellProps> = ({
                   <button
                     type="button"
                     onClick={onBack || onBackToLanding}
-                    className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-bold text-white bg-slate-800 hover:bg-slate-700/90 border border-slate-700 hover:border-cyan-500/60 shadow-md transition-all cursor-pointer group"
+                    className="inline-flex shrink-0 items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-bold text-white bg-slate-800 hover:bg-slate-700/90 border border-slate-700 hover:border-cyan-500/60 shadow-md transition-all cursor-pointer group"
                   >
                     <ArrowLeft className="w-3.5 h-3.5 text-cyan-400 group-hover:-translate-x-0.5 transition-transform" />
-                    <span className="truncate max-w-36 sm:max-w-none"><span className="sm:hidden">Back</span><span className="hidden sm:inline">Back {previousTabLabel ? `to ${previousTabLabel}` : 'to Previous Page'}</span></span>
+                    <span className="truncate max-w-36 xl:max-w-none"><span className="xl:hidden">Back</span><span className="hidden xl:inline">Back {previousTabLabel ? `to ${previousTabLabel}` : 'to Previous Page'}</span></span>
                   </button>
                 )}
 
-                <div className="hidden sm:flex items-center gap-2 text-xs font-medium text-slate-400 pl-1">
+                <div className="hidden lg:flex items-center gap-2 min-w-0 text-xs font-medium text-slate-400 pl-1">
                   <button
                     type="button"
                     onClick={() => setActiveTab("dashboard")}
@@ -518,7 +704,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                     <span>Workspace</span>
                   </button>
                   <span>/</span>
-                  <span className="text-white font-bold">{currentTabLabel}</span>
+                  <span className="text-white font-bold truncate">{currentTabLabel}</span>
                 </div>
               </div>
 
@@ -527,20 +713,22 @@ export const AppShell: React.FC<AppShellProps> = ({
                   <button
                     type="button"
                     onClick={() => setActiveTab("dashboard")}
+                    aria-label="Dashboard Home"
                     className="text-xs font-semibold text-slate-300 hover:text-white px-3 py-1.5 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-800 hover:border-slate-700 transition cursor-pointer flex items-center gap-1.5"
                   >
                     <LayoutDashboard className="w-3.5 h-3.5 text-slate-400" />
-                    <span className="hidden sm:inline">Dashboard Home</span>
+                    <span className="hidden xl:inline">Dashboard Home</span>
                   </button>
                 )}
                 {onBackToLanding && (
                   <button
                     type="button"
                     onClick={onBackToLanding}
+                    aria-label="Landing Portal"
                     className="text-xs font-semibold text-cyan-300 hover:text-white px-3 py-1.5 rounded-xl bg-cyan-950/40 hover:bg-cyan-900/60 border border-cyan-500/30 hover:border-cyan-400 transition cursor-pointer flex items-center gap-1.5"
                   >
                     <Globe2 className="w-3.5 h-3.5 text-cyan-400" />
-                    <span className="hidden sm:inline">Landing Portal</span>
+                    <span className="hidden xl:inline">Landing Portal</span>
                   </button>
                 )}
               </div>
@@ -558,19 +746,23 @@ export const AppShell: React.FC<AppShellProps> = ({
         aria-label="Quick navigation"
         className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-slate-800/90 bg-[#080c16]/95 backdrop-blur-xl pb-[env(safe-area-inset-bottom)]"
       >
-        <ul className="grid grid-cols-5">
+        <ul className="flex items-stretch">
           {[
             { id: "dashboard", label: "Home", icon: LayoutDashboard },
             { id: "opportunities", label: "Finder", icon: Search },
             { id: "vault", label: "Vault", icon: FileCheck },
             { id: "bids", label: "Bids", icon: FolderKanban },
-          ].map((t) => {
+          ]
+            .filter((t) => tabAllowed(t.id))
+            .map((t) => {
             const Icon = t.icon;
             const on = activeTab === t.id;
             return (
-              <li key={t.id}>
+              <li key={t.id} className="flex-1 min-w-0">
                 <button
                   type="button"
+                  onMouseEnter={() => onPrefetchTab?.(t.id)}
+                  onFocus={() => onPrefetchTab?.(t.id)}
                   onClick={() => { setActiveTab(t.id); setMobileMenuOpen(false); }}
                   aria-current={on ? "page" : undefined}
                   className={`w-full min-h-14 flex flex-col items-center justify-center gap-1 text-[10px] font-semibold transition-colors cursor-pointer ${on ? "text-white" : "text-slate-400 active:text-slate-200"}`}
@@ -581,7 +773,7 @@ export const AppShell: React.FC<AppShellProps> = ({
               </li>
             );
           })}
-          <li>
+          <li className="flex-1 min-w-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen((v) => !v)}
@@ -698,6 +890,7 @@ export const AppShell: React.FC<AppShellProps> = ({
           </div>
         </div>
       )}
+      <UploadCompressionToast />
     </AuroraBackground>
   );
 };

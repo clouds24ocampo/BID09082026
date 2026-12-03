@@ -207,6 +207,8 @@ export const OrganizationalChartModal: React.FC<OrganizationalChartModalProps> =
   const [procuringEntity, setProcuringEntity] = useState(
     activeProcuringEntity || ''
   );
+  // PhilGEPS Ref. No. printed in the header (editable; replaces the old "Contract Ref No.")
+  const [philgepsRefNo, setPhilgepsRefNo] = useState(activeProjectRefNo || '');
   const [, setSolicitationNumber] = useState(initialSolNo || '');
   const [, setDateTimeSubmitted] = useState(initialDateTime || '');
 
@@ -236,8 +238,9 @@ export const OrganizationalChartModal: React.FC<OrganizationalChartModalProps> =
   useEffect(() => {
     const list = getOpportunityProjects(tenant?.id);
     setOppProjects(list);
-    if (list.length > 0 && !selectedOppId) {
-      const first = list[0];
+    // The project the template was opened for (never silently the first opportunity: data would be saved under the wrong project).
+    const first = activeProjectRefNo ? list.find((p) => p.refNo === activeProjectRefNo || p.id === activeProjectRefNo) : list[0];
+    if (first && !selectedOppId) {
       setSelectedOppId(first.id);
       setProjectRefNo(first.refNo);
       setProjectTitle(first.title);
@@ -256,7 +259,7 @@ export const OrganizationalChartModal: React.FC<OrganizationalChartModalProps> =
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length >= 8) {
+        if (Array.isArray(parsed) && parsed.length >= 1) {
           setNodes(parsed);
           return;
         }
@@ -266,6 +269,32 @@ export const OrganizationalChartModal: React.FC<OrganizationalChartModalProps> =
     }
     setNodes(defaultOrgNodes);
   }, [tenant?.id, projectScopeKey]);
+
+  // Load the PhilGEPS Ref. No. (older saves stored it as contractRefNo / projectRefNo; still read)
+  useEffect(() => {
+    let stored = '';
+    if (tenant?.id) {
+      try {
+        const raw = localStorage.getItem(`bidocs_org_chart_meta_${tenant.id}_${projectScopeKey}`);
+        if (raw) {
+          const meta = JSON.parse(raw);
+          stored = meta?.philgepsRefNo || meta?.contractRefNo || meta?.projectRefNo || '';
+        }
+      } catch (_) {}
+    }
+    setPhilgepsRefNo(stored || projectRefNo);
+  }, [tenant?.id, projectScopeKey]);
+
+  const handlePhilgepsRefChange = (value: string) => {
+    setPhilgepsRefNo(value);
+    if (!tenant?.id) return;
+    try {
+      localStorage.setItem(
+        `bidocs_org_chart_meta_${tenant.id}_${projectScopeKey}`,
+        JSON.stringify({ philgepsRefNo: value })
+      );
+    } catch (_) {}
+  };
 
   // Save nodes to state & localStorage
   const saveNodes = (updated: OrgChartNode[]) => {
@@ -386,6 +415,7 @@ export const OrganizationalChartModal: React.FC<OrganizationalChartModalProps> =
   const handleExportPdf = async () => {
     setIsProcessing(true);
     try {
+      saveNodes(nodes); // commit what is on screen so the merged bid package prints exactly this chart
       const dataUrl = await generateOrgChartPdfDataUrl();
       if (dataUrl) {
         const cleanCode = item.code.replace(/[^a-zA-Z0-9]/g, '');
@@ -504,9 +534,9 @@ export const OrganizationalChartModal: React.FC<OrganizationalChartModalProps> =
       <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-[98vw] xl:max-w-[1360px] overflow-hidden shadow-2xl animate-scaleIn my-auto max-h-[96vh] flex flex-col print:border-none print:shadow-none print:max-h-none print:bg-white">
 
         {/* Modal Top Header Bar */}
-        <div className="p-3 sm:p-4 border-b border-slate-800 flex items-center justify-between bg-slate-900/95 sticky top-0 z-30 shrink-0 print:hidden no-export">
-          <div className="flex items-center gap-3">
-            <div className="p-2 bg-blue-500/10 text-blue-400 rounded-xl border border-blue-500/20">
+        <div className="p-3 sm:p-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-900/95 sticky top-0 z-30 shrink-0 print:hidden no-export">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="p-2 bg-blue-500/10 text-blue-400 rounded-xl border border-blue-500/20 shrink-0">
               <Workflow className="w-5 h-5" />
             </div>
             <div>
@@ -775,7 +805,17 @@ export const OrganizationalChartModal: React.FC<OrganizationalChartModalProps> =
                 </p>
                 <div className="flex items-center justify-between text-[7.5px] font-mono text-slate-700 pt-0.5 px-2">
                   <span><strong>PROJECT:</strong> {projectTitle}</span>
-                  <span><strong>CONTRACT REF NO.:</strong> {projectRefNo}</span>
+                  <span className="flex items-center gap-1">
+                    <strong>PHILGEPS / MGEPS REF. NO.:</strong>
+                    <input
+                      type="text"
+                      value={philgepsRefNo}
+                      onChange={(e) => handlePhilgepsRefChange(e.target.value)}
+                      placeholder="PhilGEPS / mGEPS Ref. No."
+                      aria-label="PhilGEPS / mGEPS Ref. No."
+                      className="bg-transparent outline-none font-mono text-[7.5px] text-slate-900 border-b border-slate-300 focus:border-blue-600 w-36 px-0.5"
+                    />
+                  </span>
                   <span><strong>PROCURING ENTITY:</strong> {procuringEntity}</span>
                 </div>
               </div>

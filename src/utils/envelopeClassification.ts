@@ -2,39 +2,8 @@
 
 export type BidEnvelope = 'ENVELOPE_1' | 'ENVELOPE_2';
 
-export const FINANCIAL_CODE_KEYS = [
-  'FINANCIAL_BID_FORM',
-  'GPPB-BIDFORM',
-  'BILL_OF_QUANTITIES',
-  'DETAILED_ESTIMATES',
-  'PRICE_SCHEDULE',
-  'PRICESCHED',
-  'SUMMARY_BID',
-  'CASH_FLOW',
-  'CASHFLOW',
-  'SF-INFR-56'
-] as const;
-
-export const TECHNICAL_CODE_KEYS = [
-  'ONGOING_CONTRACTS',
-  'SLCC_STATEMENT',
-  'SECTION_VI',
-  'SEC_VI',
-  'TECH_SPECS',
-  'SECTION_VII',
-  'SEC_VII',
-  'FRAMEWORK_AGREEMENT',
-  'ORGANIZATIONAL_CHART',
-  'KEY_PERSONNEL',
-  'MAJOR_EQUIPMENT',
-  'AFTERSALES',
-  'OMNIBUS',
-  'BID_SECURING',
-  'NFCC_COMPUTATION'
-] as const;
-
 export function isFormLDetailedEstimates(code: string, name: string): boolean {
-  const c = (code || '').toUpperCase();
+  const c = (code || '').toUpperCase().replace(/-/g, '_');
   const n = (name || '').toLowerCase();
   return (
     c.includes('DETAILED_ESTIMATES') ||
@@ -110,10 +79,6 @@ export function isFinancialEnvelopeDoc(code: string, name: string): boolean {
   if (n.includes('cash flow by quarter') || n.includes('payment schedule') || n.includes('sf-infr-56')) return true;
 
   return false;
-}
-
-export function isTechnicalEnvelopeDoc(code: string, name: string): boolean {
-  return !isFinancialEnvelopeDoc(code, name);
 }
 
 export function isMajorEquipmentDoc(code: string, name: string): boolean {

@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { prepareUpload } from '../../../utils/fileCompression';
 import { Tenant } from '../../../types';
 import { generateAndDownloadThreeLayerPdf } from '../../../utils/pdfExportEngine';
 import { savePdfData, loadPdfData, deletePdfData } from '../../../utils/vaultIndexedDB';
@@ -316,9 +317,8 @@ export const StatementOngoingContractsModal: React.FC<StatementOngoingContractsM
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = async () => {
-      const dataUrl = reader.result as string;
+    prepareUpload(file).then(async (prepared) => {
+      const dataUrl = prepared.dataUrl;
       
       // 1. Offload heavy PDF binary to IndexedDB (supports 200MB+)
       if (tenant?.id) {
@@ -331,7 +331,7 @@ export const StatementOngoingContractsModal: React.FC<StatementOngoingContractsM
 
       const pdfMeta = {
         fileName: file.name,
-        fileSizeBytes: file.size,
+        fileSizeBytes: prepared.sizeBytes,
         fileDataUrl: dataUrl
       };
 
@@ -345,8 +345,7 @@ export const StatementOngoingContractsModal: React.FC<StatementOngoingContractsM
       if (editingRow && editingRow.id === id) {
         setEditingRow(prev => prev ? { ...prev, pdfFile: pdfMeta } : null);
       }
-    };
-    reader.readAsDataURL(file);
+    }).catch(() => alert("The file could not be read."));
   };
 
   const generateMergedPackageDataUrl = async (): Promise<string | undefined> => {
@@ -558,9 +557,9 @@ export const StatementOngoingContractsModal: React.FC<StatementOngoingContractsM
       <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-[99vw] overflow-hidden shadow-2xl animate-scaleIn my-auto max-h-[98vh] flex flex-col">
 
         {/* Top Header Bar */}
-        <div className="p-4 border-b border-slate-800 flex items-center justify-between bg-slate-900/95 sticky top-0 z-20 shrink-0">
-          <div className="flex items-center gap-3">
-            <div className="p-2.5 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20">
+        <div className="p-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-900/95 sticky top-0 z-20 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="p-2.5 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20 shrink-0">
               <FileText className="w-5 h-5" />
             </div>
             <div>

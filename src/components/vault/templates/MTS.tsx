@@ -29,6 +29,24 @@ export interface MtsTestRow {
   testingLab: string;
 }
 
+/** IT / ICT variant: one row per equipment or system tested. */
+export type ItTestKind = 'Functional test' | 'Burn-in test' | 'Network / connectivity test' | 'Firmware check' | 'Other';
+export const IT_TEST_KINDS: ItTestKind[] = ['Functional test', 'Burn-in test', 'Network / connectivity test', 'Firmware check', 'Other'];
+export interface MtsItRow {
+  id: string;
+  item: string;
+  brandModel: string;
+  serialNo: string;
+  testPerformed: ItTestKind;
+  testOther?: string;
+  result: 'PASSED' | 'FAILED' | 'PENDING';
+  tester: string;
+  dateTested: string;
+}
+export type MtsKind = 'CONSTRUCTION' | 'IT';
+export const newItRow = (): MtsItRow => ({ id: `it-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, item: '', brandModel: '', serialNo: '', testPerformed: 'Functional test', result: 'PENDING', tester: '', dateTested: '' });
+export const itTestLabel = (r: Pick<MtsItRow, 'testPerformed' | 'testOther'>): string => (r.testPerformed === 'Other' ? r.testOther || 'Other' : r.testPerformed);
+
 export interface MtsModalProps {
   item?: { id: string; code: string; name: string };
   tenant?: Tenant | null;
@@ -75,6 +93,9 @@ export const MtsModalContent: React.FC<MtsModalProps> = ({
   const [reportDate, setReportDate] = useState<string>(todayStr);
 
   const [rows, setRows] = useState<MtsTestRow[]>(DEFAULT_MTS_ROWS);
+  // Project type: construction materials (default, unchanged) or IT / ICT equipment and system tests.
+  const [projectKind, setProjectKind] = useState<MtsKind>('CONSTRUCTION');
+  const [itRows, setItRows] = useState<MtsItRow[]>([]);
 
   // Signatories
   const [materialsEngineer, setMaterialsEngineer] = useState<string>('Engr. Juan Dela Cruz, ME-II');
@@ -103,6 +124,8 @@ export const MtsModalContent: React.FC<MtsModalProps> = ({
         if (parsed.reportNo) setReportNo(parsed.reportNo);
         if (parsed.reportDate) setReportDate(parsed.reportDate);
         if (Array.isArray(parsed.rows) && parsed.rows.length > 0) setRows(parsed.rows);
+        if (parsed.projectKind === 'IT' || parsed.projectKind === 'CONSTRUCTION') setProjectKind(parsed.projectKind);
+        if (Array.isArray(parsed.itRows)) setItRows(parsed.itRows.filter((x: any) => x && typeof x === 'object'));
         if (parsed.materialsEngineer) setMaterialsEngineer(parsed.materialsEngineer);
         if (parsed.meLicenseNo) setMeLicenseNo(parsed.meLicenseNo);
         if (parsed.qaInspector) setQaInspector(parsed.qaInspector);
@@ -135,6 +158,8 @@ export const MtsModalContent: React.FC<MtsModalProps> = ({
       reportNo,
       reportDate,
       rows: newRows || rows,
+      projectKind,
+      itRows,
       materialsEngineer,
       meLicenseNo,
       qaInspector
@@ -257,9 +282,9 @@ export const MtsModalContent: React.FC<MtsModalProps> = ({
   return (
     <div className="flex flex-col h-full bg-slate-950 text-slate-100 font-sans">
       {/* Top Header */}
-      <div className="flex items-center justify-between px-6 py-3.5 bg-slate-900 border-b border-slate-800 shrink-0">
-        <div className="flex items-center gap-2.5">
-          <div className="p-2 bg-emerald-600/20 text-emerald-400 rounded-lg border border-emerald-500/30">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-6 py-3.5 bg-slate-900 border-b border-slate-800 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="p-2 bg-emerald-600/20 text-emerald-400 rounded-lg border border-emerald-500/30 shrink-0">
             <FlaskConical className="w-5 h-5" />
           </div>
           <div>
@@ -362,8 +387,62 @@ export const MtsModalContent: React.FC<MtsModalProps> = ({
             </div>
           </div>
 
+          {/* Project type */}
+          <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl space-y-2">
+            <h3 className="text-xs font-bold text-blue-400 uppercase tracking-wider">Project Type</h3>
+            <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="Project type">
+              {([['CONSTRUCTION', 'Construction'], ['IT', 'Information Technology (ICT)']] as const).map(([k, label]) => (
+                <button key={k} type="button" aria-pressed={projectKind === k} onClick={() => setProjectKind(k)}
+                  className={`py-1.5 px-2 rounded-lg text-xs font-semibold cursor-pointer ${projectKind === k ? 'bg-blue-600 text-white' : 'bg-slate-950 text-slate-400 border border-slate-800 hover:text-slate-200'}`}>{label}</button>
+              ))}
+            </div>
+          </div>
+
+          {projectKind === 'IT' && (
+            <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl space-y-3" data-testid="mts-it-editor">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-bold text-emerald-400 uppercase tracking-wider">Equipment / System Tests ({itRows.length})</h3>
+                <button onClick={() => setItRows([...itRows, newItRow()])} className="px-2 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded text-[11px] font-bold flex items-center gap-1 cursor-pointer">
+                  <Plus className="w-3 h-3" /> Add Item
+                </button>
+              </div>
+              <div className="space-y-3 max-h-[340px] overflow-y-auto pr-1">
+                {itRows.map((r) => {
+                  const upd = (patch: Partial<MtsItRow>) => setItRows(itRows.map((x) => (x.id === r.id ? { ...x, ...patch } : x)));
+                  const inp = 'bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-200 text-[11px]';
+                  return (
+                    <div key={r.id} className="p-3 bg-slate-950 border border-slate-800 rounded-lg space-y-2 text-xs">
+                      <div className="flex items-center gap-2">
+                        <input className={inp + ' flex-1'} placeholder="Equipment / system tested" aria-label="Item" value={r.item} onChange={(e) => upd({ item: e.target.value })} />
+                        <button onClick={() => setItRows(itRows.filter((x) => x.id !== r.id))} aria-label="Remove item" className="p-1 text-slate-500 hover:text-red-400"><Trash2 className="w-3.5 h-3.5" /></button>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <input className={inp} placeholder="Brand / model" aria-label="Brand / model" value={r.brandModel} onChange={(e) => upd({ brandModel: e.target.value })} />
+                        <input className={inp + ' font-mono'} placeholder="Serial no." aria-label="Serial no." value={r.serialNo} onChange={(e) => upd({ serialNo: e.target.value })} />
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <select className={inp} aria-label="Test performed" value={r.testPerformed} onChange={(e) => upd({ testPerformed: e.target.value as ItTestKind })}>
+                          {IT_TEST_KINDS.map((k) => <option key={k}>{k}</option>)}
+                        </select>
+                        <select className={inp + ' font-bold'} aria-label="Result" value={r.result} onChange={(e) => upd({ result: e.target.value as MtsItRow['result'] })}>
+                          <option value="PASSED">PASSED</option><option value="FAILED">FAILED</option><option value="PENDING">PENDING</option>
+                        </select>
+                      </div>
+                      {r.testPerformed === 'Other' && <input className={inp + ' w-full'} placeholder="Describe the test" aria-label="Other test" value={r.testOther || ''} onChange={(e) => upd({ testOther: e.target.value })} />}
+                      <div className="grid grid-cols-2 gap-2">
+                        <input className={inp} placeholder="Tester" aria-label="Tester" value={r.tester} onChange={(e) => upd({ tester: e.target.value })} />
+                        <input type="date" className={inp} aria-label="Date tested" value={r.dateTested} onChange={(e) => upd({ dateTested: e.target.value })} />
+                      </div>
+                    </div>
+                  );
+                })}
+                {itRows.length === 0 && <p className="text-[11px] text-slate-400">No equipment added yet. Add each item that was tested.</p>}
+              </div>
+            </div>
+          )}
+
           {/* Test Log Rows */}
-          <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl space-y-3">
+          <div className={`bg-slate-900 border border-slate-800 p-4 rounded-xl space-y-3 ${projectKind === 'IT' ? 'hidden' : ''}`}>
             <div className="flex items-center justify-between">
               <h3 className="text-xs font-bold text-emerald-400 uppercase tracking-wider flex items-center gap-1.5">
                 <FlaskConical className="w-3.5 h-3.5" /> Tested Materials Specimen ({rows.length})
@@ -480,7 +559,7 @@ export const MtsModalContent: React.FC<MtsModalProps> = ({
               {/* Header */}
               <div className="text-center border-b-2 border-slate-900 pb-3 mb-4">
                 <h1 className="text-base font-black tracking-wide uppercase text-slate-900">{companyName || 'CONTRACTOR / FIRM NAME'}</h1>
-                <p className="text-[10px] text-slate-600 uppercase font-semibold">QUALITY CONTROL & MATERIALS TESTING SUMMARY REPORT</p>
+                <p className="text-[10px] text-slate-600 uppercase font-semibold">{projectKind === 'IT' ? 'EQUIPMENT / SYSTEM TEST REPORT (INFORMATION TECHNOLOGY)' : 'QUALITY CONTROL & MATERIALS TESTING SUMMARY REPORT'}</p>
                 <p className="text-[10px] text-blue-900 font-bold mt-0.5">{reportNo} • Date: {reportDate}</p>
               </div>
 
@@ -492,10 +571,50 @@ export const MtsModalContent: React.FC<MtsModalProps> = ({
                 </div>
                 <div>
                   <p><strong>Contract / Ref No.:</strong> <span className="font-mono">{projectRefNo || 'N/A'}</span></p>
-                  <p><strong>Accreditation Standard:</strong> DPWH / BRS / ASTM Certified</p>
+                  {projectKind === 'IT' ? <p><strong>Items tested:</strong> {itRows.length}</p> : <p><strong>Accreditation Standard:</strong> DPWH / BRS / ASTM Certified</p>}
                 </div>
               </div>
 
+              {projectKind === 'IT' ? (
+                <div data-testid="mts-it-sheet">
+                  <table className="w-full border-collapse border border-slate-400 text-[10px] mb-4">
+                    <thead>
+                      <tr className="bg-slate-200 text-slate-900 text-center font-bold">
+                        <th className="border border-slate-400 p-1 w-8">No.</th>
+                        <th className="border border-slate-400 p-1 text-left">Equipment / System</th>
+                        <th className="border border-slate-400 p-1 w-28">Brand / Model</th>
+                        <th className="border border-slate-400 p-1 w-24">Serial No.</th>
+                        <th className="border border-slate-400 p-1 w-28">Test Performed</th>
+                        <th className="border border-slate-400 p-1 w-14">Result</th>
+                        <th className="border border-slate-400 p-1 w-20">Tester</th>
+                        <th className="border border-slate-400 p-1 w-16">Date</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {itRows.length === 0 && <tr><td colSpan={8} className="border border-slate-400 p-3 text-center text-slate-400">No equipment entered yet.</td></tr>}
+                      {itRows.map((r, idx) => (
+                        <tr key={r.id} className={idx % 2 === 0 ? 'bg-white' : 'bg-slate-50'}>
+                          <td className="border border-slate-400 p-1 text-center">{idx + 1}</td>
+                          <td className="border border-slate-400 p-1 font-semibold text-slate-900">{r.item}</td>
+                          <td className="border border-slate-400 p-1">{r.brandModel}</td>
+                          <td className="border border-slate-400 p-1 font-mono text-[9px]">{r.serialNo}</td>
+                          <td className="border border-slate-400 p-1">{itTestLabel(r)}</td>
+                          <td className="border border-slate-400 p-1 text-center font-bold">
+                            <span className={`px-1 py-0.5 rounded text-[8.5px] ${r.result === 'PASSED' ? 'bg-emerald-100 text-emerald-800' : r.result === 'FAILED' ? 'bg-red-100 text-red-800' : 'bg-amber-100 text-amber-800'}`}>{r.result}</span>
+                          </td>
+                          <td className="border border-slate-400 p-1">{r.tester}</td>
+                          <td className="border border-slate-400 p-1 font-mono text-[9px]">{r.dateTested}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  <div className="p-3 bg-slate-50 border border-slate-300 rounded text-[10px] space-y-1 text-slate-700">
+                    <p className="font-bold text-slate-900 uppercase">TEST CERTIFICATION:</p>
+                    <p>This is to certify that the equipment and systems listed above were tested as indicated and in accordance with the technical specifications of the Contract. Items marked "PASSED" met the specified requirements.</p>
+                  </div>
+                </div>
+              ) : (
+                <>
               {/* Table */}
               <table className="w-full border-collapse border border-slate-400 text-[10px] mb-4">
                 <thead>
@@ -537,6 +656,8 @@ export const MtsModalContent: React.FC<MtsModalProps> = ({
                   This is to certify that the materials incorporated into the project have been sampled and tested strictly in accordance with the DPWH Standard Specifications and ASTM Standards. All materials denoted as "PASSED" meet or exceed the specified minimum compressive/tensile strengths and engineering requirements.
                 </p>
               </div>
+                </>
+              )}
             </div>
 
             {/* Bottom Signatures */}

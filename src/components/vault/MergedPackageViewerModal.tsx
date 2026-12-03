@@ -9,6 +9,8 @@ import {
   StampColor
 } from '../../utils/pdfExportEngine';
 import { resolveDocumentPdfAttachment } from '../../utils/systemDocumentPdfGenerator';
+import { resolveSavedTemplatePdf } from '../../utils/savedTemplateAttachment';
+import { corporateSlotOfRequest, findCorporateVaultDoc, findMayorsPermitVaultDoc, isMayorsPermitRequest } from '../../utils/vaultDocMatch';
 import { resolveBidEnvelope } from '../../utils/envelopeClassification';
 import { loadPdfData } from '../../utils/vaultIndexedDB';
 import { 
@@ -17,9 +19,12 @@ import {
   saveDocumentApproval, 
   DocumentApprovalRecord 
 } from '../../utils/opportunityProjects';
-import { saveProjectMergedPackage } from '../../utils/mergedBidPackages';
+import { saveProjectMergedPackage, getProjectMergedPackages, loadMergedPackagePdf } from '../../utils/mergedBidPackages';
+import { PdfPagesViewer } from './PdfPagesViewer';
 import ApprovalGateModal from '../common/ApprovalGateModal';
 import { PDFDocument } from 'pdf-lib';
+import { pageRangeFor } from '../../utils/packagePageRanges';
+import { auditEvent } from '../../utils/auditStore';
 import { 
   X, 
   Folder, 
@@ -38,7 +43,6 @@ import {
   Lock,
   ArrowRight,
 } from 'lucide-react';
-import DocumentQrCode from '../common/DocumentQrCode';
 
 const STAMP_COLORS: { id: StampColor; label: string; bgClass: string; hex: string }[] = [
   { id: 'blue', label: 'Blue', bgClass: 'bg-blue-600', hex: '#1d4ed8' },
@@ -100,6 +104,15 @@ export const MergedPackageViewerModal: React.FC<MergedPackageViewerModalProps> =
     totalDocs: 0
   });
   const [isExportingAll, setIsExportingAll] = useState<boolean>(false);
+  const [isMerging, setIsMerging] = useState<boolean>(false);
+  const [mergeIndex, setMergeIndex] = useState<number>(0);
+  const [copyResults, setCopyResults] = useState<Record<FolderCopyType, { status: 'pending' | 'running' | 'done' | 'failed'; message?: string }>>({
+    ORIGINAL: { status: 'pending' },
+    COPY_1: { status: 'pending' },
+    COPY_2: { status: 'pending' }
+  });
+  /** Colour the packages on screen were stamped with (null: nothing merged yet). */
+  const [mergedColor, setMergedColor] = useState<StampColor | null>(null);
   const [stampColor, setStampColor] = useState<StampColor>('blue');
   const [docPageCounts, setDocPageCounts] = useState<Record<string, number>>({});
 
@@ -315,28 +328,20 @@ export const MergedPackageViewerModal: React.FC<MergedPackageViewerModalProps> =
 
   // Helper to compute exact page range for each document item in the merged bundle
   const getDocumentPageRange = (itemIndex: number) => {
-    // Page 1 is always the Table of Contents
-    let startPage = 2;
-    for (let i = 0; i < itemIndex; i++) {
-      const pastItem = currentItems[i];
-      const attachedPages = pastItem ? (docPageCounts[pastItem.id] ?? 0) : 0;
-      // 1 Cover Page + attachedPages
-      const totalPagesForPastItem = 1 + attachedPages;
-      startPage += totalPagesForPastItem;
-    }
-    const currentItem = currentItems[itemIndex];
-    const currentAttachedPages = currentItem ? (docPageCounts[currentItem.id] ?? 0) : 0;
-    const endPage = startPage + (1 + currentAttachedPages) - 1;
-    return {
-      startPage,
-      endPage,
-      pageText: startPage === endPage ? `Page ${startPage}` : `Page ${startPage} to ${endPage}`
-    };
+    const r = pageRangeFor(currentItems.map(it => docPageCounts[it.id] ?? 0), itemIndex);
+    return { startPage: r.start, endPage: r.end, pageText: r.text };
   };
 
   // Comprehensive Resolver for Attached Document Streams (Section VII, Section VI, BSD, OSS, Vault & System-Generated Documents)
   const resolveAttachmentForDoc = async (doc: PackageItem, targetFolderCopy?: FolderCopyType): Promise<string | null> => {
     try {
+      // Key Personnel / Major Equipment / Org Chart: print what is saved in the template now (never a stale snapshot).
+      const fromSavedTemplate = await resolveSavedTemplatePdf(doc, {
+        vaultDocs, tenant, tenantId, projectRefNo, projectTitle, procuringEntity, activeProject,
+        folderCopy: targetFolderCopy || doc.folderCopy || activeFolder
+      });
+      if (fromSavedTemplate) return fromSavedTemplate;
+
       const codeOrId = ((doc.code || doc.id || '') as string).toUpperCase();
       const docNameLower = (doc.documentName || '').toLowerCase();
 
@@ -412,7 +417,7 @@ export const MergedPackageViewerModal: React.FC<MergedPackageViewerModalProps> =
 
       if (!targetVaultDocId && vaultDocs && vaultDocs.length > 0 && !isTechnicalOrFinancialDoc) {
         const dName = (doc.documentName || '').toLowerCase();
-        const match = vaultDocs.find(v =>
+        const match = findCorporateVaultDoc(vaultDocs, doc.documentName, doc.code, tenantId) || (corporateSlotOfRequest(doc.documentName, doc.code) ? undefined : vaultDocs.find(v =>
           (v.id && (v.id === doc.id || v.id === doc.code || v.id === cleanDocId)) ||
           ((v as any).code && doc.code && (v as any).code.toLowerCase() === doc.code.toLowerCase()) ||
           (v.documentName && doc.documentName && v.documentName.trim().toLowerCase() === doc.documentName.trim().toLowerCase()) ||
@@ -422,14 +427,14 @@ export const MergedPackageViewerModal: React.FC<MergedPackageViewerModalProps> =
            (v.category as any) !== 'FINANCIAL' &&
            (v.documentCode === 'DOC-1' || v.documentCode === 'PHILGEPS_PLATINUM' || (v.documentName || '').toLowerCase().includes('platinum') || ((v.documentName || '').toLowerCase().includes('philgeps') && (v.documentName || '').toLowerCase().includes('certificate')))) ||
           (((dName.includes('sec ') || dName.includes('securities') || dName.includes('dti') || dName.includes('sec registration')) && !dName.includes('section') && !dName.includes('secretary')) && (v.documentCode === 'DOC-2' || ((v.documentName || '').toLowerCase().includes('incorporation') || (v.documentName || '').toLowerCase().includes('securities and exchange') || (v.documentName || '').toLowerCase().includes('dti') || ((v.documentName || '').toLowerCase().includes('sec') && !(v.documentName || '').toLowerCase().includes('secretary') && !(v.documentName || '').toLowerCase().includes('section'))) && !(v.documentName || '').toLowerCase().includes('philgeps') && !(v.documentName || '').toLowerCase().includes('bir') && !(v.documentName || '').toLowerCase().includes('secretary') && v.documentCode !== 'DOC-13')) ||
-          ((dName.includes('mayor') || (dName.includes('business permit') && !dName.includes('barangay'))) && (v.documentCode === 'DOC-3' || (v.documentName || '').toLowerCase().includes('permit'))) ||
+          (isMayorsPermitRequest(doc.documentName, doc.code) && v === findMayorsPermitVaultDoc(vaultDocs || [])) ||
           (((dName.includes('bir') || dName.includes('2303')) && (dName.includes('registration') || dName.includes('certificate') || dName.includes('cor') || dName.includes('2303')) && !dName.includes('clearance')) && (v.documentCode === 'DOC-6' || (v.documentName || '').toLowerCase().includes('2303') || ((v.documentName || '').toLowerCase().includes('bir') && (v.documentName || '').toLowerCase().includes('registration')))) ||
           (dName.includes('tax') && (v.documentCode === 'DOC-7' || (v.documentName || '').toLowerCase().includes('clearance')) && v.documentCode !== 'DOC-6' && !(v.documentName || '').toLowerCase().includes('2303')) ||
-          (dName.includes('audited') && (v.documentCode === 'DOC-5' || v.documentCode === 'DOC-15' || (v.documentName || '').toLowerCase().includes('audited'))) ||
+          (dName.includes('audited') && (v.documentCode === 'DOC-15' || (v.documentName || '').toLowerCase().includes('audited'))) ||
           (dName.includes('pcab') && (v.documentCode === 'DOC-8' || (v.documentName || '').toLowerCase().includes('pcab')) && v.documentCode !== 'DOC-6' && !(v.documentName || '').toLowerCase().includes('bir') && !(v.documentName || '').toLowerCase().includes('2303')) ||
           ((dName.includes('secretary') || dName.includes('board res') || dName.includes('spa')) && !dName.includes('section') && (v.documentCode === 'DOC-13' || (v.documentName || '').toLowerCase().includes('secretary') || (v.documentName || '').toLowerCase().includes('spa'))) ||
           (dName.includes('joint') && (v.documentCode === 'DOC-14' || (v.documentName || '').toLowerCase().includes('joint') || (v.documentName || '').toLowerCase().includes('jva')))
-        );
+        ));
         if (match) {
           targetVaultDocId = match.id;
           if (match.fileDataUrl && !existingDataUrl) {
@@ -473,200 +478,236 @@ export const MergedPackageViewerModal: React.FC<MergedPackageViewerModalProps> =
     }
   };
 
-  // Helper to compile a specific folder copy into a merged PDF Data URL
-  const compileFolderPdf = async (folderCopy: FolderCopyType, overrideStampColor?: StampColor): Promise<string | null> => {
-    if (currentItems.length === 0) {
-      setStatusMessage('No documents in this selection yet.');
-      return null;
-    }
-
-    const effectiveColor = overrideStampColor || stampColor;
-
-    setIsCompiling(prev => ({ ...prev, [folderCopy]: true }));
-    setStatusMessage(`Compiling ${folderCopy} package (${currentItems.length} docs)...`);
-
+  // Measures the real page count of every attached PDF (drives the Table of Contents page ranges).
+  const countAttachedPages = async (attachment: string | null): Promise<number> => {
+    if (!attachment) return 0;
     try {
-      const units: ExportDocumentUnit[] = [];
-
-      // Pre-resolve all attachments in parallel
-      const resolvedAttachments = await Promise.all(
-        currentItems.map(doc => resolveAttachmentForDoc(doc, folderCopy))
-      );
-
-      // Measure attached PDF page counts and update state
-      const counts: { [docId: string]: number } = {};
-      for (let i = 0; i < currentItems.length; i++) {
-        const doc = currentItems[i];
-        const attachment = resolvedAttachments[i];
-        if (attachment) {
-          try {
-            if (attachment.startsWith('data:')) {
-              const base64Part = attachment.includes(',') ? attachment.split(',')[1] : attachment;
-              const binaryString = atob(base64Part.replace(/\s+/g, ''));
-              const bytes = new Uint8Array(binaryString.length);
-              for (let b = 0; b < binaryString.length; b++) {
-                bytes[b] = binaryString.charCodeAt(b);
-              }
-              const pdfDoc = await PDFDocument.load(bytes, { ignoreEncryption: true });
-              counts[doc.id] = pdfDoc.getPageCount();
-            } else if (attachment.startsWith('JVBERi0') || (!attachment.includes('://') && !attachment.startsWith('blob:') && attachment.length > 50)) {
-              const cleanBase64 = attachment.replace(/\s+/g, '');
-              const binaryString = atob(cleanBase64);
-              const bytes = new Uint8Array(binaryString.length);
-              for (let b = 0; b < binaryString.length; b++) {
-                bytes[b] = binaryString.charCodeAt(b);
-              }
-              const pdfDoc = await PDFDocument.load(bytes, { ignoreEncryption: true });
-              counts[doc.id] = pdfDoc.getPageCount();
-            } else {
-              const res = await fetch(attachment);
-              const arrayBuf = await res.arrayBuffer();
-              const pdfDoc = await PDFDocument.load(arrayBuf, { ignoreEncryption: true });
-              counts[doc.id] = pdfDoc.getPageCount();
-            }
-          } catch (_) {
-            counts[doc.id] = 0;
-          }
-        } else {
-          counts[doc.id] = 0;
-        }
+      let bytes: ArrayBuffer | Uint8Array;
+      if (attachment.startsWith('data:') || attachment.startsWith('JVBERi0') || (!attachment.includes('://') && !attachment.startsWith('blob:') && attachment.length > 50)) {
+        const b64 = (attachment.includes(',') ? attachment.split(',')[1] : attachment).replace(/\s+/g, '');
+        const bin = atob(b64);
+        const u8 = new Uint8Array(bin.length);
+        for (let b = 0; b < bin.length; b++) u8[b] = bin.charCodeAt(b);
+        bytes = u8;
+      } else {
+        bytes = await (await fetch(attachment)).arrayBuffer();
       }
-      setDocPageCounts(prev => ({ ...prev, ...counts }));
-      // Yield to allow React DOM to re-render TOC with exact page ranges
-      await new Promise(r => setTimeout(r, 150));
-
-      // 1. FIRST PAGE: Table of Contents & Statutory Checklist for this Folder Copy
-      const tocElem = document.getElementById(`preview-toc-${folderCopy}`) as HTMLElement | null;
-      if (tocElem) {
-        units.push({
-          title: `Table of Contents (${folderCopy})`,
-          coverElement: tocElem,
-          fileDataUrl: null,
-          documentName: `Table of Contents — ${folderCopy}`
-        });
-      }
-
-      // 2. Subsequent Pages: Included Documents with Cover Separators and Attached PDF Streams
-      for (let i = 0; i < currentItems.length; i++) {
-        const doc = currentItems[i];
-        const fileDataUrl = resolvedAttachments[i];
-
-        // Cover Page Element rendered specifically for this folder copy (with prefix fallbacks)
-        const coverElem = (
-          document.getElementById(`preview-cover-${folderCopy}-${doc.id}`) ||
-          document.getElementById(`preview-cover-${folderCopy}-${doc.id.replace(/^pkg-c[12]-/, '')}`) ||
-          document.getElementById(`cover-page-render-${doc.id}`) ||
-          document.getElementById(`cover-page-render-${doc.id.replace(/^pkg-c[12]-/, '')}`)
-        ) as HTMLElement | null;
-
-        units.push({
-          title: doc.documentName,
-          coverElement: coverElem || null,
-          fileDataUrl: fileDataUrl || null,
-          documentName: doc.documentName,
-          documentCode: doc.code || (doc as any).documentCode,
-          fileName: doc.fileName
-        });
-      }
-
-      const outputFileName = `${cleanRef}_${folderCopy}_${envTag}_MERGED_PACKAGE.pdf`;
-      const dataUrl = await buildMergedThreeLayerPdfDataUrl(
-        units,
-        outputFileName,
-        (progress) => {
-          setCompileProgress(progress);
-          setStatusMessage(progress.status);
-        },
-        {
-          folderCopy,
-          submissionDate: activeProject?.dateTimeSubmitted || (activeProject as any)?.submissionDeadline || 'August 30, 2026',
-          companyName: tenant?.companyName,
-          signatoryName: tenant?.authorizedSignatory?.name || 'Authorized Managing Officer',
-          signatoryTitle: tenant?.authorizedSignatory?.title || (tenant?.authorizedSignatory as any)?.designation || 'President',
-          projectRefNo: projectRefNo || activeProject?.refNo || 'PhilGEPS-2026',
-          projectTitle: projectTitle || activeProject?.title || 'Target Procurement Project',
-          stampColor: effectiveColor
-        }
-      );
-
-      setCompiledPdfs(prev => ({ ...prev, [folderCopy]: dataUrl }));
-      setStatusMessage(`Merged ${folderCopy} package ready.`);
-
-      // Mark this project as having merged and completed bid documents
-      const targetProjectRef = projectRefNo || activeProject?.refNo || cleanRef;
-      if (tenant?.id && targetProjectRef) {
-        markProjectBidMergeDone(tenant.id, targetProjectRef, {
-          fileName: outputFileName,
-          copiesCount: 3,
-          completedBy: tenant.authorizedSignatory?.name || 'BiDOCS 3-Copy Engine'
-        });
-
-        const packageId = `merged_${tenant.id}_${targetProjectRef.replace(/[^a-zA-Z0-9_-]/g, '_')}_${folderCopy}_${activeEnvelope}`;
-        saveProjectMergedPackage(tenant.id, targetProjectRef, {
-          id: packageId,
-          tenantId: tenant.id,
-          projectRefNo: targetProjectRef,
-          projectTitle: projectTitle || activeProject?.title || 'Target Procurement Project',
-          envelope: activeEnvelope,
-          folderCopy: folderCopy,
-          fileName: outputFileName,
-          fileSizeBytes: Math.round((dataUrl.length * 3) / 4),
-          pageCount: units.length,
-          mergedAt: new Date().toISOString(),
-          documentCount: items.length,
-          scope: 'CURRENT_FOLDER'
-        }, dataUrl).catch(e => console.error('[MergedPackageViewerModal] Failed saving merged package record:', e));
-      }
-
-      return dataUrl;
-    } catch (err) {
-      console.error(`Error compiling ${folderCopy} package:`, err);
-      setStatusMessage(`Error compiling ${folderCopy} package.`);
-      return null;
-    } finally {
-      setIsCompiling(prev => ({ ...prev, [folderCopy]: false }));
+      return (await PDFDocument.load(bytes, { ignoreEncryption: true })).getPageCount();
+    } catch (_) {
+      return 0;
     }
   };
 
-  // Compile on-demand ONLY for the currently active folder copy
-  useEffect(() => {
-    if (!isOpen) return;
-    if (items.length === 0) return;
+  // Builds ONE folder copy (cover separators + attached PDFs, stamped in the chosen colour) and returns its data URL.
+  const buildCopyPdf = async (
+    folderCopy: FolderCopyType,
+    resolvedAttachments: (string | null)[],
+    color: StampColor,
+    onProgress: (p: { percent: number; status: string; currentDoc: number; totalDocs: number }) => void
+  ): Promise<{ dataUrl: string; pageCount: number; outputFileName: string }> => {
+    const units: ExportDocumentUnit[] = [];
 
-    if (!compiledPdfs[activeFolder] && !isCompiling[activeFolder]) {
-      compileFolderPdf(activeFolder);
+    // 1. FIRST PAGE: Table of Contents & Statutory Checklist for this Folder Copy
+    const tocElem = document.getElementById(`preview-toc-${folderCopy}`) as HTMLElement | null;
+    if (tocElem) {
+      units.push({
+        title: `Table of Contents (${folderCopy})`,
+        coverElement: tocElem,
+        fileDataUrl: null,
+        documentName: `Table of Contents — ${folderCopy}`
+      });
     }
-  }, [isOpen, activeFolder, items]);
+
+    // 2. Subsequent Pages: Included Documents with Cover Separators and Attached PDF Streams
+    for (let i = 0; i < currentItems.length; i++) {
+      const doc = currentItems[i];
+      // Cover Page Element rendered specifically for this folder copy (with prefix fallbacks)
+      const coverElem = (
+        document.getElementById(`preview-cover-${folderCopy}-${doc.id}`) ||
+        document.getElementById(`preview-cover-${folderCopy}-${doc.id.replace(/^pkg-c[12]-/, '')}`) ||
+        document.getElementById(`cover-page-render-${doc.id}`) ||
+        document.getElementById(`cover-page-render-${doc.id.replace(/^pkg-c[12]-/, '')}`)
+      ) as HTMLElement | null;
+
+      units.push({
+        title: doc.documentName,
+        coverElement: coverElem || null,
+        fileDataUrl: resolvedAttachments[i] || null,
+        documentName: doc.documentName,
+        documentCode: doc.code || (doc as any).documentCode,
+        fileName: doc.fileName
+      });
+    }
+
+    const outputFileName = `${cleanRef}_${folderCopy}_${envTag}_MERGED_PACKAGE.pdf`;
+    const dataUrl = await buildMergedThreeLayerPdfDataUrl(units, outputFileName, onProgress, {
+      folderCopy,
+      submissionDate: activeProject?.dateTimeSubmitted || (activeProject as any)?.submissionDeadline || 'August 30, 2026',
+      companyName: tenant?.companyName,
+      signatoryName: tenant?.authorizedSignatory?.name || 'Authorized Managing Officer',
+      signatoryTitle: tenant?.authorizedSignatory?.title || (tenant?.authorizedSignatory as any)?.designation || 'President',
+      projectRefNo: projectRefNo || activeProject?.refNo || 'PhilGEPS-2026',
+      projectTitle: projectTitle || activeProject?.title || 'Target Procurement Project',
+      stampColor: color
+    });
+    return { dataUrl, pageCount: units.length, outputFileName };
+  };
+
+  // ONE ACTION: merges ORIGINAL, COPY 1 and COPY 2 in one run (in that order), all with the same stamp colour,
+  // one progress bar, and a result per copy. A copy that fails leaves nothing half-saved; the others are kept.
+  const handleMergeAllCopies = async () => {
+    if (isMerging || currentItems.length === 0) {
+      if (currentItems.length === 0) setStatusMessage('No documents in this selection yet.');
+      return;
+    }
+    const color = stampColor;
+    const order: FolderCopyType[] = ['ORIGINAL', 'COPY_1', 'COPY_2'];
+    setIsMerging(true);
+    setMergeIndex(0);
+    setCompileProgress({ percent: 0, status: 'Preparing documents & cover sheets...', currentDoc: 0, totalDocs: 0 });
+    setCopyResults({ ORIGINAL: { status: 'pending' }, COPY_1: { status: 'pending' }, COPY_2: { status: 'pending' } });
+    setStatusMessage(`Merging ORIGINAL, COPY 1 and COPY 2 (${currentItems.length} documents each, ${color} stamp)...`);
+
+    let resolved: (string | null)[] = [];
+    try {
+      // The attached files are the same for every copy: resolve and measure them once.
+      resolved = await Promise.all(currentItems.map((doc) => resolveAttachmentForDoc(doc, 'ORIGINAL')));
+      const counts: { [docId: string]: number } = {};
+      for (let i = 0; i < currentItems.length; i++) counts[currentItems[i].id] = await countAttachedPages(resolved[i]);
+      setDocPageCounts((prev) => ({ ...prev, ...counts }));
+      await new Promise((r) => setTimeout(r, 150)); // let the Table of Contents re-render with the exact page ranges
+    } catch (err) {
+      console.error('Error preparing merged package:', err);
+      setCopyResults({ ORIGINAL: { status: 'failed', message: 'Could not prepare documents.' }, COPY_1: { status: 'failed', message: 'Not started.' }, COPY_2: { status: 'failed', message: 'Not started.' } });
+      setStatusMessage('Could not prepare the documents for merging.');
+      setIsMerging(false);
+      return;
+    }
+
+    const built: Partial<Record<FolderCopyType, string>> = {};
+    const targetProjectRef = projectRefNo || activeProject?.refNo || cleanRef;
+    const envelopeForRecord = selectedEnvelope === 'ALL' ? 'ALL_ENVELOPES' : selectedEnvelope;
+    for (let idx = 0; idx < order.length; idx++) {
+      const copy = order[idx];
+      setMergeIndex(idx);
+      setCompileProgress({ percent: 0, status: 'Starting...', currentDoc: 0, totalDocs: 0 });
+      setCopyResults((prev) => ({ ...prev, [copy]: { status: 'running' } }));
+      setIsCompiling((prev) => ({ ...prev, [copy]: true }));
+      try {
+        const out = await buildCopyPdf(copy, resolved, color, (p) => {
+          setCompileProgress(p);
+          setStatusMessage(`${copy.replace('_', ' ')}: ${p.status}`);
+        });
+        built[copy] = out.dataUrl;
+        setCompiledPdfs((prev) => ({ ...prev, [copy]: out.dataUrl }));
+        setCopyResults((prev) => ({ ...prev, [copy]: { status: 'done' } }));
+        if (tenant?.id && targetProjectRef) {
+          await saveProjectMergedPackage(tenant.id, targetProjectRef, {
+            id: `merged_${tenant.id}_${targetProjectRef.replace(/[^a-zA-Z0-9_-]/g, '_')}_${copy}_${envelopeForRecord}`,
+            tenantId: tenant.id,
+            projectRefNo: targetProjectRef,
+            projectTitle: projectTitle || activeProject?.title || 'Target Procurement Project',
+            envelope: envelopeForRecord,
+            folderCopy: copy,
+            fileName: out.outputFileName,
+            fileSizeBytes: Math.round((out.dataUrl.length * 3) / 4),
+            pageCount: out.pageCount,
+            mergedAt: new Date().toISOString(),
+            documentCount: currentItems.length,
+            scope: 'CURRENT_FOLDER',
+            stampColor: color
+          }, out.dataUrl);
+        }
+      } catch (err) {
+        console.error(`Error merging ${copy}:`, err);
+        setCompiledPdfs((prev) => ({ ...prev, [copy]: null }));
+        setCopyResults((prev) => ({ ...prev, [copy]: { status: 'failed', message: err instanceof Error ? err.message : 'Merge failed.' } }));
+      } finally {
+        setIsCompiling((prev) => ({ ...prev, [copy]: false }));
+      }
+    }
+
+    const okCount = order.filter((c) => !!built[c]).length;
+    if (okCount > 0) setMergedColor(color);
+    if (okCount === 3 && tenant?.id && targetProjectRef) {
+      markProjectBidMergeDone(tenant.id, targetProjectRef, {
+        fileName: `${cleanRef}_${envTag}_MERGED_PACKAGE.pdf`,
+        copiesCount: 3,
+        completedBy: tenant.authorizedSignatory?.name || 'BiDOCS 3-Copy Engine'
+      });
+    }
+    setStatusMessage(okCount === 3
+      ? 'All 3 copies (ORIGINAL, COPY 1, COPY 2) merged and saved. Review them below, then download.'
+      : `${okCount} of 3 copies merged. ${order.filter((c) => !built[c]).map((c) => c.replace('_', ' ')).join(', ')} failed: press Merge to try again.`);
+    auditEvent({ action: 'MERGE', entityType: 'BID_PACKAGE', entityId: projectRefNo || cleanRef, entityName: projectRefNo || cleanRef, summary: `Merged ${okCount} of 3 bid package copies (stamp colour ${stampColor})` });
+    setCompileProgress((p) => ({ ...p, percent: okCount === 3 ? 100 : p.percent }));
+    setIsMerging(false);
+  };
+
+  // Show packages merged earlier (saved per copy with the colour they were stamped in) so they can be viewed again.
+  useEffect(() => {
+    if (!isOpen || !tenant?.id) return;
+    let alive = true;
+    const ref = projectRefNo || activeProject?.refNo || cleanRef;
+    const env = selectedEnvelope === 'ALL' ? 'ALL_ENVELOPES' : selectedEnvelope;
+    (async () => {
+      const saved = getProjectMergedPackages(tenant.id, ref).filter((r) => r.envelope === env && r.scope === 'CURRENT_FOLDER');
+      const next: Record<FolderCopyType, string | null> = { ORIGINAL: null, COPY_1: null, COPY_2: null };
+      let color: StampColor | undefined;
+      for (const copy of ['ORIGINAL', 'COPY_1', 'COPY_2'] as FolderCopyType[]) {
+        const rec = saved.find((r) => r.folderCopy === copy);
+        if (!rec) continue;
+        const data = await loadMergedPackagePdf(rec.id).catch(() => undefined);
+        if (data) { next[copy] = data; color = color || rec.stampColor; }
+      }
+      if (!alive) return;
+      setCompiledPdfs(next);
+      if (color) { setStampColor(color); setMergedColor(color); } else setMergedColor(null);
+    })();
+    return () => { alive = false; };
+  }, [isOpen, selectedEnvelope, tenant?.id, projectRefNo]);
 
   if (!isOpen) return null;
 
-  const handleStampColorChange = async (newColor: StampColor) => {
-    if (newColor === stampColor) return;
+  const handleStampColorChange = (newColor: StampColor) => {
+    if (isMerging) return;
     setStampColor(newColor);
-    setCompiledPdfs({ ORIGINAL: null, COPY_1: null, COPY_2: null });
-    await compileFolderPdf(activeFolder, newColor);
   };
 
-  // Single Download Trigger
+  // Single Download Trigger (only on click; a copy that is not merged yet cannot be downloaded)
   const handleDownloadCopy = async (folderCopy: FolderCopyType) => {
     if (isPreparerRole(currentUser?.role) && approvalRecord?.status !== 'APPROVED') {
       setShowApprovalGateModal(true);
       return;
     }
 
-    let dataUrl = compiledPdfs[folderCopy];
+    const dataUrl = compiledPdfs[folderCopy];
     if (!dataUrl) {
-      dataUrl = await compileFolderPdf(folderCopy);
+      setStatusMessage(`${folderCopy.replace('_', ' ')} is not merged yet. Press "Merge All 3 Copies" first.`);
+      return;
     }
-    if (!dataUrl) return;
 
     const outputFileName = `${cleanRef}_${folderCopy}_${envTag}_MERGED_PACKAGE.pdf`;
+    // A blob URL downloads reliably for large packages (very long data: URLs are refused by some browsers).
+    let bytes: Uint8Array;
+    try {
+      const payload = dataUrl.slice(dataUrl.indexOf(',') + 1);
+      const bin = /;base64,/i.test(dataUrl.slice(0, 80)) ? atob(payload.replace(/[^A-Za-z0-9+/=]/g, '')) : decodeURIComponent(payload);
+      bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    } catch (_) {
+      setStatusMessage(`Could not read the ${folderCopy.replace('_', ' ')} PDF for download (starts with "${dataUrl.slice(0, 40)}"). Merge again.`);
+      return;
+    }
+    const blobUrl = URL.createObjectURL(new Blob([bytes.slice().buffer as ArrayBuffer], { type: 'application/pdf' }));
     const link = document.createElement('a');
-    link.href = dataUrl;
+    link.href = blobUrl;
     link.download = outputFileName;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    auditEvent({ action: 'DOWNLOAD', entityType: 'BID_PACKAGE', entityId: projectRefNo || cleanRef, entityName: outputFileName, summary: `Downloaded ${outputFileName}` });
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
   };
 
   // Batch Download All 3 Copies
@@ -680,7 +721,7 @@ export const MergedPackageViewerModal: React.FC<MergedPackageViewerModalProps> =
     const copies: FolderCopyType[] = ['ORIGINAL', 'COPY_1', 'COPY_2'];
     for (let idx = 0; idx < copies.length; idx++) {
       const copy = copies[idx];
-      setStatusMessage(`[Step ${idx + 1}/3] Generating and downloading ${copy} package with statutory BAC stamps...`);
+      setStatusMessage(`[Step ${idx + 1}/3] Downloading ${copy.replace('_', ' ')} package...`);
       await handleDownloadCopy(copy);
       // Small pause between downloads to let browser handle files cleanly
       await new Promise(r => setTimeout(r, 600));
@@ -689,8 +730,10 @@ export const MergedPackageViewerModal: React.FC<MergedPackageViewerModalProps> =
     setIsExportingAll(false);
   };
 
+  const allMerged = !!(compiledPdfs.ORIGINAL && compiledPdfs.COPY_1 && compiledPdfs.COPY_2);
+  const overallPercent = Math.min(100, Math.round((mergeIndex * 100 + Math.max(0, Math.min(100, compileProgress.percent))) / 3));
+
   const currentPdfDataUrl = compiledPdfs[activeFolder];
-  const isCurrentCompiling = isCompiling[activeFolder];
 
   return (
     <div className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex items-center justify-center p-2 sm:p-4 overflow-y-auto">
@@ -810,7 +853,7 @@ export const MergedPackageViewerModal: React.FC<MergedPackageViewerModalProps> =
             {/* Download This Copy Button */}
             <button
               onClick={() => handleDownloadCopy(activeFolder)}
-              disabled={isCurrentCompiling}
+              disabled={isMerging || !currentPdfDataUrl}
               className={`px-4 py-2 rounded-xl text-xs font-bold text-white transition shadow flex items-center gap-1.5 cursor-pointer disabled:opacity-50 ${
                 isPreparerRole(currentUser?.role) && approvalRecord?.status !== 'APPROVED'
                   ? 'bg-slate-800 hover:bg-slate-700 text-amber-300 border border-amber-500/40'
@@ -836,7 +879,7 @@ export const MergedPackageViewerModal: React.FC<MergedPackageViewerModalProps> =
             {/* Download All 3 Copies Button */}
             <button
               onClick={handleDownloadAllThreeCopies}
-              disabled={isExportingAll || isCurrentCompiling}
+              disabled={isExportingAll || isMerging || !allMerged}
               className={`px-4 py-2 rounded-xl text-xs font-bold text-white transition shadow-lg flex items-center gap-1.5 cursor-pointer disabled:opacity-50 border ${
                 isPreparerRole(currentUser?.role) && approvalRecord?.status !== 'APPROVED'
                   ? 'bg-slate-800 hover:bg-slate-700 text-amber-300 border-amber-500/40'
@@ -876,26 +919,38 @@ export const MergedPackageViewerModal: React.FC<MergedPackageViewerModalProps> =
             <div className="text-xs font-bold text-slate-300 flex items-center gap-2">
               <Folder className="w-3.5 h-3.5 text-purple-400" />
               <span>Submission Packages:</span>
+              <button
+                type="button"
+                onClick={handleMergeAllCopies}
+                disabled={isMerging || currentItems.length === 0}
+                className="ml-1 px-3.5 py-1.5 rounded-xl text-xs font-bold text-white bg-linear-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 transition shadow flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                title="Merge ORIGINAL, COPY 1 and COPY 2 in one run with the stamp colour chosen here"
+              >
+                {isMerging ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Layers className="w-3.5 h-3.5" />}
+                <span>{isMerging ? 'Merging...' : allMerged ? 'Merge Again (3 Copies)' : 'Merge All 3 Copies'}</span>
+              </button>
             </div>
 
             {/* STAMP COLOR SELECTOR (Blue, Red, Purple, Black, Green) */}
-            <div className="flex items-center gap-2 bg-slate-900 px-3 py-1.5 rounded-xl border border-slate-800 shadow-sm">
+            <div className="flex flex-wrap items-center gap-2 bg-slate-900 px-3 py-1.5 rounded-xl border border-slate-800 shadow-sm max-w-full">
               <span className="text-[11px] font-mono font-bold text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
                 <Stamp className="w-3.5 h-3.5 text-amber-400" />
                 Rubber Stamp Color:
               </span>
-              <div className="flex items-center gap-1">
+              <div className="flex flex-wrap items-center gap-1">
                 {STAMP_COLORS.map((c) => (
                   <button
                     key={c.id}
                     type="button"
                     onClick={() => handleStampColorChange(c.id)}
+                    disabled={isMerging}
+                    aria-pressed={stampColor === c.id}
                     className={`px-2.5 py-1 rounded-lg text-[10.5px] font-mono font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
                       stampColor === c.id
                         ? 'bg-white text-slate-950 shadow-md scale-105 ring-2 ring-purple-400 font-black'
                         : 'text-slate-400 hover:text-white hover:bg-slate-800'
                     }`}
-                    title={`Change Certified True Copy Stamp color to ${c.label}`}
+                    title={`Stamp all 3 copies ${c.label} (choose before merging)`}
                   >
                     <span className={`w-2.5 h-2.5 rounded-full ${c.bgClass} inline-block border border-white/40`} />
                     <span>{c.label}</span>
@@ -967,10 +1022,10 @@ export const MergedPackageViewerModal: React.FC<MergedPackageViewerModalProps> =
         </div>
 
         {/* MAIN BODY: SPLIT VIEW (DOCUMENTS SEQUENCE ON LEFT, INTERACTIVE PDF VIEWER ON RIGHT) */}
-        <div className="flex-1 overflow-hidden grid grid-cols-1 lg:grid-cols-12 gap-0 min-h-137.5">
+        <div className="flex-1 overflow-y-auto lg:overflow-hidden grid grid-cols-1 lg:grid-cols-12 gap-0 min-h-0 lg:min-h-137.5">
           
           {/* LEFT SIDEBAR: Arranged Documents Checklist */}
-          <div className="lg:col-span-4 border-r border-slate-800 bg-slate-950/50 p-4 overflow-y-auto space-y-3">
+          <div className="order-2 lg:order-1 lg:col-span-4 border-r border-slate-800 bg-slate-950/50 p-4 lg:overflow-y-auto space-y-3">
             <div className="flex items-center justify-between pb-2 border-b border-slate-800">
               <span className="text-xs font-bold text-slate-300">
                 Package Contents ({items.length} Documents)
@@ -1019,95 +1074,82 @@ export const MergedPackageViewerModal: React.FC<MergedPackageViewerModalProps> =
             </div>
           </div>
 
-          {/* RIGHT VIEWPORT: Interactive Full PDF Previewer */}
-          <div className="lg:col-span-8 bg-slate-950 flex flex-col items-center justify-center p-3 relative overflow-hidden">
-            {isCurrentCompiling ? (
-              <div className="w-full max-w-md p-6 sm:p-8 bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl space-y-5 animate-fadeIn">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-3">
-                    <div className="p-2.5 rounded-xl bg-purple-500/10 text-purple-400 border border-purple-500/20 animate-pulse">
+          {/* RIGHT VIEWPORT: merge progress / in-app page-by-page viewer */}
+          <div className="order-1 lg:order-2 lg:col-span-8 bg-slate-950 flex flex-col items-center justify-center p-3 relative overflow-hidden h-[75vh] min-h-[420px] lg:h-auto lg:min-h-0">
+            {isMerging ? (
+              <div className="w-full max-w-md p-5 sm:p-8 bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl space-y-5 animate-fadeIn" role="status" aria-live="polite">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="p-2.5 rounded-xl bg-purple-500/10 text-purple-400 border border-purple-500/20 animate-pulse shrink-0">
                       <Layers className="w-5 h-5" />
                     </div>
-                    <div>
+                    <div className="min-w-0">
                       <h4 className="text-sm font-bold text-white leading-tight">
-                        Merging {activeFolder} Package...
+                        Merging all 3 copies ({stampColor} stamp)
                       </h4>
-                      <p className="text-[11px] text-slate-400 font-mono mt-0.5">
-                        {compileProgress.currentDoc > 0 
-                          ? `Document ${compileProgress.currentDoc} of ${compileProgress.totalDocs || items.length}` 
+                      <p className="text-[11px] text-slate-400 font-mono mt-0.5 truncate">
+                        {compileProgress.currentDoc > 0
+                          ? `${folderTabs[mergeIndex]?.id.replace('_', ' ')}: document ${compileProgress.currentDoc} of ${compileProgress.totalDocs || currentItems.length}`
                           : 'Preparing documents & cover sheets...'}
                       </p>
                     </div>
                   </div>
-                  <div className="text-right">
-                    <span className="text-2xl font-black font-mono text-purple-400">
-                      {Math.min(100, Math.max(0, compileProgress.percent))}%
-                    </span>
-                  </div>
+                  <span className="text-2xl font-black font-mono text-purple-400 shrink-0">{overallPercent}%</span>
                 </div>
 
-                {/* ANIMATED GLOWING PROGRESS BAR */}
                 <div className="space-y-1.5">
-                  <div className="w-full h-3 bg-slate-950 rounded-full overflow-hidden border border-slate-800 p-0.5 relative shadow-inner">
+                  <div className="w-full h-3 bg-slate-950 rounded-full overflow-hidden border border-slate-800 p-0.5 relative shadow-inner" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={overallPercent} aria-label="Merge progress">
                     <div
                       className="h-full rounded-full bg-linear-to-r from-blue-500 via-indigo-500 to-purple-500 transition-all duration-300 ease-out shadow-[0_0_12px_rgba(168,85,247,0.6)]"
-                      style={{ width: `${Math.min(100, Math.max(5, compileProgress.percent))}%` }}
+                      style={{ width: `${overallPercent}%` }}
                     />
                   </div>
                   <div className="flex items-center justify-between text-[10px] font-mono text-slate-500">
                     <span>PDF Merging Engine</span>
-                    <span>Legal 8.5" × 13" High-Speed</span>
+                    <span>Legal 8.5" × 13"</span>
                   </div>
                 </div>
 
-                {/* CURRENT ACTIVE STEP STATUS */}
+                <ul className="space-y-1.5">
+                  {folderTabs.map((t) => {
+                    const r = copyResults[t.id];
+                    return (
+                      <li key={t.id} className="flex items-center justify-between gap-2 text-[11px] font-mono text-slate-300 p-2 rounded-lg bg-slate-950/80 border border-slate-800">
+                        <span className="truncate">{t.id.replace('_', ' ')}</span>
+                        <span className={r.status === 'done' ? 'text-emerald-400' : r.status === 'failed' ? 'text-red-400' : r.status === 'running' ? 'text-purple-300' : 'text-slate-500'}>
+                          {r.status === 'running' ? 'Merging...' : r.status === 'done' ? 'Done' : r.status === 'failed' ? 'Failed' : 'Waiting'}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+
                 <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800 flex items-center gap-2.5 text-xs font-mono text-slate-300">
                   <Loader2 className="w-4 h-4 text-purple-400 animate-spin shrink-0" />
                   <span className="truncate">{compileProgress.status || statusMessage || 'Processing documents...'}</span>
                 </div>
               </div>
             ) : currentPdfDataUrl ? (
-              <div className="w-full h-full flex flex-col rounded-xl overflow-hidden border border-slate-800 bg-slate-900 shadow-2xl">
-                {/* Viewport Top Bar */}
-                <div className="px-4 py-2 bg-slate-900 border-b border-slate-800 flex items-center justify-between text-xs">
-                  <div className="flex items-center gap-2 text-slate-300 font-medium">
+              <div className="w-full h-full flex flex-col rounded-xl overflow-hidden border border-slate-800 bg-slate-900 shadow-2xl min-h-[420px]">
+                <div className="px-3 sm:px-4 py-2 bg-slate-900 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 text-slate-300 font-medium flex-wrap">
                     <Eye className="w-3.5 h-3.5 text-blue-400" />
-                    <span>Live PDF Preview: <strong className="text-white">{activeFolder} COPY</strong></span>
+                    <span>Preview: <strong className="text-white">{activeFolder.replace('_', ' ')}</strong></span>
                     <span className="text-[10px] font-mono px-2 py-0.5 rounded uppercase font-bold text-white bg-slate-800 border border-slate-700 flex items-center gap-1">
-                      <span className={`w-2 h-2 rounded-full ${STAMP_COLORS.find(c => c.id === stampColor)?.bgClass}`} />
-                      Stamp: {stampColor.toUpperCase()}
+                      <span className={`w-2 h-2 rounded-full ${STAMP_COLORS.find(c => c.id === (mergedColor || stampColor))?.bgClass}`} />
+                      Stamp: {(mergedColor || stampColor).toUpperCase()}
                     </span>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <a
-                      href={currentPdfDataUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="text-[10px] font-mono text-blue-400 hover:text-blue-300 bg-blue-500/10 px-2.5 py-1 rounded-lg border border-blue-500/20 flex items-center gap-1.5 transition"
-                      title="Open PDF in new browser tab"
-                    >
-                      <Maximize2 className="w-3 h-3" />
-                      <span>Open in Tab</span>
-                    </a>
-                    <span className="text-[10px] font-mono text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">
-                      ✓ Complete 8.5" × 13" Legal Bundle
-                    </span>
-                  </div>
+                  <span className="text-[10px] font-mono text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">
+                    ✓ Legal 8.5" × 13" bundle
+                  </span>
                 </div>
-
-                {/* Embedded PDF Viewer */}
-                <div className="flex-1 w-full bg-slate-900 relative min-h-125">
-                  <object
-                    data={`${currentPdfDataUrl}#toolbar=1&navpanes=0&scrollbar=1`}
-                    type="application/pdf"
-                    className="w-full h-full min-h-125 border-none bg-slate-900 rounded-b-xl"
-                  >
-                    <iframe
-                      src={`${currentPdfDataUrl}#toolbar=1&navpanes=0&scrollbar=1`}
-                      className="w-full h-full min-h-125 border-none bg-slate-900"
-                      title={`Merged PDF Preview for ${activeFolder}`}
-                    />
-                  </object>
+                <div className="flex-1 min-h-0">
+                  <PdfPagesViewer
+                    source={currentPdfDataUrl}
+                    fileName={`${cleanRef}_${activeFolder}_${envTag}_MERGED_PACKAGE.pdf`}
+                    onDownload={() => handleDownloadCopy(activeFolder)}
+                  />
                 </div>
               </div>
             ) : items.length === 0 ? (
@@ -1117,15 +1159,30 @@ export const MergedPackageViewerModal: React.FC<MergedPackageViewerModalProps> =
                 <p className="text-[11px] text-slate-500">Click "Add Completed Docs" or "From Vault" in the Bid Package screen to populate this folder.</p>
               </div>
             ) : (
-              <div className="text-center space-y-3 p-8 text-slate-500">
-                <FileText className="w-12 h-12 mx-auto text-slate-600" />
-                <p className="text-xs">No preview ready yet. Click compile or select a folder tab.</p>
+              <div className="w-full max-w-md text-center space-y-4 p-6 sm:p-8 bg-slate-900 border border-slate-800 rounded-2xl">
+                <FileStack className="w-10 h-10 mx-auto text-purple-400" />
+                <div className="space-y-1">
+                  <h4 className="text-sm font-bold text-white">Ready to merge 3 copies</h4>
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    Pick the stamp colour above, then press Merge. ORIGINAL, COPY 1 and COPY 2 are built together, all stamped in the colour you chose.
+                  </p>
+                </div>
+                {Object.values(copyResults).some((r) => r.status === 'failed') && (
+                  <ul className="space-y-1 text-left" role="alert">
+                    {folderTabs.filter((t) => copyResults[t.id].status === 'failed').map((t) => (
+                      <li key={t.id} className="text-[11px] font-mono text-red-300 bg-red-500/10 border border-red-500/30 rounded-lg px-2.5 py-1.5">
+                        {t.id.replace('_', ' ')} failed{copyResults[t.id].message ? `: ${copyResults[t.id].message}` : ''}
+                      </li>
+                    ))}
+                  </ul>
+                )}
                 <button
-                  onClick={() => compileFolderPdf(activeFolder)}
-                  disabled={isCompiling[activeFolder]}
-                  className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-blue-600 hover:bg-blue-500 transition shadow disabled:opacity-50 cursor-pointer"
+                  type="button"
+                  onClick={handleMergeAllCopies}
+                  className="w-full px-4 py-2.5 rounded-xl text-xs font-bold text-white bg-linear-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 transition shadow cursor-pointer flex items-center justify-center gap-2"
                 >
-                  Compile {activeFolder} Now
+                  <Layers className="w-4 h-4" />
+                  <span>Merge All 3 Copies ({stampColor} stamp)</span>
                 </button>
               </div>
             )}
@@ -1250,18 +1307,6 @@ export const MergedPackageViewerModal: React.FC<MergedPackageViewerModalProps> =
                   </div>
 
                   <div className="flex items-center gap-3">
-                    <DocumentQrCode
-                      details={{
-                        documentNumber: projectRefNo || 'PhilGEPS-2026-001',
-                        documentName: `${fCopy} Table of Contents — ${activeEnvelope}`,
-                        projectName: projectTitle,
-                        dateTimeSubmitted: activeProject?.dateTimeSubmitted || (activeProject as any)?.submissionDeadline,
-                        companyName: tenant?.companyName,
-                        solicitationNo: activeProject?.solicitationNo || (activeProject as any)?.solicitationNumber || 'SOL-2026-001'
-                      }}
-                      size={60}
-                      className="border-2 border-black p-0.5 bg-white shrink-0"
-                    />
                   </div>
                 </div>
               </div>

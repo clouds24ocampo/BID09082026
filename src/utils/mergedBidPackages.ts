@@ -6,6 +6,7 @@
  */
 
 import { savePdfData, loadPdfData, deletePdfData } from './vaultIndexedDB';
+import type { StampColor } from './pdfStamping';
 
 export type FolderCopyType = 'ORIGINAL' | 'COPY_1' | 'COPY_2';
 
@@ -22,6 +23,24 @@ export interface MergedBidPackageRecord {
   mergedAt: string;
   documentCount: number;
   scope: 'CURRENT_FOLDER' | 'ALL_ENVELOPES';
+  /** Colour of the "Certified True Copy" stamp the package was merged with (older records have none). */
+  stampColor?: StampColor;
+}
+
+export const FOLDER_COPY_ORDER: readonly FolderCopyType[] = ['ORIGINAL', 'COPY_1', 'COPY_2'];
+
+/** Human label for a copy: ORIGINAL, COPY 1, COPY 2. */
+export const folderCopyLabel = (c: FolderCopyType): string => c.replace('_', ' ');
+
+const ENVELOPE_ORDER = ['ENVELOPE_1', 'ENVELOPE_2', 'ALL_ENVELOPES'];
+
+/** Display order of compiled packages: ORIGINAL, then COPY 1, then COPY 2; Envelope 1 before 2 within a copy; newest first. */
+export function sortMergedPackages(list: MergedBidPackageRecord[]): MergedBidPackageRecord[] {
+  const idx = (a: string[] | readonly string[], v: string) => { const i = a.indexOf(v); return i < 0 ? a.length : i; };
+  return [...list].sort((a, b) =>
+    idx(FOLDER_COPY_ORDER, a.folderCopy) - idx(FOLDER_COPY_ORDER, b.folderCopy) ||
+    idx(ENVELOPE_ORDER, a.envelope) - idx(ENVELOPE_ORDER, b.envelope) ||
+    (b.mergedAt || '').localeCompare(a.mergedAt || ''));
 }
 
 function getStorageKey(tenantId: string, projectRefOrId: string): string {

@@ -1,10 +1,12 @@
-import React, { useState, useEffect, useCallback } from 'react';
+﻿import React, { useState, useEffect, useCallback } from 'react';
 import { Tenant } from '../../../types';
 import { PDFDocument } from 'pdf-lib';
 import html2canvas from 'html2canvas';
 import { getOpportunityProjects, OpportunityProjectOption } from '../../../utils/opportunityProjects';
 import VaultErrorBoundary from '../../common/VaultErrorBoundary';
 import { computeRetention, computeTaxes } from '../../../utils/finalPaymentCalc';
+import { readFormState } from '../../../utils/paymentFormData';
+import { ContractAmountField, useContractAmount } from './paymentFormShell';
 import {
   X,
   Download,
@@ -67,6 +69,7 @@ export const SwaModalContent: React.FC<SwaModalProps> = ({
   procuringEntityContactPerson = '',
   headOfProcuringEntity: propHeadOfProcuringEntity = '',
   headOfProcuringEntityPosition: propHeadOfProcuringEntityPosition = '',
+  contractAmount: propContractAmount = 0,
   onSaveAndComplete,
   onClose
 }) => {
@@ -131,10 +134,15 @@ export const SwaModalContent: React.FC<SwaModalProps> = ({
     };
   });
 
-  const totalContractAmount = computedItems.reduce((acc, it) => acc + it.totalAmount, 0); // Total TCV
+  const itemsTotal = computedItems.reduce((acc, it) => acc + it.totalAmount, 0); // sum of the item schedule (weights are based on this)
+  // Printed contract amount: Financial Bid Form total (centavo-exact) with a flagged manual override; falls back to the item schedule total.
+  const savedSwa = React.useMemo(() => readFormState<any>('swa', tenantKey, activeProjectRefNo), []); // eslint-disable-line react-hooks/exhaustive-deps
+  const amt = useContractAmount(tenantKey, activeProjectRefNo, propContractAmount, { override: savedSwa?.amountOverride });
+  const totalContractAmount = amt.resolved.source === 'abc' || amt.resolved.source === 'none' ? (amt.overridden ? amt.amount : itemsTotal) : amt.amount;
+  const itemsDiff = Math.round((itemsTotal - totalContractAmount) * 100) / 100;
 
   const enrichedItems = computedItems.map((it) => {
-    const weightPercent = totalContractAmount > 0 ? (it.totalAmount / totalContractAmount) * 100 : 0; // E = (D/TCV)*100
+    const weightPercent = itemsTotal > 0 ? (it.totalAmount / itemsTotal) * 100 : 0; // E = (D/TCV)*100
     const toDateQty = it.prevQty + it.thisQty; // H = F + G
 
     // Accomplishment relative to item (L, M, N)
@@ -363,6 +371,9 @@ export const SwaModalContent: React.FC<SwaModalProps> = ({
       targetCompletionDate,
       projectDurationDays,
       items: newItems || items,
+      contractAmount: totalContractAmount,
+      amountOverride: amt.override,
+      contractAmountSource: amt.resolved.source,
       recoupmentRate,
       retentionRate,
       vatRate,
@@ -508,9 +519,9 @@ export const SwaModalContent: React.FC<SwaModalProps> = ({
   return (
     <div className="flex flex-col h-full bg-slate-950 text-slate-100 font-sans">
       {/* Header Bar */}
-      <div className="flex items-center justify-between px-6 py-3 bg-slate-900 border-b border-slate-800 shrink-0">
-        <div className="flex items-center gap-3">
-          <div className="p-2 bg-emerald-600/20 text-emerald-400 rounded-lg border border-emerald-500/30">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-6 py-3 bg-slate-900 border-b border-slate-800 shrink-0">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="p-2 bg-emerald-600/20 text-emerald-400 rounded-lg border border-emerald-500/30 shrink-0">
             <FileSpreadsheet className="w-5 h-5" />
           </div>
           <div>
@@ -521,7 +532,7 @@ export const SwaModalContent: React.FC<SwaModalProps> = ({
               </span>
             </h2>
             <p className="text-[11px] text-slate-400 font-mono">
-              Annex F / SALINTUBIG / DPWH Progress Billing Matrix • Columns (A to Q) & Deductions Summary
+              Statement of Work Accomplished / Progress Billing Matrix • Columns (A to Q) & Deductions Summary
             </p>
           </div>
         </div>
@@ -613,6 +624,16 @@ export const SwaModalContent: React.FC<SwaModalProps> = ({
                 2-Page Package
               </button>
             </div>
+          </div>
+
+          {/* Contract amount: from the Financial Bid Form */}
+          <div className="bg-slate-900 border border-slate-800 p-3.5 rounded-xl space-y-2">
+            <ContractAmountField amt={amt} label="Total Contract Amount (₱)" />
+            {Math.abs(itemsDiff) >= 0.005 && (
+              <p className="text-[10px] text-amber-300" data-testid="swa-items-diff">
+                The item schedule below totals ₱ {itemsTotal.toLocaleString('en-PH', { minimumFractionDigits: 2 })}, which differs from the contract amount by ₱ {Math.abs(itemsDiff).toLocaleString('en-PH', { minimumFractionDigits: 2 })}. Reconcile the item list (BOQ / Detailed Estimates) before submission.
+              </p>
+            )}
           </div>
 
           {/* Project Header Info */}
@@ -957,7 +978,7 @@ export const SwaModalContent: React.FC<SwaModalProps> = ({
                     <p><strong>{monthlyReportNo}</strong></p>
                     <p><strong>Date Covered</strong> : {dateCovered}</p>
                     <p><strong>Date Submitted</strong> : {dateSubmitted}</p>
-                    <p><strong>Total Contract Amount</strong> : <span className="font-mono font-bold text-blue-900">₱ {totalContractAmount.toLocaleString('en-PH', { minimumFractionDigits: 2 })}</span></p>
+                    <p><strong>Total Contract Amount</strong> : <span className="font-mono font-bold text-blue-900">₱ {totalContractAmount.toLocaleString('en-PH', { minimumFractionDigits: 2 })}{amt.overridden ? '*' : ''}</span></p>{amt.overridden && <p className="text-[8px] text-slate-500 italic">* Manually overridden; Financial Bid Form amount: ₱ {amt.original.toLocaleString('en-PH', { minimumFractionDigits: 2 })}</p>}
                   </div>
                 </div>
 
@@ -1057,7 +1078,7 @@ export const SwaModalContent: React.FC<SwaModalProps> = ({
                         TOTAL
                       </td>
                       <td className="border border-slate-900 p-1 font-mono text-right font-black">
-                        ₱ {totalContractAmount.toLocaleString('en-PH', { minimumFractionDigits: 2 })}
+                        ₱ {itemsTotal.toLocaleString('en-PH', { minimumFractionDigits: 2 })}
                       </td>
                       <td className="border border-slate-900 p-1 font-mono font-black">
                         {totalWeightPercent.toFixed(2)}%
@@ -1134,7 +1155,7 @@ export const SwaModalContent: React.FC<SwaModalProps> = ({
               style={{ boxSizing: 'border-box' }}
             >
               <div>
-                {/* SALINTUBIG / Gov Program Letterhead */}
+                {/* Gov Program Letterhead */}
                 <div className="text-center pb-2 mb-3 border-b-2 border-slate-900">
                   <p className="text-[10px] uppercase font-bold text-slate-600">Republic of the Philippines</p>
                   {provinceName && <p className="text-xs font-bold uppercase text-slate-900">PROVINCE OF {provinceName.replace(/province of/i, '').trim()}</p>}

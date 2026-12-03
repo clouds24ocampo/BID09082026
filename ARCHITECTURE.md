@@ -80,7 +80,6 @@ graph TD
 
 ### Layer 3: Domain & Procurement Compliance (`src/utils/`)
 * **`autoFitEngine.ts`**: Dynamic calculation engine that computes table heights, font scales, and pagination boundaries so government forms fit cleanly onto Philippine Legal paper without awkward trailing breaks.
-* **`projectClassification.ts`**: Infers contract eligibility, Single Largest Completed Contract (SLCC), and Net Financial Contracting Capacity (NFCC).
 * **`qrCodeGenerator.ts`**: Emits verification QR codes containing document SHA hashes, timestamps, and authorized bidder metadata.
 
 ---

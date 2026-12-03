@@ -4,16 +4,23 @@ import { autoFitPageChunks, calculateRowHeight } from '../../../utils/autoFitEng
 import { legalPagesToPdfDataUrl } from '../../../utils/legalPagesPdf';
 import { formStorageKey, readFormState } from '../../../utils/paymentFormData';
 import { round2 } from '../../../utils/finalPaymentCalc';
-import { Field, FormModalFrame, FormShell, INPUT_CLS, LegalPage, Panel, PaymentFormProps, peso, useLegalPdfActions } from './paymentFormShell';
+import { detailedEstimatesToRows, readDetailedEstimates } from '../../../utils/paymentAmounts';
+import { ContractAmountField, Field, OverrideNote, useContractAmount, FormModalFrame, FormShell, INPUT_CLS, LegalPage, Panel, PaymentFormProps, peso, useLegalPdfActions } from './paymentFormShell';
 
 const LMEC_ROOT_ID = 'lmec-print-root';
 const CATEGORIES = ['Labor', 'Materials', 'Equipment'] as const;
 type Category = (typeof CATEGORIES)[number];
 
-interface PaymentRow { id: string; category: Category; payee: string; description: string; amount: number; datePaid: string; proof: string }
-interface LmecState { rows: PaymentRow[]; signatory: string; position: string }
+interface PaymentRow { id: string; category: Category; payee: string; description: string; amount: number; datePaid: string; proof: string; estimate?: number }
+interface LmecState { rows: PaymentRow[]; signatory: string; position: string; amountOverride?: number | null; fromEstimates?: boolean }
 
 const newRow = (category: Category = 'Labor'): PaymentRow => ({ id: `p-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, category, payee: '', description: '', amount: 0, datePaid: '', proof: '' });
+
+let rowSeq = 0;
+const estimateRows = (tenantId: string, ref: string): PaymentRow[] =>
+  detailedEstimatesToRows(readDetailedEstimates(tenantId, ref)).map((r) => ({
+    id: `de-${Date.now()}-${rowSeq++}`, category: r.category, payee: '', description: r.description, amount: r.amount, datePaid: '', proof: '', estimate: r.amount,
+  }));
 
 export const LmecModalContent: React.FC<PaymentFormProps> = ({
   tenant, activeProjectRefNo = '', activeProjectTitle = '', activeProcuringEntity = '', contractAmount = 0, onSaveAndComplete, onClose,
@@ -22,23 +29,37 @@ export const LmecModalContent: React.FC<PaymentFormProps> = ({
   const [state, setState] = useState<LmecState>(() => {
     const saved = readFormState<Partial<LmecState>>('lmec', tenantId, activeProjectRefNo);
     return {
-      rows: Array.isArray(saved?.rows) ? (saved!.rows as PaymentRow[]).filter((r) => r && typeof r === 'object') : [],
+      // First open: seed the rows from the project's Detailed Estimates so nothing is retyped.
+      rows: Array.isArray(saved?.rows) ? (saved!.rows as PaymentRow[]).filter((r) => r && typeof r === 'object') : estimateRows(tenantId, activeProjectRefNo),
+      fromEstimates: saved ? saved.fromEstimates : true,
+      amountOverride: saved?.amountOverride ?? null,
       signatory: saved?.signatory ?? tenant?.authorizedSignatory?.name ?? '',
       position: saved?.position ?? tenant?.authorizedSignatory?.title ?? 'Authorized Representative',
     };
   });
 
+  const savedLmec = React.useMemo(() => readFormState<any>('lmec', tenantId, activeProjectRefNo), []); // eslint-disable-line react-hooks/exhaustive-deps
+  const amt = useContractAmount(tenantId, activeProjectRefNo, contractAmount, { override: savedLmec?.amountOverride });
+  const hasEstimates = React.useMemo(() => !!readDetailedEstimates(tenantId, activeProjectRefNo), [tenantId, activeProjectRefNo]);
+
+  // Add the Detailed Estimates lines that are not on the certificate yet (never overwrites typed rows).
+  const importEstimates = () => setState((s) => {
+    const have = new Set(s.rows.map((r) => `${r.category}|${r.description}`));
+    return { ...s, rows: [...s.rows, ...estimateRows(tenantId, activeProjectRefNo).filter((r) => !have.has(`${r.category}|${r.description}`))] };
+  });
+
   const persist = () => {
-    try { localStorage.setItem(formStorageKey('lmec', tenantId, activeProjectRefNo), JSON.stringify(state)); } catch (e) { console.error('[LMEC] Save state error:', e); }
+    try { localStorage.setItem(formStorageKey('lmec', tenantId, activeProjectRefNo), JSON.stringify({ ...state, amountOverride: amt.override, contractAmount: amt.amount, contractAmountSource: amt.resolved.source })); } catch (e) { console.error('[LMEC] Save state error:', e); }
   };
-  useEffect(persist, [state]);
+  useEffect(persist, [state, amt.override, amt.amount]);
 
   const setRow = (id: string, patch: Partial<PaymentRow>) => setState((s) => ({ ...s, rows: s.rows.map((r) => (r.id === id ? { ...r, ...patch } : r)) }));
 
   const totals = useMemo(() => {
     const by: Record<Category, number> = { Labor: 0, Materials: 0, Equipment: 0 };
-    state.rows.forEach((r) => { by[r.category] = round2(by[r.category] + (Number(r.amount) || 0)); });
-    return { by, all: round2(by.Labor + by.Materials + by.Equipment) };
+    const est: Record<Category, number> = { Labor: 0, Materials: 0, Equipment: 0 };
+    state.rows.forEach((r) => { by[r.category] = round2(by[r.category] + (Number(r.amount) || 0)); est[r.category] = round2(est[r.category] + (Number(r.estimate) || 0)); });
+    return { by, est, all: round2(by.Labor + by.Materials + by.Equipment), estAll: round2(est.Labor + est.Materials + est.Equipment) };
   }, [state.rows]);
 
   // Last page carries totals, certification and signature, so reserve that height there.
@@ -54,8 +75,17 @@ export const LmecModalContent: React.FC<PaymentFormProps> = ({
 
   const controls = (
     <>
+      <Panel title="Contract">
+        <ContractAmountField amt={amt} />
+      </Panel>
       <Panel title="Payments to labor, materials and equipment">
         <div className="space-y-3">
+          <div className="flex items-center justify-between gap-2 text-[10px]">
+            <span className={hasEstimates ? 'text-emerald-300' : 'text-amber-300'} data-testid="lmec-estimates-badge">
+              {hasEstimates ? 'Rows come from the Detailed Estimates; edit to the actual payments.' : 'No Detailed Estimates saved for this project yet.'}
+            </span>
+            {hasEstimates && <button type="button" onClick={importEstimates} className="text-blue-400 hover:text-blue-300 cursor-pointer whitespace-nowrap">Add missing lines</button>}
+          </div>
           {state.rows.map((r) => (
             <div key={r.id} className="p-2.5 rounded-lg border border-slate-800 bg-slate-950/60 space-y-1.5">
               <div className="grid grid-cols-[110px_1fr_28px] gap-1.5">
@@ -69,7 +99,7 @@ export const LmecModalContent: React.FC<PaymentFormProps> = ({
               </div>
               <input className={INPUT_CLS + ' mt-0'} placeholder="Description (e.g. Mason, Cement, Backhoe rental)" value={r.description} onChange={(e) => setRow(r.id, { description: e.target.value })} />
               <div className="grid grid-cols-3 gap-1.5">
-                <input className={INPUT_CLS + ' mt-0 font-mono'} type="number" min={0} placeholder="Amount" value={r.amount || ''} onChange={(e) => setRow(r.id, { amount: Number(e.target.value) })} />
+                <input className={INPUT_CLS + ' mt-0 font-mono'} type="number" min={0} placeholder="Amount" title={r.estimate ? `Detailed Estimates: ${peso(r.estimate)}` : undefined} value={r.amount || ''} onChange={(e) => setRow(r.id, { amount: Number(e.target.value) })} />
                 <input className={INPUT_CLS + ' mt-0'} type="date" value={r.datePaid} onChange={(e) => setRow(r.id, { datePaid: e.target.value })} />
                 <input className={INPUT_CLS + ' mt-0'} placeholder="Proof (Payroll, OR…)" value={r.proof} onChange={(e) => setRow(r.id, { proof: e.target.value })} />
               </div>
@@ -117,9 +147,10 @@ export const LmecModalContent: React.FC<PaymentFormProps> = ({
                       <tr><td className="py-0.5 w-32 text-slate-500">Project</td><td className="font-semibold">{activeProjectTitle}</td></tr>
                       <tr><td className="py-0.5 text-slate-500">Contract / Ref No.</td><td className="font-mono">{activeProjectRefNo}</td></tr>
                       <tr><td className="py-0.5 text-slate-500">Contractor</td><td>{tenant?.companyName}</td></tr>
-                      <tr><td className="py-0.5 text-slate-500">Contract price</td><td className="font-mono">{contractAmount ? peso(contractAmount) : '—'}</td></tr>
+                      <tr><td className="py-0.5 text-slate-500">Contract price</td><td className="font-mono">{amt.amount ? peso(amt.amount) : '—'}{amt.overridden ? '*' : ''}</td></tr>
                     </tbody>
                   </table>
+                  <OverrideNote amt={amt} />
                 </div>
               )}
               <table className="w-full text-[11px] border border-slate-300">
@@ -152,12 +183,23 @@ export const LmecModalContent: React.FC<PaymentFormProps> = ({
 
               {last && (
                 <div className="mt-5">
-                  <table className="w-72 ml-auto text-[11.5px]">
+                  <table className="w-96 ml-auto text-[11.5px]">
                     <tbody>
+                      {totals.estAll > 0 && (
+                        <tr className="text-[10px] text-slate-500"><td className="py-0.5" /><td className="py-0.5 text-right">Per Detailed Estimates</td><td className="py-0.5 text-right">Paid</td></tr>
+                      )}
                       {CATEGORIES.map((c) => (
-                        <tr key={c}><td className="py-0.5">Total {c.toLowerCase()}</td><td className="py-0.5 text-right font-mono">{peso(totals.by[c])}</td></tr>
+                        <tr key={c}>
+                          <td className="py-0.5">Total {c.toLowerCase()}</td>
+                          {totals.estAll > 0 && <td className="py-0.5 text-right font-mono text-slate-500">{peso(totals.est[c])}</td>}
+                          <td className="py-0.5 text-right font-mono">{peso(totals.by[c])}</td>
+                        </tr>
                       ))}
-                      <tr className="font-bold border-t border-slate-900"><td className="py-1">TOTAL PAID</td><td className="py-1 text-right font-mono">{peso(totals.all)}</td></tr>
+                      <tr className="font-bold border-t border-slate-900">
+                        <td className="py-1">TOTAL PAID</td>
+                        {totals.estAll > 0 && <td className="py-1 text-right font-mono text-slate-500">{peso(totals.estAll)}</td>}
+                        <td className="py-1 text-right font-mono">{peso(totals.all)}</td>
+                      </tr>
                     </tbody>
                   </table>
                   <p className="mt-5 text-justify">

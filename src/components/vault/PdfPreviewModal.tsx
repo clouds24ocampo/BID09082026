@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { DocumentVaultItem, Tenant } from '../../types';
 import { X, FileText, Printer, Download, ZoomIn, ZoomOut, ExternalLink, Loader2 } from 'lucide-react';
+import { PdfPagesViewer } from './PdfPagesViewer';
 import { generateAndDownloadThreeLayerPdf } from '../../utils/pdfExportEngine';
 import { resolveDocumentPdfAttachment } from '../../utils/systemDocumentPdfGenerator';
 
@@ -78,22 +79,28 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({ item, tenant: 
     }
   }, [effectiveDataUrl]);
 
-  // When viewing PDF in browser, a blob: URL is universally supported by Chromium/Edge/Chrome/Firefox
-  const viewPdfSrc = useMemo(() => {
-    if (pdfBlobUrl) {
-      return `${pdfBlobUrl}#toolbar=1&navpanes=0&scrollbar=1`;
-    }
-    if (effectiveDataUrl && !effectiveDataUrl.startsWith('data:image/')) {
-      return effectiveDataUrl;
-    }
-    return '';
+  // Revoke generated blob URLs on change/unmount to prevent memory leaks
+  useEffect(() => {
+    if (!pdfBlobUrl || effectiveDataUrl?.startsWith('blob:')) return;
+    return () => {
+      URL.revokeObjectURL(pdfBlobUrl);
+    };
   }, [pdfBlobUrl, effectiveDataUrl]);
+
+  // Allow Escape key to close the preview modal
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
 
   const isImage = effectiveDataUrl?.startsWith('data:image/');
 
   const handlePrint = () => {
     if (pdfBlobUrl) {
-      const w = window.open(pdfBlobUrl, '_blank');
+      const w = window.open(pdfBlobUrl, '_blank', 'noopener,noreferrer');
       if (w) {
         w.print();
         return;
@@ -231,30 +238,11 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({ item, tenant: 
                   </div>
                 ) : (
                   <div className="w-full min-h-[760px] h-[82vh] rounded-2xl overflow-hidden border-2 border-slate-800 bg-slate-900 shadow-2xl mx-auto p-1 relative flex flex-col">
-                    <object
-                      data={viewPdfSrc}
-                      type="application/pdf"
-                      className="w-full h-full min-h-[760px] border-none rounded-xl bg-white"
-                    >
-                      <iframe
-                        src={viewPdfSrc}
-                        title={item.documentName}
-                        className="w-full h-full min-h-[760px] border-none rounded-xl bg-white"
-                      >
-                        <div className="p-8 text-center text-slate-300 space-y-4">
-                          <p className="text-sm font-bold text-white">Document PDF Ready</p>
-                          <a
-                            href={pdfBlobUrl || effectiveDataUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-2 px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold transition"
-                          >
-                            <ExternalLink className="w-4 h-4" />
-                            <span>Open PDF in New Window</span>
-                          </a>
-                        </div>
-                      </iframe>
-                    </object>
+                    <PdfPagesViewer
+                      source={effectiveDataUrl}
+                      fileName={item.fileName || `${item.documentName.toLowerCase().replace(/s+/g, '_')}.pdf`}
+                      className="rounded-xl"
+                    />
                   </div>
                 )
               ) : isAutoGenerating ? (

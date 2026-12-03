@@ -263,9 +263,9 @@ export const CmsModalContent: React.FC<CmsModalProps> = ({
   return (
     <div className="flex flex-col h-full bg-slate-950 text-slate-100 font-sans">
       {/* Top Header */}
-      <div className="flex items-center justify-between px-6 py-3.5 bg-slate-900 border-b border-slate-800 shrink-0">
-        <div className="flex items-center gap-2.5">
-          <div className="p-2 bg-amber-600/20 text-amber-400 rounded-lg border border-amber-500/30">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-6 py-3.5 bg-slate-900 border-b border-slate-800 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="p-2 bg-amber-600/20 text-amber-400 rounded-lg border border-amber-500/30 shrink-0">
             <HardHat className="w-5 h-5" />
           </div>
           <div>
@@ -413,7 +413,7 @@ export const CmsModalContent: React.FC<CmsModalProps> = ({
               <div className="text-center border-b-2 border-slate-900 pb-4 mb-4">
                 <h1 className="text-base font-black tracking-wide uppercase text-slate-900">{companyName || 'CONTRACTOR / FIRM NAME'}</h1>
                 <p className="text-[11px] text-slate-700 font-bold uppercase tracking-wider">CONSTRUCTION METHOD STATEMENT (CMS)</p>
-                <p className="text-[10px] text-slate-500 font-mono mt-0.5">Date: {documentDate} • RA 9184 / RA 12009 Standard</p>
+                <p className="text-[10px] text-slate-500 font-mono mt-0.5">Date: {documentDate} • Prepared for RA 12009 and its IRR (RA 9184 for contracts procured under it)</p>
               </div>
 
               {/* Project Bar */}
