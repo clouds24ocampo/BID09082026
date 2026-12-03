@@ -286,7 +286,12 @@ export const PaymentDocumentsView: React.FC = () => {
       />
 
       {preview && (
-        <div className="fixed inset-0 z-200 bg-black/90 flex flex-col p-4 backdrop-blur-md">
+        <div
+          className="fixed inset-0 z-200 bg-black/90 flex flex-col p-4 backdrop-blur-md"
+          onClick={(e) => { if (e.target === e.currentTarget) setPreview(null); }}
+          onKeyDown={(e) => { if (e.key === 'Escape') setPreview(null); }}
+          tabIndex={-1}
+        >
           <div className="bg-slate-900 border border-slate-700 rounded-2xl flex-1 flex flex-col overflow-hidden shadow-2xl max-w-6xl mx-auto w-full">
             <div className="p-4 bg-slate-950 border-b border-slate-800 flex items-center justify-between shrink-0">
               <div>

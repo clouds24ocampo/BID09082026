@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   X, Plus, Pencil, Trash2, RotateCcw, Check, Search, Tag, AlertCircle, Eye, EyeOff, Layers, FolderTree
 } from 'lucide-react';
@@ -35,6 +35,15 @@ export const ManageCategoriesModal: React.FC<ManageCategoriesModalProps> = ({
 }) => {
   const { currentUser } = useAuth();
   const actorName = currentUser?.fullName || currentUser?.email || 'Authorized User';
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isOpen, onClose]);
 
   // Local state for categories
   const [customCategories, setCustomCategories] = useState<CustomCategory[]>(() => getCustomCategories(tenantId));

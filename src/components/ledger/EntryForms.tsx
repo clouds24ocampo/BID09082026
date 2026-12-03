@@ -509,7 +509,10 @@ const Shell: React.FC<{
   useEffect(() => { if (errors.length) errBox.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }, [errors]);
   const tone = accent === 'emerald' ? 'text-emerald-300' : accent === 'blue' ? 'text-blue-300' : accent === 'amber' ? 'text-amber-300' : 'text-rose-300';
   return (
-    <div className="fixed inset-0 z-200 bg-black/80 backdrop-blur-sm flex items-stretch sm:items-center justify-center sm:p-4 overflow-y-auto">
+    <div
+      className="fixed inset-0 z-200 bg-black/80 backdrop-blur-sm flex items-stretch sm:items-center justify-center sm:p-4 overflow-y-auto"
+      onClick={(e) => { if (e.target === e.currentTarget) tryClose(); }}
+    >
       <div ref={dialog} role="dialog" aria-modal="true" aria-labelledby={titleId}
         className="bg-slate-900 border border-slate-700 sm:rounded-2xl shadow-2xl w-full max-w-3xl flex flex-col max-h-dvh sm:max-h-[94vh]">
         <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between shrink-0">

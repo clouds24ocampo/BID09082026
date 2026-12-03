@@ -123,10 +123,14 @@ const MainApp: React.FC = () => {
     return () => window.removeEventListener("popstate", onPopState);
   }, [isApp]);
 
-  // Gently warm up the core tab chunks during browser idle time so switching tabs is instantaneous.
+  // Gently warm up all module chunks during browser idle time so every tab switch is instantaneous.
   React.useEffect(() => {
     if (!isApp || typeof window === "undefined") return;
-    const priorityTabs = ["pow", "project-profile", "vault", "ledger", "transport", "audit-trail", "bids", "payments", "inventory"];
+    const priorityTabs = [
+      "ai-commander", "pow", "crm", "vault", "project-profile", "ledger",
+      "transport", "audit-trail", "bids", "payments", "inventory",
+      "covers", "forms", "profile", "settings",
+    ];
     let cancelled = false;
     let idx = 0;
     const ric = (window as any).requestIdleCallback as ((cb: () => void, opts?: { timeout: number }) => number) | undefined;
@@ -134,12 +138,14 @@ const MainApp: React.FC = () => {
     let handle: number | ReturnType<typeof setTimeout>;
     const pump = () => {
       if (cancelled || idx >= priorityTabs.length) return;
+      // Warm 2 small chunks per idle slice so all modules finish preloading smoothly within ~1.5s.
       prefetchTab(priorityTabs[idx++]);
+      if (idx < priorityTabs.length) prefetchTab(priorityTabs[idx++]);
       if (idx < priorityTabs.length) {
-        handle = ric ? ric(pump, { timeout: 2000 }) : setTimeout(pump, 150);
+        handle = ric ? ric(pump, { timeout: 600 }) : setTimeout(pump, 100);
       }
     };
-    handle = ric ? ric(pump, { timeout: 1500 }) : setTimeout(pump, 300);
+    handle = ric ? ric(pump, { timeout: 300 }) : setTimeout(pump, 150);
     return () => {
       cancelled = true;
       if (ric && cic && typeof handle === "number") cic(handle);
