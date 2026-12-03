@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Download, Loader2, ZoomIn, ZoomOut, ChevronUp, ChevronDown, AlertTriangle } from 'lucide-react';
+import { isSafeLocalFetchUrl } from '../../utils/safeUrl';
 
 /**
  * In-app PDF viewer: renders the pages onto canvases with pdf.js (scroll, zoom, page count, download button).
@@ -27,6 +28,9 @@ async function loadBytes(source: string): Promise<Uint8Array> {
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     return bytes;
+  }
+  if (!isSafeLocalFetchUrl(source)) {
+    throw new Error('Blocked unsafe external PDF source');
   }
   const res = await fetch(source);
   return new Uint8Array(await res.arrayBuffer());

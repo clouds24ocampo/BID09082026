@@ -10,11 +10,37 @@ export interface SyncConfig {
 const CONFIG_KEY = 'bidocs_sync_config';
 const BUCKET = 'vault';
 
+/** Detects Supabase secret / service_role keys that must NEVER be placed in browser code or storage. */
+export function isForbiddenSecretKey(key: string): boolean {
+  const trimmed = key.trim();
+  if (/^sb_secret_/i.test(trimmed)) return true;
+  const parts = trimmed.split('.');
+  if (parts.length === 3) {
+    try {
+      const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+      const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+      const payload = JSON.parse(atob(padded)) as { role?: string };
+      if (payload?.role && /^(service_role|supabase_admin|postgres|authenticator)$/i.test(payload.role)) {
+        return true;
+      }
+    } catch {
+      /* non-JWT opaque publishable key */
+    }
+  }
+  return false;
+}
+
+const SAFE_TENANT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const BLOCKED_BLOB_MIME_RE = /^(?:text\/html|application\/xhtml\+xml|image\/svg\+xml|(?:text|application)\/javascript)/i;
+
 /** Build-time config (VITE_SUPABASE_*) wins; otherwise the URL/key saved from Settings (re-validated on every read). */
 export function getSyncConfig(): SyncConfig | null {
   const url = import.meta.env.VITE_SUPABASE_URL as string | undefined;
   const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined;
-  if (url && anonKey) return { url, anonKey };
+  if (url && anonKey) {
+    const built = { url, anonKey };
+    return validateConfig(built) === null ? built : null;
+  }
   try {
     const raw = localStorage.getItem(CONFIG_KEY);
     if (!raw) return null;
@@ -47,7 +73,11 @@ export function validateConfig(cfg: SyncConfig): string | null {
   } catch {
     return 'Enter a valid project URL, for example https://abcd1234.supabase.co';
   }
-  if (cfg.anonKey.trim().length < 20) return 'Enter the project anon (public) key.';
+  const key = cfg.anonKey.trim();
+  if (key.length < 20) return 'Enter the project anon (public) key.';
+  if (isForbiddenSecretKey(key)) {
+    return 'Refused: secret / service_role keys must never be used in the browser. Use the public anon key only.';
+  }
   return null;
 }
 
@@ -126,6 +156,9 @@ export class SupabaseRemote implements Remote {
   }
 
   private async path(tenantId: string, id: string) {
+    if (!SAFE_TENANT_ID_RE.test(tenantId)) {
+      throw new Error('invalid tenant identifier');
+    }
     return `${await this.userId()}/${tenantId}/${encodeId(id)}`;
   }
 
@@ -179,6 +212,9 @@ export class SupabaseRemote implements Remote {
 
   async uploadBlob(tenantId: string, id: string, dataUrl: string): Promise<void> {
     const { bytes, mime } = dataUrlToBytes(dataUrl);
+    if (BLOCKED_BLOB_MIME_RE.test(mime)) {
+      throw new Error('Blocked unsafe file type');
+    }
     const { error } = await this.client.storage
       .from(BUCKET)
       .upload(await this.path(tenantId, id), bytes, { upsert: true, contentType: mime });
@@ -188,6 +224,7 @@ export class SupabaseRemote implements Remote {
   async downloadBlob(tenantId: string, id: string): Promise<string | null> {
     const { data, error } = await this.client.storage.from(BUCKET).download(await this.path(tenantId, id));
     if (error || !data) return null;
+    if (data.type && BLOCKED_BLOB_MIME_RE.test(data.type)) return null;
     return blobToDataUrl(data);
   }
 

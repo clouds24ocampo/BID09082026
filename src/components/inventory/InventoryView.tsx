@@ -1785,7 +1785,7 @@ const InventoryItemModal: React.FC<InventoryItemModalProps> = ({
                 <span>{compressingPhoto ? 'Compressing...' : itemPhoto ? 'Replace Picture' : 'Upload Actual Picture'}</span>
                 <input
                   type="file"
-                  accept="image/*"
+                  accept="image/png,image/jpeg,image/webp"
                   className="sr-only"
                   onChange={handlePhotoUpload}
                   disabled={compressingPhoto}
@@ -2043,7 +2043,7 @@ const DeliveryPhotoModal: React.FC<DeliveryPhotoModalProps> = ({
                 <span>{compressing ? 'Compressing photo...' : photoDataUrl ? 'Replace Photo' : 'Upload Delivery Photo'}</span>
                 <input
                   type="file"
-                  accept="image/*"
+                  accept="image/png,image/jpeg,image/webp"
                   className="sr-only"
                   onChange={handlePhotoUpload}
                   disabled={compressing}

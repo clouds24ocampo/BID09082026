@@ -23,6 +23,7 @@ import { saveProjectMergedPackage, getProjectMergedPackages, loadMergedPackagePd
 import { PdfPagesViewer } from './PdfPagesViewer';
 import ApprovalGateModal from '../common/ApprovalGateModal';
 import { PDFDocument } from 'pdf-lib';
+import { isSafeLocalFetchUrl } from '../../utils/safeUrl';
 import { pageRangeFor } from '../../utils/packagePageRanges';
 import { auditEvent } from '../../utils/auditStore';
 import { 
@@ -490,6 +491,7 @@ export const MergedPackageViewerModal: React.FC<MergedPackageViewerModalProps> =
         for (let b = 0; b < bin.length; b++) u8[b] = bin.charCodeAt(b);
         bytes = u8;
       } else {
+        if (!isSafeLocalFetchUrl(attachment)) return 0;
         bytes = await (await fetch(attachment)).arrayBuffer();
       }
       return (await PDFDocument.load(bytes, { ignoreEncryption: true })).getPageCount();

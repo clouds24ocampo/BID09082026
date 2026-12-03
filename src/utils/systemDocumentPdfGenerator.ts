@@ -9,6 +9,7 @@ import { corporateSlotOfRequest, findVaultDocForSlot, isMayorsPermitRequest } fr
 import { createFillDoc, applyPageFill } from './pdfPageFill';
 import { loadSectionVi, loadDetailedEstimates, estimateLumpSums, materialCents, laborCentsOf, logisticsCentsOf, equipmentCentsOf, otherCentsOf, peso, scheduleItemCents, formatPeso } from './projectFinancials';
 import { getOpportunityProjects } from './opportunityProjects';
+import { isSafeLocalFetchUrl } from './safeUrl';
 
 // Standard Dimensions in Points (72 dpi)
 // Landscape Legal: 13" x 8.5" = 936pt x 612pt
@@ -621,6 +622,9 @@ const appendPdfStreams = async (mainDoc: PDFDocument, pdfSources: (string | unde
         }
         arrayBuffer = bytes.buffer;
       } else {
+        if (!isSafeLocalFetchUrl(src)) {
+          throw new Error('Blocked unsafe external PDF stream URL');
+        }
         const res = await fetch(src);
         arrayBuffer = await res.arrayBuffer();
       }

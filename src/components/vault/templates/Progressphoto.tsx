@@ -418,7 +418,7 @@ export const ProgressphotoModalContent: React.FC<ProgressphotoModalProps> = ({
               <input
                 type="file"
                 ref={fileInputRef}
-                accept="image/*"
+                accept="image/png,image/jpeg,image/webp"
                 multiple
                 onChange={handleFileUpload}
                 className="hidden"

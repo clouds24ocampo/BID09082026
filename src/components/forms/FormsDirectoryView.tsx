@@ -18,6 +18,7 @@ import {
   loadPdfData as loadPdfDataFromDB,
   deletePdfData,
 } from "../../utils/vaultIndexedDB";
+import { isSafeRasterImageDataUrl } from "../../utils/safeUrl";
 import {
   ShieldCheck,
   Search,
@@ -258,7 +259,8 @@ export const FormsDirectoryView: React.FC = () => {
   };
 
   const handlePrintDocument = (form: CompletedNotarizedForm) => {
-    if (form.fileDataUrl?.startsWith("data:image/")) {
+    if (isSafeRasterImageDataUrl(form.fileDataUrl)) {
+      const safeDataUrl = form.fileDataUrl!;
       const printWin = window.open("", "_blank");
       if (printWin) {
         printWin.opener = null;
@@ -276,7 +278,7 @@ export const FormsDirectoryView: React.FC = () => {
           printWin.print();
           setTimeout(() => printWin.close(), 800);
         };
-        img.src = form.fileDataUrl;
+        img.src = safeDataUrl;
         doc.body.appendChild(img);
       }
     } else {

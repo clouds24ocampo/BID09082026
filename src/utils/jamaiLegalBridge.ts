@@ -4,7 +4,15 @@
  * Plain-Language Legal Jargon Decoder, Live Outbound PH Law Research & BiDOCS Bid Audit.
  */
 
+import { isLocalLoopbackOrigin } from "./safeUrl";
+
 export const JAMAI_BASE_URL = "http://127.0.0.1:8000";
+
+function assertLocalBridgeAllowed(): void {
+  if (!isLocalLoopbackOrigin()) {
+    throw new Error("Local J.A.M.A.I bridge is disabled on online deployments.");
+  }
+}
 
 export interface PhLawDomain {
   id: string;
@@ -27,10 +35,30 @@ export interface PhLawSearchResult {
   jurisdiction: string;
   matched_domains?: PhLawDomain[];
   glossary_matches: GlossaryItem[];
+  verbatim_statutes?: Array<{
+    statute_id: string;
+    title: string;
+    branch: string;
+    url: string;
+    excerpt: string;
+  }>;
+  critical_deadlines?: Array<{
+    branch: string;
+    rule: string;
+    deadline: string;
+    advantage: string;
+  }>;
   live_excerpt?: string;
   web_results: Array<{ title: string; url: string; snippet: string }>;
   official_ph_portals: Array<{ title: string; url: string; snippet: string }>;
   disclaimer: string;
+}
+
+export interface PhLawCorpusStats {
+  total_statutes: number;
+  total_chunks: number;
+  total_chars: number;
+  branches_covered: string[];
 }
 
 export interface BidCompliancePayload {
@@ -58,6 +86,7 @@ export interface BidComplianceReport {
 }
 
 export async function checkJamaiLegalOnline(): Promise<boolean> {
+  if (!isLocalLoopbackOrigin()) return false;
   try {
     const res = await fetch(`${JAMAI_BASE_URL}/health`, { method: "GET" });
     return res.ok;
@@ -71,8 +100,37 @@ export async function fetchAllPhLawDomains(): Promise<{
   total_glossary_terms: number;
   domains: PhLawDomain[];
 }> {
+  assertLocalBridgeAllowed();
   const res = await fetch(`${JAMAI_BASE_URL}/v1/connectors/upload/legal/domains`);
   if (!res.ok) throw new Error(`J.A.M.A.I domains error (${res.status})`);
+  return res.json();
+}
+
+export async function fetchPhLawCorpusStats(): Promise<PhLawCorpusStats> {
+  assertLocalBridgeAllowed();
+  const res = await fetch(`${JAMAI_BASE_URL}/v1/connectors/upload/legal/corpus`);
+  if (!res.ok) throw new Error(`J.A.M.A.I corpus stats error (${res.status})`);
+  return res.json();
+}
+
+export async function learnNewPhLaw(citationOrUrl: string): Promise<{
+  learned: boolean;
+  citation: string;
+  title: string;
+  chunks: number;
+  chars: number;
+  url: string;
+}> {
+  assertLocalBridgeAllowed();
+  const res = await fetch(`${JAMAI_BASE_URL}/v1/connectors/upload/legal/learn`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ citation_or_url: citationOrUrl }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err?.detail || `Could not learn statute (${res.status})`);
+  }
   return res.json();
 }
 
@@ -80,6 +138,7 @@ export async function researchPhilippineLaw(
   query: string,
   domain?: string,
 ): Promise<PhLawSearchResult> {
+  assertLocalBridgeAllowed();
   const res = await fetch(`${JAMAI_BASE_URL}/v1/connectors/upload/legal/research`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -92,6 +151,7 @@ export async function researchPhilippineLaw(
 export async function decodeLegalJargon(
   query: string,
 ): Promise<{ query: string; count: number; glossary_matches: GlossaryItem[]; matched_domains?: PhLawDomain[]; disclaimer: string }> {
+  assertLocalBridgeAllowed();
   const res = await fetch(`${JAMAI_BASE_URL}/v1/connectors/upload/legal/explain`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -106,6 +166,7 @@ export async function askAthenaLegal(prompt: string): Promise<{
   display_name: string;
   response: string;
 }> {
+  assertLocalBridgeAllowed();
   const res = await fetch(`${JAMAI_BASE_URL}/v1/connectors/upload/team/chat`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -122,6 +183,7 @@ export async function askAthenaLegal(prompt: string): Promise<{
 export async function auditBidocsCompliance(
   payload: BidCompliancePayload,
 ): Promise<BidComplianceReport> {
+  assertLocalBridgeAllowed();
   const res = await fetch(`${JAMAI_BASE_URL}/v1/connectors/upload/legal/bid-review`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -132,6 +194,7 @@ export async function auditBidocsCompliance(
 }
 
 export async function speakAsAthena(text: string): Promise<void> {
+  if (!isLocalLoopbackOrigin()) return;
   const res = await fetch(`${JAMAI_BASE_URL}/v1/connectors/upload/team/speak`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

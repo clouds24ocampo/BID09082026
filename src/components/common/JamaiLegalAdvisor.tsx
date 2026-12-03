@@ -18,13 +18,17 @@ import {
   checkJamaiLegalOnline,
   decodeLegalJargon,
   fetchAllPhLawDomains,
+  fetchPhLawCorpusStats,
+  learnNewPhLaw,
   researchPhilippineLaw,
   speakAsAthena,
   type BidComplianceReport,
   type GlossaryItem,
+  type PhLawCorpusStats,
   type PhLawDomain,
   type PhLawSearchResult,
 } from "../../utils/jamaiLegalBridge";
+import { isSafeExternalHttpsUrl } from "../../utils/safeUrl";
 
 export const JamaiLegalAdvisor: React.FC = () => {
   const [open, setOpen] = useState(false);
@@ -33,8 +37,11 @@ export const JamaiLegalAdvisor: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // All 18 PH Law Branches
+  // All 18 PH Law Branches + Local Verbatim Corpus Mastery
   const [domains, setDomains] = useState<PhLawDomain[]>([]);
+  const [corpus, setCorpus] = useState<PhLawCorpusStats | null>(null);
+  const [learnInput, setLearnInput] = useState("");
+  const [learnMsg, setLearnMsg] = useState<string | null>(null);
   const [selectedDomain, setSelectedDomain] = useState<string>("");
 
   // Ask Athena state
@@ -73,13 +80,38 @@ export const JamaiLegalAdvisor: React.FC = () => {
     if (!open) return;
     checkJamaiLegalOnline().then((ok) => {
       setOnline(ok);
-      if (ok && domains.length === 0) {
-        fetchAllPhLawDomains()
-          .then((d) => setDomains(d.domains || []))
+      if (ok) {
+        if (domains.length === 0) {
+          fetchAllPhLawDomains()
+            .then((d) => setDomains(d.domains || []))
+            .catch(() => {});
+        }
+        fetchPhLawCorpusStats()
+          .then(setCorpus)
           .catch(() => {});
       }
     });
   }, [open, domains.length]);
+
+  const handleLearnStatute = async () => {
+    const q = learnInput.trim();
+    if (!q || busy) return;
+    setBusy(true);
+    setError(null);
+    setLearnMsg(null);
+    try {
+      const res = await learnNewPhLaw(q);
+      setLearnMsg(
+        `Mastered ${res.citation}: ${res.chunks} verbatim sections (${res.chars.toLocaleString()} chars) saved permanently!`,
+      );
+      setLearnInput("");
+      fetchPhLawCorpusStats().then(setCorpus).catch(() => {});
+    } catch (err: any) {
+      setError(err?.message || "Could not fetch statute");
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleAsk = async (overrideQ?: string, overrideDomain?: string) => {
     const q = (overrideQ ?? question).trim();
@@ -185,7 +217,9 @@ export const JamaiLegalAdvisor: React.FC = () => {
                   </span>
                 </div>
                 <div className="text-[11px] text-slate-400">
-                  All 18 PH Law Branches · Plain-Language Strategist (Not an IBP lawyer)
+                  {corpus
+                    ? `${corpus.total_statutes} Codes & Acts · ${corpus.total_chunks.toLocaleString()} Verbatim Sections Mastered`
+                    : "All 18 PH Law Branches · Verbatim Statute Corpus AI"}
                 </div>
               </div>
             </div>
@@ -335,16 +369,47 @@ export const JamaiLegalAdvisor: React.FC = () => {
                       </div>
                     )}
 
+                    {webHits.verbatim_statutes && webHits.verbatim_statutes.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="text-[11px] font-semibold text-emerald-300">
+                          Verbatim Primary Philippine Statute Text (Local Mastered Corpus)
+                        </div>
+                        {webHits.verbatim_statutes.slice(0, 2).map((vs, idx) => (
+                          <div key={idx} className="rounded-lg border border-emerald-500/20 bg-slate-950/80 p-2">
+                            <div className="font-semibold text-amber-300">{vs.title}</div>
+                            <div className="mt-1 line-clamp-4 whitespace-pre-wrap text-[11px] text-slate-300">
+                              {vs.excerpt}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {webHits.critical_deadlines && webHits.critical_deadlines.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="text-[11px] font-semibold text-rose-300">
+                          Fatal Philippine Statutory Deadlines
+                        </div>
+                        {webHits.critical_deadlines.slice(0, 2).map((dl, idx) => (
+                          <div key={idx} className="rounded-lg bg-rose-950/30 px-2 py-1.5 text-[11px] text-rose-200">
+                            <strong>{dl.rule}:</strong> {dl.deadline}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
                     <div className="text-[11px] font-semibold text-sky-300">
                       Official Philippine Law Portals (Live Outbound HTTPS)
                     </div>
                     <div className="space-y-1.5">
-                      {webHits.official_ph_portals.map((p) => (
+                      {webHits.official_ph_portals
+                        .filter((p) => isSafeExternalHttpsUrl(p.url))
+                        .map((p) => (
                         <a
                           key={p.url}
                           href={p.url}
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           className="flex items-center justify-between rounded-lg bg-slate-950/70 px-2.5 py-1.5 text-sky-300 hover:bg-slate-800"
                         >
                           <span className="truncate pr-2">{p.title}</span>
@@ -357,9 +422,33 @@ export const JamaiLegalAdvisor: React.FC = () => {
               </div>
             )}
 
-            {/* TAB 2: ALL 18 PHILIPPINE LAW BRANCHES */}
+            {/* TAB 2: ALL 18 PHILIPPINE LAW BRANCHES + LEARN ANY NEW STATUTE */}
             {tab === "branches" && (
-              <div className="space-y-2">
+              <div className="space-y-2.5">
+                <div className="space-y-1.5 rounded-xl border border-amber-500/30 bg-amber-950/20 p-2.5">
+                  <div className="text-[11px] font-bold text-amber-300">
+                    Teach Athena ANY Philippine Law (Download & Memorize Verbatim)
+                  </div>
+                  <div className="flex gap-1.5">
+                    <input
+                      value={learnInput}
+                      onChange={(e) => setLearnInput(e.target.value)}
+                      onKeyDown={(e) => e.key === "Enter" && handleLearnStatute()}
+                      placeholder="e.g. RA 10586, RA 9995, PD 851, or LawPhil URL..."
+                      className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-amber-400 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleLearnStatute}
+                      disabled={busy}
+                      className="rounded-lg bg-amber-500 px-2.5 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+                    >
+                      Master Law
+                    </button>
+                  </div>
+                  {learnMsg && <div className="text-[11px] text-emerald-300">{learnMsg}</div>}
+                </div>
+
                 <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
                   <BookOpen className="h-3.5 w-3.5 text-amber-400" />
                   <span>

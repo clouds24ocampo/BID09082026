@@ -29,6 +29,9 @@ const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const MAX_FAILED_ATTEMPTS = 5;
 const LOCKOUT_BASE_MS = 60 * 1000;
 const LOCKOUT_MAX_MS = 15 * 60 * 1000;
+const GLOBAL_MAX_FAILED_ATTEMPTS = 20;
+const GLOBAL_WINDOW_MS = 15 * 60 * 1000;
+const GLOBAL_ATTEMPT_KEY = "__global__";
 
 type Result = { success: boolean; error?: string };
 
@@ -100,7 +103,9 @@ const readSession = (): StoredSession | null => {
       typeof s.expiresAt === "number" &&
       typeof s.sig === "string" &&
       s.expiresAt > now &&
-      (typeof s.lastActivityAt !== "number" || now - s.lastActivityAt <= IDLE_TIMEOUT_MS)
+      s.expiresAt <= now + SESSION_TTL_MS + 60_000 &&
+      (typeof s.lastActivityAt !== "number" ||
+        (s.lastActivityAt <= now + 60_000 && now - s.lastActivityAt <= IDLE_TIMEOUT_MS))
     ) {
       return {
         userId: s.userId,
@@ -150,18 +155,28 @@ const touchStoredSessionActivity = () => {
 };
 
 // Brute-force throttle (per hashed email + global window). Keys are SHA-256 digests so no emails leak into localStorage.
-type Attempts = Record<string, { count: number; lockedUntil: number }>;
+type Attempts = Record<string, { count: number; lockedUntil: number; windowStart?: number }>;
 const attemptKeyFor = (email: string) => sha256Hex(`attempt:${email.trim().toLowerCase()}`).slice(0, 24);
 const readAttempts = (): Attempts => safeGetJson<Attempts>("bidocs_login_attempts", {});
 const recordFailure = (email: string) => {
+  const now = Date.now();
   const all = readAttempts();
   const key = attemptKeyFor(email);
   const count = (all[key]?.count || 0) + 1;
   const lockedUntil =
     count >= MAX_FAILED_ATTEMPTS
-      ? Date.now() + Math.min(LOCKOUT_BASE_MS * 2 ** (count - MAX_FAILED_ATTEMPTS), LOCKOUT_MAX_MS)
+      ? now + Math.min(LOCKOUT_BASE_MS * 2 ** (count - MAX_FAILED_ATTEMPTS), LOCKOUT_MAX_MS)
       : 0;
   all[key] = { count, lockedUntil };
+
+  // Global rolling-window credential-stuffing throttle across all emails
+  const prevGlobal = all[GLOBAL_ATTEMPT_KEY];
+  const withinWindow = prevGlobal?.windowStart && now - prevGlobal.windowStart < GLOBAL_WINDOW_MS;
+  const gCount = (withinWindow ? prevGlobal.count : 0) + 1;
+  const gWindowStart = withinWindow ? prevGlobal.windowStart! : now;
+  const gLockedUntil = gCount >= GLOBAL_MAX_FAILED_ATTEMPTS ? now + LOCKOUT_MAX_MS : 0;
+  all[GLOBAL_ATTEMPT_KEY] = { count: gCount, lockedUntil: gLockedUntil, windowStart: gWindowStart };
+
   safeSetJson("bidocs_login_attempts", all);
 };
 const clearFailures = (email: string) => {
@@ -441,7 +456,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { success: false, error: "A secure (HTTPS) connection is required to sign in." };
     }
 
-    const attempt = readAttempts()[attemptKeyFor(normalizedEmail)];
+    const allAttempts = readAttempts();
+    const globalAttempt = allAttempts[GLOBAL_ATTEMPT_KEY];
+    if (globalAttempt && globalAttempt.lockedUntil > Date.now()) {
+      const secs = Math.ceil((globalAttempt.lockedUntil - Date.now()) / 1000);
+      return { success: false, error: `Too many failed attempts. Try again in ${secs}s.` };
+    }
+    const attempt = allAttempts[attemptKeyFor(normalizedEmail)];
     if (attempt && attempt.lockedUntil > Date.now()) {
       const secs = Math.ceil((attempt.lockedUntil - Date.now()) / 1000);
       return { success: false, error: `Too many failed attempts. Try again in ${secs}s.` };

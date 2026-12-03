@@ -4,7 +4,7 @@
  * - Everything else (APIs, cross-origin): untouched.
  * Bump VERSION to invalidate old caches.
  */
-const VERSION = 'bidocs-v1';
+const VERSION = 'bidocs-v2';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './logo.svg'];
 
 self.addEventListener('install', (event) => {
@@ -29,8 +29,10 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(req)
         .then((res) => {
-          const copy = res.clone();
-          caches.open(VERSION).then((c) => c.put('./index.html', copy));
+          if (res.ok && res.status === 200) {
+            const copy = res.clone();
+            caches.open(VERSION).then((c) => c.put('./index.html', copy));
+          }
           return res;
         })
         .catch(() => caches.match('./index.html'))

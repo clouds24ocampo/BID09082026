@@ -96,6 +96,13 @@ const stateStore = (tenantId: string): StateStore => ({
 const friendly = (e: unknown): string => {
   const msg = e instanceof Error ? e.message : String(e);
   if (/failed to fetch|networkerror|network request failed|load failed/i.test(msg)) return 'No connection to the online service.';
+  if (/invalid login credentials/i.test(msg)) return 'Invalid email or password.';
+  if (/email not confirmed/i.test(msg)) return 'Please confirm your email before signing in.';
+  if (/user already registered/i.test(msg)) return 'An account with this email already exists.';
+  if (/rate limit|too many requests|429/i.test(msg)) return 'Too many requests. Please wait a moment and try again.';
+  if (/row-level security|permission denied|relation |column |syntax error|duplicate key|pg_/i.test(msg)) {
+    return 'Online sync request was rejected by the server.';
+  }
   return msg;
 };
 const isAuthError = (e: unknown) => /not authenticated|jwt|invalid refresh|401|refresh token/i.test(e instanceof Error ? e.message : String(e));

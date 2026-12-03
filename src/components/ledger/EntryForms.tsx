@@ -248,8 +248,8 @@ const ReceiptPicker: React.FC<{
           <button type="button" disabled={disabled} className={smallBtn} onClick={() => cam.current?.click()}><Camera className="w-3.5 h-3.5" /> Take photo</button>
         </div>
       </div>
-      <input ref={pick} type="file" multiple hidden accept="image/*,application/pdf" aria-label="Choose receipt files" onChange={(e) => { add(e.target.files); e.target.value = ''; }} />
-      <input ref={cam} type="file" hidden accept="image/*" capture="environment" aria-label="Take a photo of the receipt" onChange={(e) => { add(e.target.files); e.target.value = ''; }} />
+      <input ref={pick} type="file" multiple hidden accept="image/png,image/jpeg,image/webp,application/pdf" aria-label="Choose receipt files" onChange={(e) => { add(e.target.files); e.target.value = ''; }} />
+      <input ref={cam} type="file" hidden accept="image/png,image/jpeg,image/webp" capture="environment" aria-label="Take a photo of the receipt" onChange={(e) => { add(e.target.files); e.target.value = ''; }} />
       <div
         onDragOver={(e) => { e.preventDefault(); setOver(true); }} onDragLeave={() => setOver(false)}
         onDrop={(e) => { e.preventDefault(); setOver(false); if (!disabled) add(e.dataTransfer.files); }}
@@ -805,7 +805,7 @@ const LineRow: React.FC<{ index: number; d: LineDraft; onChange(p: Partial<LineD
                     <span>{compressing ? 'Compressing...' : d.itemPhoto ? 'Replace Photo' : 'Upload Photo'}</span>
                     <input
                       type="file"
-                      accept="image/*"
+                      accept="image/png,image/jpeg,image/webp"
                       className="sr-only"
                       onChange={(e) => handlePhotoUpload(e.target.files)}
                       disabled={compressing}
@@ -3706,7 +3706,7 @@ export const TransferFormModal: React.FC<TransferFormModalProps> = ({
         <label className={labelCls}>Transfer screenshot or deposit slip (optional)</label>
         <input
           type="file"
-          accept="image/*,application/pdf"
+          accept="image/png,image/jpeg,image/webp,application/pdf"
           multiple
           onChange={async (e) => {
             if (e.target.files && e.target.files.length > 0) {

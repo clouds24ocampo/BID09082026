@@ -48,6 +48,22 @@ begin
   if jsonb_typeof(records) <> 'array' then
     raise exception 'records must be a json array' using errcode = '22023';
   end if;
+  if jsonb_array_length(records) > 500 then
+    raise exception 'batch size exceeds limit of 500 records' using errcode = '22023';
+  end if;
+
+  if exists (
+    select 1
+    from jsonb_array_elements(records) as r
+    where char_length(coalesce(r->>'key', '')) > 260
+       or coalesce(r->>'key', '') !~ '^(ls|vi|blob|tenant):[^[:cntrl:]]+$'
+       or char_length(coalesce(r->>'tenant_id', '')) > 128
+       or coalesce(r->>'tenant_id', '') !~ '^[A-Za-z0-9_-]+$'
+       or (r->>'client_updated_ms') is null
+       or (r->>'client_updated_ms')::bigint < 0
+  ) then
+    raise exception 'invalid sync record format' using errcode = '22023';
+  end if;
 
   with incoming as (
     select
@@ -93,7 +109,8 @@ create policy "vault_insert_own" on storage.objects
   with check (bucket_id = 'vault' and (storage.foldername(name))[1] = (select auth.uid())::text);
 create policy "vault_update_own" on storage.objects
   for update to authenticated
-  using (bucket_id = 'vault' and (storage.foldername(name))[1] = (select auth.uid())::text);
+  using (bucket_id = 'vault' and (storage.foldername(name))[1] = (select auth.uid())::text)
+  with check (bucket_id = 'vault' and (storage.foldername(name))[1] = (select auth.uid())::text);
 create policy "vault_delete_own" on storage.objects
   for delete to authenticated
   using (bucket_id = 'vault' and (storage.foldername(name))[1] = (select auth.uid())::text);

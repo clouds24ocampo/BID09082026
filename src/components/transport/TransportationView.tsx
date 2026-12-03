@@ -24,6 +24,7 @@ import {
 } from '../../utils/transportStore';
 import { getAllProjectOptions, PROJECTS_UPDATED_EVENT, OpportunityProjectOption } from '../../utils/opportunityProjects';
 import { prepareUpload } from '../../utils/fileCompression';
+import { isSafeRasterImageDataUrl } from '../../utils/safeUrl';
 import {
   Truck,
   Car,
@@ -1142,11 +1143,11 @@ export const TransportationView: React.FC<TransportationViewProps> = ({ setActiv
                       {log.projectTitle || 'General Fleet'}
                     </td>
                     <td className="px-3 py-3 text-center">
-                      {log.receiptPhotoDataUrl ? (
+                      {isSafeRasterImageDataUrl(log.receiptPhotoDataUrl) ? (
                         <a
                           href={log.receiptPhotoDataUrl}
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           className="px-2 py-0.5 rounded bg-blue-950 text-blue-300 border border-blue-800 text-[10px] font-bold hover:underline inline-flex items-center gap-1"
                         >
                           <Camera className="w-3 h-3" /> View OR
@@ -1242,11 +1243,11 @@ export const TransportationView: React.FC<TransportationViewProps> = ({ setActiv
                       </div>
                     </td>
                     <td className="px-3 py-3 text-center whitespace-nowrap">
-                      {m.receiptPhotoDataUrl ? (
+                      {isSafeRasterImageDataUrl(m.receiptPhotoDataUrl) ? (
                         <a
                           href={m.receiptPhotoDataUrl}
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           className="px-2 py-0.5 rounded bg-blue-950 text-blue-300 border border-blue-800 text-[10px] font-bold hover:underline inline-flex items-center gap-1"
                         >
                           <Camera className="w-3 h-3" /> View Invoice
@@ -1327,11 +1328,11 @@ export const TransportationView: React.FC<TransportationViewProps> = ({ setActiv
                       {log.projectTitle || 'General Fleet'}
                     </td>
                     <td className="px-3 py-3 text-center">
-                      {log.receiptPhotoDataUrl ? (
+                      {isSafeRasterImageDataUrl(log.receiptPhotoDataUrl) ? (
                         <a
                           href={log.receiptPhotoDataUrl}
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           className="px-2 py-0.5 rounded bg-blue-950 text-blue-300 border border-blue-800 text-[10px] font-bold hover:underline inline-flex items-center gap-1"
                         >
                           <Camera className="w-3 h-3" /> View Slip
@@ -1434,12 +1435,12 @@ export const TransportationView: React.FC<TransportationViewProps> = ({ setActiv
                         Photographic Evidence ({trip.photoEvidence.length} Photos):
                       </span>
                       <div className="flex flex-wrap gap-2">
-                        {trip.photoEvidence.map(photo => (
+                        {trip.photoEvidence.filter(photo => isSafeRasterImageDataUrl(photo.dataUrl)).map(photo => (
                           <a
                             key={photo.id}
                             href={photo.dataUrl}
                             target="_blank"
-                            rel="noreferrer"
+                            rel="noopener noreferrer"
                             className="block rounded-lg overflow-hidden border border-slate-700 hover:border-sky-400 transition"
                           >
                             <img src={photo.dataUrl} alt={photo.title} className="w-24 h-24 object-cover" />
@@ -1674,7 +1675,7 @@ export const TransportationView: React.FC<TransportationViewProps> = ({ setActiv
                   </label>
                   <input
                     type="file"
-                    accept="image/*"
+                    accept="image/png,image/jpeg,image/webp"
                     onChange={e => {
                       const file = e.target.files?.[0];
                       if (file) {
@@ -1864,7 +1865,7 @@ export const TransportationView: React.FC<TransportationViewProps> = ({ setActiv
                 </label>
                 <input
                   type="file"
-                  accept="image/*"
+                  accept="image/png,image/jpeg,image/webp"
                   onChange={e => {
                     const file = e.target.files?.[0];
                     if (file) handleUploadPhoto(file, dataUrl => setFuelForm(prev => ({ ...prev, receiptPhotoDataUrl: dataUrl })));
@@ -2080,7 +2081,7 @@ export const TransportationView: React.FC<TransportationViewProps> = ({ setActiv
                 </label>
                 <input
                   type="file"
-                  accept="image/*"
+                  accept="image/png,image/jpeg,image/webp"
                   onChange={e => {
                     const file = e.target.files?.[0];
                     if (file) handleUploadPhoto(file, dataUrl => setMaintForm(prev => ({ ...prev, receiptPhotoDataUrl: dataUrl })));
@@ -2199,7 +2200,7 @@ export const TransportationView: React.FC<TransportationViewProps> = ({ setActiv
                 <label className="block text-[11px] font-semibold text-slate-400 uppercase mb-1">Upload Receipt</label>
                 <input
                   type="file"
-                  accept="image/*"
+                  accept="image/png,image/jpeg,image/webp"
                   onChange={e => {
                     const file = e.target.files?.[0];
                     if (file) handleUploadPhoto(file, dataUrl => setTollForm(prev => ({ ...prev, receiptPhotoDataUrl: dataUrl })));
@@ -2514,12 +2515,12 @@ export const TransportationView: React.FC<TransportationViewProps> = ({ setActiv
                     Photographic Proof ({inspectTrip.photoEvidence.length} Photos):
                   </span>
                   <div className="grid grid-cols-3 gap-2">
-                    {inspectTrip.photoEvidence.map(p => (
+                    {inspectTrip.photoEvidence.filter(p => isSafeRasterImageDataUrl(p.dataUrl)).map(p => (
                       <a
                         key={p.id}
                         href={p.dataUrl}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className="block rounded-xl overflow-hidden border border-slate-700 hover:border-blue-400"
                       >
                         <img src={p.dataUrl} alt={p.title} className="w-full h-24 object-cover" />

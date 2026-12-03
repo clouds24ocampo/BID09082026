@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { prepareUpload } from '../../utils/fileCompression';
+import { isSafeRasterImageFile } from '../../utils/safeUrl';
 import { useAuth } from '../../context/AuthContext';
 import { 
   Upload, 
@@ -67,8 +68,8 @@ export const CompanyProfileView: React.FC = () => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (!file.type.startsWith('image/')) {
-      setUploadError('Invalid file type. Please upload an image file (.png, .jpg, .svg, .webp).');
+    if (!isSafeRasterImageFile(file)) {
+      setUploadError('Invalid file type. Please upload a raster image (.png, .jpg, .webp, .gif). SVG files are blocked for security.');
       return;
     }
 
@@ -193,7 +194,7 @@ export const CompanyProfileView: React.FC = () => {
             <div className="space-y-3 flex-1 text-xs">
               <h3 className="font-bold text-white text-sm">Corporate Profile Logo</h3>
               <p className="text-slate-400 leading-relaxed max-w-lg">
-                Upload your official high-resolution corporate logo image. Supported formats: <span className="text-slate-200 font-mono">PNG, JPG, SVG, WebP</span> (Max 5 MB). The logo will render automatically on top headers and statutory Document Cover Pages.
+                Upload your official high-resolution corporate logo image. Supported formats: <span className="text-slate-200 font-mono">PNG, JPG, WebP</span> (Max 5 MB). The logo will render automatically on top headers and statutory Document Cover Pages.
               </p>
 
               <div className="flex items-center gap-3 pt-1">
@@ -202,7 +203,7 @@ export const CompanyProfileView: React.FC = () => {
                   <span>Upload Profile Logo</span>
                   <input
                     type="file"
-                    accept="image/*"
+                    accept="image/png,image/jpeg,image/webp"
                     onChange={handleLogoUpload}
                     className="hidden"
                   />

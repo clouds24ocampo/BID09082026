@@ -4,6 +4,7 @@ import { yieldToMain } from './storageScalability';
 import { isFinancialEnvelopeDoc } from './envelopeClassification';
 import { applyOverlays, getStampColorRgb, type PageOverlayInfo, type StampColor } from './pdfStamping';
 import { analyzePages, type Rasterizer } from './pdfFreeSpace';
+import { isSafeLocalFetchUrl } from './safeUrl';
 
 export { getStampColorRgb };
 
@@ -141,6 +142,9 @@ const normalizePdfSourceToArrayBuffer = async (source: PdfAttachmentSource): Pro
     }
 
     try {
+      if (!isSafeLocalFetchUrl(trimmed)) {
+        throw new Error('Blocked unsafe external PDF source URL');
+      }
       const response = await fetch(trimmed);
       return await response.arrayBuffer();
     } catch (fetchErr) {

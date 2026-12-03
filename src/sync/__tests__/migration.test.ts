@@ -93,6 +93,11 @@ describe('sync migration', () => {
   it('rejects anonymous callers and malformed input', async () => {
     await expect(as(null, () => push([rec('ls:x', 1)]))).rejects.toThrow();
     await expect(as(USER_A, () => db.query("select public.sync_push('{}'::jsonb)"))).rejects.toThrow(/json array/);
+    await expect(as(USER_A, () => push([rec('evil:key', 100)]))).rejects.toThrow(/invalid sync record/);
+    await expect(as(USER_A, () => push([rec('ls:ok', 100, { v: '1' }, { tenant_id: '../escape' })]))).rejects.toThrow(/invalid sync record/);
+    await expect(as(USER_A, () => push([rec('ls:ok', -5)]))).rejects.toThrow(/invalid sync record/);
+    const oversized = Array.from({ length: 501 }, (_, i) => rec(`ls:k${i}`, 100));
+    await expect(as(USER_A, () => push(oversized))).rejects.toThrow(/batch size exceeds limit/);
   });
 
   it('creates a private vault bucket', async () => {
