@@ -57,6 +57,42 @@ export interface Consent {
   note?: string;
 }
 
+export interface Addr { name: string; email: string }
+
+export type MailState = 'RECEIVED' | 'SENT' | 'DRAFT' | 'NEEDS_APPROVAL' | 'FAILED';
+export const MAIL_STATE_LABEL: Record<MailState, string> = { RECEIVED: 'Received', SENT: 'Sent', DRAFT: 'Draft', NEEDS_APPROVAL: 'Needs approval', FAILED: 'Failed to send' };
+export interface MailAttachmentRef { name: string; type: string; size: number; /** IndexedDB key; empty when too large to keep. */ key: string; inline: boolean }
+export interface MailAiInfo { drafted: boolean; model: string; provider: string; /** The human changed the AI text before sending. */ edited: boolean; injectionSuspected: boolean; at: string }
+/** One email, in or out. The header lives in the record; the body (text and sanitised html) lives in IndexedDB under crm_mail_<tenant>_<id>. */
+export interface MailData {
+  direction: 'IN' | 'OUT';
+  state: MailState;
+  messageId: string;
+  inReplyTo?: string;
+  references: string[];
+  threadId: string;
+  from: Addr;
+  to: Addr[];
+  cc?: Addr[];
+  subject: string;
+  /** Manila ISO. */
+  date: string;
+  snippet: string;
+  seen: boolean;
+  contactId?: string;
+  uid?: number;
+  attachments: MailAttachmentRef[];
+  ai?: MailAiInfo;
+  /** An inbound message that looks like an unsubscribe request: only a suggestion to the user. */
+  optOutSuggested?: boolean;
+  error?: string;
+  /** Meeting invite attached to this outgoing message. */
+  meetingActivityId?: string;
+  /** Designed template used for the HTML part. */
+  designed?: { templateId: string; revision: number };
+}
+export type Mail = CrmBase & MailData;
+
 export interface Archived { at: string; by: string; reason: string }
 export interface HistoryItem { at: string; by: string; action: string; changes?: string[] }
 
@@ -73,7 +109,15 @@ export interface CrmBase {
   history: HistoryItem[];
 }
 
+export type Lifecycle = 'LEAD' | 'CONTACTED' | 'REPLIED' | 'MEETING_SET' | 'QUOTED' | 'CUSTOMER' | 'LOST';
+export const LIFECYCLES: Lifecycle[] = ['LEAD', 'CONTACTED', 'REPLIED', 'MEETING_SET', 'QUOTED', 'CUSTOMER', 'LOST'];
+export const LIFECYCLE_LABEL: Record<Lifecycle, string> = {
+  LEAD: 'Lead', CONTACTED: 'Contacted', REPLIED: 'Replied', MEETING_SET: 'Meeting set', QUOTED: 'Quoted', CUSTOMER: 'Customer', LOST: 'Lost',
+};
+
 export interface ContactData {
+  /** Where this person is on the way from first contact to customer. Missing = Lead. */
+  lifecycle?: Lifecycle;
   name: string;
   email: string;
   phone: string;
@@ -130,7 +174,19 @@ export type Deal = CrmBase & DealData;
 export type ActivityKind = 'NOTE' | 'CALL' | 'MEETING' | 'TASK' | 'EMAIL';
 export const ACTIVITY_KINDS: ActivityKind[] = ['NOTE', 'CALL', 'MEETING', 'TASK', 'EMAIL'];
 export const ACTIVITY_LABEL: Record<ActivityKind, string> = { NOTE: 'Note', CALL: 'Call log', MEETING: 'Meeting log', TASK: 'Task', EMAIL: 'Email log' };
+export interface MeetingData {
+  /** ISO with +08:00 (Asia/Manila). */
+  start: string;
+  end: string;
+  link?: string;
+  attendeeEmail: string;
+  uid: string;
+  status: 'SCHEDULED' | 'DONE' | 'NO_SHOW' | 'CANCELLED';
+  mailId?: string;
+}
+
 export interface ActivityData {
+  meeting?: MeetingData;
   kind: ActivityKind;
   subject: string;
   body?: string;

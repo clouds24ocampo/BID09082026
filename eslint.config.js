@@ -22,6 +22,7 @@ export default [
     languageOptions: { ecmaVersion: 2023, sourceType: 'module', globals: node },
     rules: { 'no-unused-vars': ['warn', { argsIgnorePattern: '^_', caughtErrors: 'none' }] },
   },
+  { files: ['electron/mail/**/*.mjs', 'server.js'], languageOptions: { globals: { ...node, TextEncoder: 'readonly', TextDecoder: 'readonly', AbortController: 'readonly' } } },
   { files: ['electron/**/*.cjs'], languageOptions: { sourceType: 'commonjs', globals: { ...node, window: 'readonly', document: 'readonly' } } },
   {
     // Playwright page.evaluate callbacks run in the browser

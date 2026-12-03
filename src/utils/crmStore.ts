@@ -14,16 +14,16 @@ import { recordAuditLog, type AuditAction } from './auditStore';
 import { MAX_CENTAVOS } from './ledgerMoney';
 import { isLinkInputOk, safeImageUrl, type EmailBlock, type ImageRef } from './crmEmail';
 import {
-  ACTIVITY_KINDS, DEAL_STAGES, DEFAULT_SETTINGS, PARTY_KINDS, isValidDate, isValidEmail, manilaDate, manilaIso, normEmail, normalizeTags, text,
+  ACTIVITY_KINDS, DEAL_STAGES, LIFECYCLES, DEFAULT_SETTINGS, PARTY_KINDS, isValidDate, isValidEmail, manilaDate, manilaIso, normEmail, normalizeTags, text,
   type Activity, type Campaign, type Contact, type Consent, type CrmBase, type CrmSettings, type Deal, type Org, type PartyKind, type SendLog,
-  type SendStatus, type Segment, type Suppression, type SuppressionReason, type Template,
+  type SendStatus, type Segment, type Mail, type Suppression, type SuppressionReason, type Template,
 } from './crmCore';
 
 export interface Actor { id?: string; name: string }
 export type Result<T> = { ok: true; value: T } | { ok: false; errors: string[] };
 const fail = (...errors: string[]): { ok: false; errors: string[] } => ({ ok: false, errors });
 
-interface KindMap { contact: Contact; org: Org; deal: Deal; act: Activity; tpl: Template; seg: Segment; camp: Campaign; log: SendLog }
+interface KindMap { mail: Mail; contact: Contact; org: Org; deal: Deal; act: Activity; tpl: Template; seg: Segment; camp: Campaign; log: SendLog }
 export type CrmKind = keyof KindMap;
 type DataOf<K extends CrmKind> = Omit<KindMap[K], keyof CrmBase>;
 
@@ -39,17 +39,18 @@ export const newId = (): string => {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 };
 
-const LABEL: Record<CrmKind, string> = { contact: 'contact', org: 'organization', deal: 'deal', act: 'activity', tpl: 'email template', seg: 'segment', camp: 'campaign', log: 'email' };
+const LABEL: Record<CrmKind, string> = { contact: 'contact', org: 'organization', deal: 'deal', act: 'activity', tpl: 'email template', seg: 'segment', camp: 'campaign', log: 'email', mail: 'email message' };
 /** Personal-data kinds are identified by id only in the (immutable) audit trail. */
-const PERSONAL: CrmKind[] = ['contact', 'act', 'log'];
+const PERSONAL: CrmKind[] = ['contact', 'act', 'log', 'mail'];
 
+export const crmNotify = (tenantId: string) => notify(tenantId);
 const notify = (tenantId: string) => {
   try {
     if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('bidocs:crm-updated', { detail: { tenantId } }));
   } catch { /* ignore */ }
 };
 
-function writeVerified(key: string, value: unknown): string | null {
+export function writeVerified(key: string, value: unknown): string | null {
   try {
     const json = JSON.stringify(value);
     localStorage.setItem(key, json);
@@ -60,7 +61,7 @@ function writeVerified(key: string, value: unknown): string | null {
   }
 }
 
-function audit(tenantId: string, actor: Actor, action: AuditAction, entityId: string, entityName: string, summary: string, details: Record<string, unknown> = {}) {
+export function crmAudit(tenantId: string, actor: Actor, action: AuditAction, entityId: string, entityName: string, summary: string, details: Record<string, unknown> = {}) {
   recordAuditLog({
     tenantId,
     actor: { id: actor.id, name: actor.name },
@@ -114,6 +115,13 @@ function sanitize(kind: CrmKind, tenantId: string, raw: unknown): KindMap[CrmKin
     r.filter = { kinds: asArray(f.kinds), tagsAll: asArray(f.tagsAll), tagsAny: asArray(f.tagsAny), consent: asArray(f.consent), orgIds: asArray(f.orgIds), text: typeof f.text === 'string' ? f.text : '' };
   } else if (kind === 'camp') {
     if (typeof r.name !== 'string') return null;
+  } else if (kind === 'mail') {
+    if (typeof r.messageId !== 'string' || typeof r.subject !== 'string' || !r.from || typeof r.from.email !== 'string' || !['IN', 'OUT'].includes(r.direction)) return null;
+    r.references = asArray(r.references);
+    r.to = asArray(r.to);
+    r.attachments = asArray(r.attachments);
+    r.snippet = typeof r.snippet === 'string' ? r.snippet : '';
+    r.threadId = typeof r.threadId === 'string' ? r.threadId : r.id;
   } else if (kind === 'log') {
     if (typeof r.toEmail !== 'string' || typeof r.subject !== 'string' || typeof r.body !== 'string') return null;
   }
@@ -144,7 +152,7 @@ export function listRecords<K extends CrmKind>(tenantId: string, kind: K): KindM
 
 /** Keys that look like CRM records but cannot be read (shown, never silently ignored). */
 export function listDamaged(tenantId: string): string[] {
-  const kinds: CrmKind[] = ['contact', 'org', 'deal', 'act', 'tpl', 'seg', 'camp', 'log'];
+  const kinds: CrmKind[] = ['contact', 'org', 'deal', 'act', 'tpl', 'seg', 'camp', 'log', 'mail'];
   return kinds.flatMap((k) => scan(crmPrefix(tenantId, k), (raw) => (raw ? sanitize(k, tenantId, JSON.parse(raw)) : null)).bad);
 }
 
@@ -191,6 +199,7 @@ export function validateRecord<K extends CrmKind>(tenantId: string, kind: K, d: 
       if (!text(x.email) && !text(x.phone)) e.push('Enter an email address or a phone number.');
       if (text(x.email) && !isValidEmail(text(x.email))) e.push('Email address is not valid.');
       if (!PARTY_KINDS.includes(x.kind)) e.push('Choose the contact type.');
+      if (x.lifecycle && !LIFECYCLES.includes(x.lifecycle)) e.push('Invalid lifecycle stage.');
       e.push(...consentErrors(x.consent));
       if (!skipUnique && text(x.email)) {
         const dup = listRecords(tenantId, 'contact').find((c) => !c.archived && c.id !== selfId && normEmail(c.email) === normEmail(x.email));
@@ -229,6 +238,12 @@ export function validateRecord<K extends CrmKind>(tenantId: string, kind: K, d: 
       if (!x.templateId || !getRecord(tenantId, 'tpl', x.templateId)) e.push('Choose an email template.');
       if (!x.segmentId || !getRecord(tenantId, 'seg', x.segmentId)) e.push('Choose a segment (who receives it).');
       break;
+    case 'mail':
+      if (!['IN', 'OUT'].includes(x.direction)) e.push('Invalid mail direction.');
+      if (!['RECEIVED', 'SENT', 'DRAFT', 'NEEDS_APPROVAL', 'FAILED'].includes(x.state)) e.push('Invalid mail state.');
+      if (x.direction === 'OUT' && !(x.to ?? []).length) e.push('Add a recipient.');
+      if (x.direction === 'OUT' && (x.to ?? []).some((a: { email: string }) => !isValidEmail(a.email))) e.push('A recipient address is not valid.');
+      break;
     case 'log':
       if (!isValidEmail(x.toEmail)) e.push('Recipient email is not valid.');
       if (!text(x.subject)) e.push('Subject is required.');
@@ -265,7 +280,7 @@ export function createRecord<K extends CrmKind>(tenantId: string, kind: K, data:
   if (err) return fail(err);
   if (opts.audit !== false) {
     const name = PERSONAL.includes(kind) ? `${LABEL[kind]} ${id.slice(0, 8)}` : String((d as any).name || (d as any).title);
-    audit(tenantId, actor, 'CREATE', id, name, `created ${LABEL[kind]} ${PERSONAL.includes(kind) ? id.slice(0, 8) : `"${name}"`}`, { kind, ...(kind === 'deal' ? { valueCents: (d as any).valueCents, stage: (d as any).stage } : {}) });
+    crmAudit(tenantId, actor, 'CREATE', id, name, `created ${LABEL[kind]} ${PERSONAL.includes(kind) ? id.slice(0, 8) : `"${name}"`}`, { kind, ...(kind === 'deal' ? { valueCents: (d as any).valueCents, stage: (d as any).stage } : {}) });
     notify(tenantId);
   }
   return { ok: true, value: rec };
@@ -294,7 +309,7 @@ export function updateRecord<K extends CrmKind>(tenantId: string, kind: K, id: s
   const err = writeVerified(crmKey(tenantId, kind, id), rec);
   if (err) return fail(err);
   const name = PERSONAL.includes(kind) ? `${LABEL[kind]} ${id.slice(0, 8)}` : String((next as any).name || (next as any).title);
-  audit(tenantId, actor, 'UPDATE', id, name, `updated ${LABEL[kind]} ${PERSONAL.includes(kind) ? id.slice(0, 8) : `"${name}"`} (${changed.join(', ')})${stageNote.length ? ` ${stageNote[0]}` : ''}`, { kind, fields: changed, revision: rec.revision });
+  crmAudit(tenantId, actor, 'UPDATE', id, name, `updated ${LABEL[kind]} ${PERSONAL.includes(kind) ? id.slice(0, 8) : `"${name}"`} (${changed.join(', ')})${stageNote.length ? ` ${stageNote[0]}` : ''}`, { kind, fields: changed, revision: rec.revision });
   notify(tenantId);
   return { ok: true, value: rec };
 }
@@ -309,7 +324,7 @@ export function archiveRecord(tenantId: string, kind: CrmKind, id: string, reaso
   const rec = { ...prev, archived: { at, by: actor.name, reason: why }, updatedAt: at, updatedBy: actor.name, revision: prev.revision + 1, history: [...prev.history, { at, by: actor.name, action: 'ARCHIVE' }] };
   const err = writeVerified(crmKey(tenantId, kind, id), rec);
   if (err) return fail(err);
-  audit(tenantId, actor, 'VOID', id, `${LABEL[kind]} ${id.slice(0, 8)}`, `archived ${LABEL[kind]} ${id.slice(0, 8)} - reason: ${why}`, { kind, reason: why });
+  crmAudit(tenantId, actor, 'VOID', id, `${LABEL[kind]} ${id.slice(0, 8)}`, `archived ${LABEL[kind]} ${id.slice(0, 8)} - reason: ${why}`, { kind, reason: why });
   notify(tenantId);
   return { ok: true, value: true };
 }
@@ -323,7 +338,7 @@ export function restoreRecord(tenantId: string, kind: CrmKind, id: string, actor
   const rec = { ...rest, updatedAt: at, updatedBy: actor.name, revision: prev.revision + 1, history: [...prev.history, { at, by: actor.name, action: 'RESTORE' }] };
   const err = writeVerified(crmKey(tenantId, kind, id), rec);
   if (err) return fail(err);
-  audit(tenantId, actor, 'RESTORE', id, `${LABEL[kind]} ${id.slice(0, 8)}`, `restored ${LABEL[kind]} ${id.slice(0, 8)}`, { kind });
+  crmAudit(tenantId, actor, 'RESTORE', id, `${LABEL[kind]} ${id.slice(0, 8)}`, `restored ${LABEL[kind]} ${id.slice(0, 8)}`, { kind });
   notify(tenantId);
   return { ok: true, value: true };
 }
@@ -376,7 +391,7 @@ export function suppressEmail(tenantId: string, email: string, reason: Suppressi
   const rec: Suppression = { email: em, tenantId, reason, source: text(source) || 'Manual', at: manilaIso(), by: actor.name };
   const err = writeVerified(suppKey(tenantId, em), rec);
   if (err) return fail(err);
-  audit(tenantId, actor, 'CREATE', 'suppression', 'suppression', `added an address to the do-not-email list (${reason})`, { reason });
+  crmAudit(tenantId, actor, 'CREATE', 'suppression', 'suppression', `added an address to the do-not-email list (${reason})`, { reason });
   notify(tenantId);
   return { ok: true, value: rec };
 }
@@ -394,7 +409,7 @@ export function liftSuppression(tenantId: string, email: string, note: string, a
   } catch {
     return fail('Could not read the do-not-email list.');
   }
-  audit(tenantId, actor, 'RESTORE', 'supp', 'suppression', 'lifted a do-not-email entry (new consent recorded)', {});
+  crmAudit(tenantId, actor, 'RESTORE', 'supp', 'suppression', 'lifted a do-not-email entry (new consent recorded)', {});
   notify(tenantId);
   return { ok: true, value: true };
 }
@@ -429,7 +444,7 @@ export function importContacts(tenantId: string, drafts: (ContactInput & { line?
     if (r.ok) { created++; if (d.consent.status === 'WITHDRAWN') optedOut.push(d.email); } else failed.push({ line, errors: r.errors });
   }
   for (const e of optedOut) suppressEmail(tenantId, e, 'UNSUBSCRIBED', 'CSV import', actor);
-  audit(tenantId, actor, 'IMPORT', 'import', 'contact import', `imported ${created} contacts from CSV${failed.length ? ` (${failed.length} failed)` : ''}`, { created, failed: failed.length });
+  crmAudit(tenantId, actor, 'IMPORT', 'import', 'contact import', `imported ${created} contacts from CSV${failed.length ? ` (${failed.length} failed)` : ''}`, { created, failed: failed.length });
   notify(tenantId);
   return { created, failed };
 }
@@ -438,12 +453,13 @@ export function importContacts(tenantId: string, drafts: (ContactInput & { line?
 export function exportContactData(tenantId: string, contactId: string, actor: Actor): Record<string, unknown> | null {
   const contact = getRecord(tenantId, 'contact', contactId);
   if (!contact) return null;
-  audit(tenantId, actor, 'EXPORT', contactId, `contact ${contactId.slice(0, 8)}`, `exported all data held about contact ${contactId.slice(0, 8)} (access request)`, { kind: 'contact' });
+  crmAudit(tenantId, actor, 'EXPORT', contactId, `contact ${contactId.slice(0, 8)}`, `exported all data held about contact ${contactId.slice(0, 8)} (access request)`, { kind: 'contact' });
   return {
     exportedAt: manilaIso(),
     contact,
     activities: listRecords(tenantId, 'act').filter((a) => a.contactId === contactId),
     emailsLog: listRecords(tenantId, 'log').filter((l) => l.contactId === contactId),
+    mailHeaders: listRecords(tenantId, 'mail').filter((m) => m.contactId === contactId),
     suppression: listSuppressions(tenantId).filter((s) => s.email === normEmail(contact.email)),
   };
 }
@@ -452,18 +468,25 @@ export function exportContactData(tenantId: string, contactId: string, actor: Ac
  * Right to erasure (RA 10173): deletes the contact, its activities and its email log. The suppression entry is KEPT:
  * forgetting an opt-out would mean mailing the person again. The audit trail records only that an erasure happened (no personal data).
  */
+/** Lets the mail module delete message bodies and attachments (IndexedDB) of an erased contact. */
+const eraseHooks: ((tenantId: string, mails: Mail[]) => void)[] = [];
+export const onEraseContactMail = (fn: (tenantId: string, mails: Mail[]) => void): void => { eraseHooks.push(fn); };
+
 export function eraseContact(tenantId: string, contactId: string, actor: Actor): Result<{ activities: number; emails: number }> {
   const c = getRecord(tenantId, 'contact', contactId);
   if (!c) return fail('Contact not found.');
   const acts = listRecords(tenantId, 'act').filter((a) => a.contactId === contactId);
   const logs = listRecords(tenantId, 'log').filter((l) => l.contactId === contactId);
+  const mails = listRecords(tenantId, 'mail').filter((m) => m.contactId === contactId);
   try {
+    for (const m of mails) localStorage.removeItem(crmKey(tenantId, 'mail', m.id));
     for (const a of acts) localStorage.removeItem(crmKey(tenantId, 'act', a.id));
     for (const l of logs) localStorage.removeItem(crmKey(tenantId, 'log', l.id));
     localStorage.removeItem(crmKey(tenantId, 'contact', contactId));
   } catch {
     return fail('Could not erase (browser storage is blocked).');
   }
+  eraseHooks.forEach((h) => { try { h(tenantId, mails); } catch { /* storage cleanup is best effort */ } });
   // deals keep working but must not point at an erased person
   for (const d of listRecords(tenantId, 'deal')) {
     if (d.contactId === contactId) {
@@ -471,9 +494,9 @@ export function eraseContact(tenantId: string, contactId: string, actor: Actor):
       writeVerified(crmKey(tenantId, 'deal', d.id), { ...rest, updatedAt: manilaIso(), updatedBy: actor.name, revision: d.revision + 1 });
     }
   }
-  audit(tenantId, actor, 'DELETE', contactId, `contact ${contactId.slice(0, 8)}`, `ERASED contact ${contactId.slice(0, 8)} with ${acts.length} activities and ${logs.length} emails (data-subject request)`, { kind: 'contact', erased: true, activities: acts.length, emails: logs.length });
+  crmAudit(tenantId, actor, 'DELETE', contactId, `contact ${contactId.slice(0, 8)}`, `ERASED contact ${contactId.slice(0, 8)} with ${acts.length} activities and ${logs.length} emails (data-subject request)`, { kind: 'contact', erased: true, activities: acts.length, emails: logs.length + mails.length });
   notify(tenantId);
-  return { ok: true, value: { activities: acts.length, emails: logs.length } };
+  return { ok: true, value: { activities: acts.length, emails: logs.length + mails.length } };
 }
 
 // ───────────────────────────── settings ─────────────────────────────
@@ -496,7 +519,7 @@ export function saveSettings(tenantId: string, s: CrmSettings, actor: Actor): Re
   if (errors.length) return { ok: false, errors };
   const err = writeVerified(settingsKey(tenantId), s);
   if (err) return fail(err);
-  audit(tenantId, actor, 'SETTINGS_CHANGE', 'settings', 'CRM settings', 'updated CRM sender / privacy settings', { serialMode: s.serialMode });
+  crmAudit(tenantId, actor, 'SETTINGS_CHANGE', 'settings', 'CRM settings', 'updated CRM sender / privacy settings', { serialMode: s.serialMode });
   notify(tenantId);
   return { ok: true, value: s };
 }
@@ -513,7 +536,7 @@ export function createLogsBatch(tenantId: string, drafts: LogDraft[], actor: Act
     const r = createRecord(tenantId, 'log', d, actor, { audit: false });
     if (r.ok) created.push(r.value); else errors.push(...r.errors);
   }
-  audit(tenantId, actor, 'CREATE', 'send-queue', 'email queue', `${label}: queued ${created.length} emails for manual sending`, { count: created.length, campaignId: drafts[0]?.campaignId });
+  crmAudit(tenantId, actor, 'CREATE', 'send-queue', 'email queue', `${label}: queued ${created.length} emails for manual sending`, { count: created.length, campaignId: drafts[0]?.campaignId });
   notify(tenantId);
   return { created, errors };
 }

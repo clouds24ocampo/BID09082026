@@ -53,9 +53,12 @@
     "express": "^5.2.1",
     "framer-motion": "^13.0.0",
     "html2canvas": "npm:html2canvas-pro@^1.5.8",
+    "imapflow": "^2.12.2",
     "jspdf": "^4.2.1",
     "jspdf-autotable": "^5.0.8",
     "lucide-react": "^1.31.0",
+    "mailparser": "^3.15.2",
+    "nodemailer": "^10.6.3",
     "pdf-lib": "^1.17.1",
     "pdfjs-dist": "^6.5.438",
     "qrcode": "^1.5.4",
@@ -102,6 +105,7 @@
     "files": [
       "dist/**/*",
       "electron/**/*",
+      "!electron/**/__tests__/**",
       "package.json",
       "!**/node_modules/**"
     ],

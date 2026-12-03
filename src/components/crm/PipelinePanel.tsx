@@ -2,9 +2,17 @@ import React, { useState } from 'react';
 import { Archive, Link2, Pencil, Plus, Target } from 'lucide-react';
 import { DEAL_STAGES, STAGE_LABEL, STAGE_PROBABILITY, formatDateLong, pipelineTotals, type Deal, type DealStage } from '../../utils/crmCore';
 import { archiveRecord, createRecord, updateRecord } from '../../utils/crmStore';
+import { applyLifecycle } from '../../utils/crmMailStore';
 import { centavosToInput, formatPesos, parsePesos } from '../../utils/ledgerMoney';
 import { projectLabel, projectValueCents, quoteLabel, quoteValueCents, type CrmCtx } from './crmData';
 import { Badge, Empty, Errors, Field, Modal, Notice, PromptModal, btnCls, cardCls, inputCls } from './crmUi';
+
+/** Deal stage -> lead stage: quotation sent = Quoted, won = Customer, lost = Lost (automatic changes only move forward). */
+const syncLead = (tenantId: string, d: { contactId?: string; stage: DealStage }, actor: { id?: string; name: string }) => {
+  if (d.stage === 'PROPOSAL' || d.stage === 'NEGOTIATION') applyLifecycle(tenantId, d.contactId, 'QUOTED', actor);
+  else if (d.stage === 'WON') applyLifecycle(tenantId, d.contactId, 'WON', actor);
+  else if (d.stage === 'LOST') applyLifecycle(tenantId, d.contactId, 'LOST', actor);
+};
 
 const stageTone = (s: DealStage) => (s === 'WON' ? 'green' : s === 'LOST' ? 'red' : 'cyan');
 
@@ -22,6 +30,7 @@ export const PipelinePanel: React.FC<{ ctx: CrmCtx }> = ({ ctx }) => {
     if (stage === 'LOST') { setLost(d); return; }
     const r = updateRecord(tenantId, 'deal', d.id, { stage, lostReason: undefined }, actor, d.revision);
     setErr(r.ok ? [] : r.errors);
+    if (r.ok) syncLead(tenantId, r.value, actor);
   };
 
   return (
@@ -75,7 +84,7 @@ export const PipelinePanel: React.FC<{ ctx: CrmCtx }> = ({ ctx }) => {
       )}
 
       {editing && <DealForm ctx={ctx} deal={editing === 'new' ? undefined : editing} onClose={() => setEditing(null)} />}
-      {lost && <PromptModal title={`Mark "${lost.title}" as lost`} label="Why was it lost? (price, disqualified, cancelled...)" confirmText="Mark lost" onSubmit={(v) => { const r = updateRecord(tenantId, 'deal', lost.id, { stage: 'LOST', lostReason: v }, actor, lost.revision); return r.ok ? null : r.errors; }} onClose={() => setLost(null)} />}
+      {lost && <PromptModal title={`Mark "${lost.title}" as lost`} label="Why was it lost? (price, disqualified, cancelled...)" confirmText="Mark lost" onSubmit={(v) => { const r = updateRecord(tenantId, 'deal', lost.id, { stage: 'LOST', lostReason: v }, actor, lost.revision); if (r.ok) syncLead(tenantId, r.value, actor); return r.ok ? null : r.errors; }} onClose={() => setLost(null)} />}
       {archiving && <PromptModal title={`Archive "${archiving.title}"`} label="Reason" confirmText="Archive" onSubmit={(v) => { const r = archiveRecord(tenantId, 'deal', archiving.id, v, actor); return r.ok ? null : r.errors; }} onClose={() => setArchiving(null)} />}
     </div>
   );
@@ -121,7 +130,7 @@ const DealForm: React.FC<{ ctx: CrmCtx; deal?: Deal; onClose: () => void }> = ({
       lostReason: f.stage === 'LOST' ? f.lostReason : undefined, notes: f.notes || undefined,
     };
     const r = deal ? updateRecord(tenantId, 'deal', deal.id, d, actor, deal.revision) : createRecord(tenantId, 'deal', d, actor);
-    if (r.ok) onClose(); else setErrors(r.errors);
+    if (r.ok) { syncLead(tenantId, r.value, actor); onClose(); } else setErrors(r.errors);
   };
 
   return (

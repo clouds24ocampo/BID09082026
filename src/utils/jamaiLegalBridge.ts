@@ -161,6 +161,56 @@ export async function decodeLegalJargon(
   return res.json();
 }
 
+export interface JamaiAgentSummary {
+  id: string;
+  display_name: string;
+  role_title: string;
+  department: string;
+}
+
+export async function fetchAllJamaiAgents(): Promise<JamaiAgentSummary[]> {
+  const res = await fetch(`${JAMAI_BASE_URL}/v1/connectors/upload/team`);
+  if (!res.ok) return [];
+  const data = await res.json();
+  return data.agents || [];
+}
+
+export async function askJamaiFromBidocs(
+  prompt: string,
+  agentId?: string,
+): Promise<{
+  agent_id: string;
+  display_name: string;
+  response: string;
+}> {
+  const res = await fetch(`${JAMAI_BASE_URL}/v1/connectors/upload/business/ask`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      system_id: "bidocs",
+      agent_id: agentId || undefined,
+      prompt,
+      execute_actions: true,
+    }),
+  });
+  if (!res.ok) throw new Error(`J.A.M.A.I chat error (${res.status})`);
+  return res.json();
+}
+
+export async function speakAsJamaiAgent(text: string, agentId = "qcc-legal-expert"): Promise<void> {
+  const res = await fetch(`${JAMAI_BASE_URL}/v1/connectors/upload/team/speak`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ agent_id: agentId, text: text.slice(0, 700) }),
+  });
+  if (!res.ok) return;
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const audio = new Audio(url);
+  audio.onended = () => URL.revokeObjectURL(url);
+  await audio.play();
+}
+
 export async function askAthenaLegal(prompt: string): Promise<{
   agent_id: string;
   display_name: string;

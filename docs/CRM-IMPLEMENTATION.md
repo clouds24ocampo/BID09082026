@@ -74,3 +74,20 @@ Templates can now be **designed emails**: an ordered list of blocks (header with
 Sources, the enforced checklist and the limits of each hand-off are in `docs/EMAIL-BEST-PRACTICES.md`.
 
 To try it: Templates, New template, pick a ready-made design, add a Hero image block and upload a picture (or paste an https link), watch the preview, Save; then Composer, pick the template and a contact, fix any checklist errors (for example choose the project the fields come from), Download .eml and open it in your mail app.
+
+## 9. CRM Mail: send and receive from your own mailbox (phase 2)
+
+The earlier sections say a browser cannot send mail. That is still true: phase 2 adds a **local mail bridge** that runs on the same computer as BiDOCS (inside the desktop app, or in `server.js` for web/dev) and talks to a mailbox you already have (Zoho Mail first; Google Workspace, Microsoft 365, Fastmail, Namecheap, Hostinger and generic IMAP/SMTP as presets). Setup steps, Zoho facts with source URLs, and what the app cannot do for you are in **`docs/CRM-MAIL-SETUP.md`**.
+
+| Plan item | Now |
+|---|---|
+| Real sending (R1, R11) | One-to-one mail through your mailbox's SMTP server, HTML + plain text + inline images + `.ics` invite, with Message-ID, In-Reply-To and References. Bulk campaigns still use the hand-off tools; mailbox providers limit and may forbid bulk sending (Zoho: 50 to 500 external emails per hour) |
+| Unified inbox (R4, §14.4) | CRM > Mail: Inbox, Sent, Drafts, Needs approval, threads, search, unread, auto-poll every 90 s while the app is open. IMAP incremental sync by UID (INBOX and Sent). Only while BiDOCS is open: there is no background worker |
+| Every email recorded, lead capture (§15.4, P1, P4) | One record per message; matched to a contact by address; an unknown sender becomes a Lead (consent not given, not eligible for campaigns). Contact timeline joins emails, notes, meetings, deals and campaign emails |
+| Lead to customer (§15.3) | Lifecycle Lead, Contacted, Replied, Meeting set, Quoted, Customer, Lost: automatic from mail, meeting and deal events (forward only), editable by hand; funnel counts on the Contacts tab |
+| Auto-reply automation (R6) | **Not automatic by decision.** AI drafts only (J.A.M.A.I, local); every email waits for a person to press Approve and send |
+| Meetings (P1) | Suggested slots from the playbook hours and a busy list (or an imported `.ics`), standards-compliant `.ics` invite (Asia/Manila TZID, ORGANIZER, ATTENDEE, URL), Meeting activity, in-app reminders, done / no-show |
+| Easy email setup wizard (R11, §14.2) | Provider preset, Zoho data-centre selector, test connection with plain errors, DNS checklist (MX, SPF, DKIM hint, DMARC) with the exact records to add, saved encrypted |
+| Unsubscribe handling (R9, P9) | Inbound "unsubscribe / stop / remove me" shows a suggestion to add the sender to the do-not-contact list (never automatic). Replies to people who wrote to you are allowed; promotional sends still need recorded consent and the footer |
+
+Still not possible without a server or provider: one-click unsubscribe endpoint, open/click tracking, bounce webhooks, delivery guarantees, scheduled sends while the app is closed, a shared multi-user inbox, and verifying inbox placement. The mailbox password never enters browser storage; audit entries hold ids and counts only.

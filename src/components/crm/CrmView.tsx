@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { consumeOpenCrmTab } from '../../utils/bidocsAiCrm';
-import { Building2, ClipboardList, FileText, Inbox, Mail, Megaphone, PenSquare, Settings2, Target, Users } from 'lucide-react';
+import { AtSign, Building2, ClipboardList, FileText, Inbox, Mail, Megaphone, PenSquare, Settings2, Target, Users } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { isApproverRole } from '../../types';
 import { formatPesos } from '../../utils/ledgerMoney';
@@ -15,10 +15,12 @@ import { CampaignsPanel } from './CampaignsPanel';
 import { ComposerPanel } from './ComposerPanel';
 import { SendLogPanel } from './SendLogPanel';
 import { SetupPanel } from './SetupPanel';
+import { MailPanel } from './MailPanel';
 import { cardCls } from './crmUi';
 
 const TABS = [
   { id: 'contacts', label: 'Contacts', icon: Users },
+  { id: 'mail', label: 'Mail', icon: AtSign },
   { id: 'orgs', label: 'Organizations', icon: Building2 },
   { id: 'pipeline', label: 'Pipeline', icon: Target },
   { id: 'activities', label: 'Activities', icon: ClipboardList },
@@ -76,7 +78,7 @@ export const CrmView: React.FC = () => {
           <div className="p-2.5 rounded-xl bg-cyan-600/25 text-cyan-300 border border-cyan-500/40"><Mail className="w-6 h-6" /></div>
           <div className="min-w-0">
             <h1 className="text-xl font-black text-white">CRM &amp; Email</h1>
-            <p className="text-xs text-slate-300">Contacts, deals and email for your bids. Local-first: nothing is sent by BiDOCS itself; messages are handed to your own mail app.</p>
+            <p className="text-xs text-slate-300">Contacts, deals and email for your bids. Local-first: mail goes through your own mailbox (Mail tab) or is handed to your mail app, and nothing is sent until you press Send.</p>
           </div>
         </div>
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 mt-4">
@@ -99,6 +101,7 @@ export const CrmView: React.FC = () => {
 
       <div role="tabpanel" id="crm-panel" aria-labelledby={`crm-tab-${tab}`} className={`${cardCls} p-3 sm:p-4 min-w-0`}>
         {tab === 'contacts' && <ContactsPanel ctx={ctx} />}
+        {tab === 'mail' && <MailPanel ctx={ctx} />}
         {tab === 'orgs' && <OrgsPanel ctx={ctx} />}
         {tab === 'pipeline' && <PipelinePanel ctx={ctx} />}
         {tab === 'activities' && <ActivitiesPanel ctx={ctx} />}

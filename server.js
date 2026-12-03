@@ -1,9 +1,11 @@
-/* global AbortController */
 import crypto from 'crypto';
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
+import os from 'os';
+import { createBridge, createBridgeHandler } from './electron/mail/bridge.mjs';
+import { createMockBackend } from './electron/mail/mock.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -31,7 +33,7 @@ const CONNECT_SOURCES = [
   "'self'",
   'data:',
   'blob:',
-  ...(ALLOW_LOCAL_BRIDGE ? ['http://127.0.0.1:8000'] : []),
+  ...(ALLOW_LOCAL_BRIDGE ? ['http://127.0.0.1:8000', 'http://127.0.0.1:11434'] : []),
   'https://*.supabase.co',
   'https://*.supabase.in',
 ].join(' ');
@@ -187,6 +189,16 @@ app.use((req, res, next) => {
 });
 
 // Same-origin only (Vite proxies /api in dev), so no permissive CORS headers are emitted.
+// Local mail bridge (CRM > Mail): loopback + per-run token + app-origin only, credentials encrypted on this computer.
+// Mounted only for a local run (never on an online deployment) and BEFORE express.json, which caps bodies at 100kb.
+if (ALLOW_LOCAL_BRIDGE) {
+  const mailDir = process.env.BIDOCS_MAIL_DIR || path.join(process.platform === 'win32' ? process.env.APPDATA || os.homedir() : path.join(os.homedir(), '.config'), 'BiDOCS', 'mail');
+  const mock = process.env.BIDOCS_MAIL_MOCK === '1' ? createMockBackend() : null;
+  const mailBridge = createBridge({ dataDir: mailDir, mock });
+  const mailOrigins = (process.env.BIDOCS_MAIL_ORIGINS || 'http://localhost:3001,http://127.0.0.1:3001').split(',').map((x) => x.trim()).filter(Boolean);
+  app.use('/api/mail', createBridgeHandler({ bridge: mailBridge, allowedOrigins: mailOrigins }));
+}
+
 app.use(express.json({ limit: '100kb' }));
 
 // Serve static assets if dist exists (never serve dotfiles or source maps)
@@ -221,7 +233,10 @@ const AI_PROVIDER = (process.env.BIDOCS_AI_PROVIDER || '').trim().toLowerCase();
 const AI_API_KEY = (process.env.BIDOCS_AI_API_KEY || '').trim();
 const AI_MODEL = (process.env.BIDOCS_AI_MODEL || '').trim();
 const OLLAMA_URL = (process.env.BIDOCS_OLLAMA_URL || 'http://127.0.0.1:11434').trim().replace(/\/+$/, '');
-const AI_ENABLED = Boolean(
+// The AI proxy and the email relay spend money and send mail in the company's name: they are only switched on
+// when the site access gate (BIDOCS_GATE_USER / BIDOCS_GATE_PASS) is configured, so an anonymous visitor can never use them.
+const GATE_ON = Boolean(GATE_USER && GATE_PASS);
+const AI_ENABLED = GATE_ON && Boolean(
   (AI_PROVIDER === 'gemini' && AI_API_KEY) ||
     (AI_PROVIDER === 'openai' && AI_API_KEY) ||
     (AI_PROVIDER === 'ollama' && OLLAMA_URL),
@@ -230,9 +245,12 @@ const AI_ENABLED = Boolean(
 const EMAIL_PROVIDER = (process.env.BIDOCS_EMAIL_PROVIDER || '').trim().toLowerCase();
 const EMAIL_API_KEY = (process.env.BIDOCS_EMAIL_API_KEY || '').trim();
 const EMAIL_FROM = (process.env.BIDOCS_EMAIL_FROM || '').trim();
-const EMAIL_ENABLED = Boolean(
+const EMAIL_ENABLED = GATE_ON && Boolean(
   (EMAIL_PROVIDER === 'resend' || EMAIL_PROVIDER === 'brevo') && EMAIL_API_KEY && EMAIL_FROM,
 );
+if (!GATE_ON && (AI_API_KEY || EMAIL_API_KEY)) {
+  console.warn('[security] AI/email keys are set but BIDOCS_GATE_USER / BIDOCS_GATE_PASS are not: the AI proxy and email relay stay DISABLED.');
+}
 
 const AI_RATE_MAX = Number(process.env.BIDOCS_AI_RATE_MAX) || 20;
 const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;

@@ -353,7 +353,7 @@ export function renderEmail(spec: EmailSpec, ctx: RenderCtx): Rendered {
         text(title + items.map((r) => r.label + r.value).join(''));
         const body = items.map((r) => `<tr><td class="em-muted" valign="top" style="padding:6px 12px 6px 0;font:13px/1.4 ${font};color:${MUTED};width:38%">${esc(r.label)}</td><td class="em-ink" valign="top" style="padding:6px 0;font:bold 15px/1.4 ${font};color:${INK}">${esc(r.value)}</td></tr>`).join('');
         rows.push({
-          html: td(`<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" class="em-quote" style="margin:12px 0;background:#f8fafc;border:1px solid ${LINE};border-top:3px solid ${theme.accent};border-radius:6px"><tr><td style="padding:14px 16px">${title.trim() ? `<div class="em-ink" style="font:bold 16px/1.3 ${font};color:${INK};padding-bottom:6px">${esc(title)}</div>` : ''}<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">${body}</table></td></tr></table>`),
+          html: td(`<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" class="em-quote" style="margin:12px 0;background:#f8fafc;border:1px solid ${LINE};border-top:3px solid ${theme.accent}"><tr><td style="padding:14px 16px">${title.trim() ? `<div class="em-ink" style="font:bold 16px/1.3 ${font};color:${INK};padding-bottom:6px">${esc(title)}</div>` : ''}<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">${body}</table></td></tr></table>`),
           text: `${title.trim() ? `${title}\n` : ''}${items.map((r) => `${r.label}: ${r.value}`).join('\n')}\n\n`,
         });
         break;

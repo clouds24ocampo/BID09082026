@@ -3,7 +3,7 @@ import { SAMPLE_VALUES, imageKeysOf, normalizeTheme, renderEmail, type EmailBloc
 import { loadEmailImages } from '../../utils/crmImages';
 import {
   activeSuppressions, buildMergeValues, pesosNumberToCentavos,
-  type SendPurpose, type Activity, type Campaign, type Contact, type CrmSettings, type Deal, type Org, type SendLog, type Segment, type Suppression, type Template,
+  type SendPurpose, type Mail, type Activity, type Campaign, type Contact, type CrmSettings, type Deal, type Org, type SendLog, type Segment, type Suppression, type Template,
 } from '../../utils/crmCore';
 import { getSettings, listRecords, listSuppressions, type Actor } from '../../utils/crmStore';
 import { getAllProjectOptions, type OpportunityProjectOption } from '../../utils/opportunityProjects';
@@ -12,6 +12,7 @@ import { parsePesos, type Centavos } from '../../utils/ledgerMoney';
 
 export interface CrmData {
   contacts: Contact[]; orgs: Org[]; deals: Deal[]; acts: Activity[]; tpls: Template[]; segs: Segment[]; camps: Campaign[]; logs: SendLog[];
+  mails: Mail[];
   supps: Suppression[]; settings: CrmSettings;
   /** Bid AND direct projects (read-only). */
   projects: OpportunityProjectOption[];
@@ -44,6 +45,7 @@ const load = (tenantId: string): CrmData => ({
   segs: listRecords(tenantId, 'seg'),
   camps: listRecords(tenantId, 'camp'),
   logs: listRecords(tenantId, 'log'),
+  mails: listRecords(tenantId, 'mail'),
   supps: listSuppressions(tenantId),
   settings: getSettings(tenantId),
   projects: getAllProjectOptions(tenantId),

@@ -13,17 +13,19 @@ import {
   BookOpen,
 } from "lucide-react";
 import {
-  askAthenaLegal,
+  askJamaiFromBidocs,
   auditBidocsCompliance,
   checkJamaiLegalOnline,
   decodeLegalJargon,
+  fetchAllJamaiAgents,
   fetchAllPhLawDomains,
   fetchPhLawCorpusStats,
   learnNewPhLaw,
   researchPhilippineLaw,
-  speakAsAthena,
+  speakAsJamaiAgent,
   type BidComplianceReport,
   type GlossaryItem,
+  type JamaiAgentSummary,
   type PhLawCorpusStats,
   type PhLawDomain,
   type PhLawSearchResult,
@@ -37,7 +39,13 @@ export const JamaiLegalAdvisor: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // All 18 PH Law Branches + Local Verbatim Corpus Mastery
+  // All 19 J.A.M.A.I Corporate AIs + All 18 PH Law Branches + Local Verbatim Corpus
+  const [agents, setAgents] = useState<JamaiAgentSummary[]>([]);
+  const [selectedAgentId, setSelectedAgentId] = useState<string>("qcc-legal-expert");
+  const [lastResponder, setLastResponder] = useState<{ id: string; name: string }>({
+    id: "qcc-legal-expert",
+    name: "Athena",
+  });
   const [domains, setDomains] = useState<PhLawDomain[]>([]);
   const [corpus, setCorpus] = useState<PhLawCorpusStats | null>(null);
   const [learnInput, setLearnInput] = useState("");
@@ -86,6 +94,9 @@ export const JamaiLegalAdvisor: React.FC = () => {
             .then((d) => setDomains(d.domains || []))
             .catch(() => {});
         }
+        if (agents.length === 0) {
+          fetchAllJamaiAgents().then(setAgents).catch(() => {});
+        }
         fetchPhLawCorpusStats()
           .then(setCorpus)
           .catch(() => {});
@@ -119,11 +130,15 @@ export const JamaiLegalAdvisor: React.FC = () => {
     setBusy(true);
     setError(null);
     try {
+      const targetAgent = overrideDomain ? "qcc-legal-expert" : selectedAgentId;
       const [res, web] = await Promise.all([
-        askAthenaLegal(q),
-        researchPhilippineLaw(q, overrideDomain ?? selectedDomain).catch(() => null),
+        askJamaiFromBidocs(q, targetAgent || undefined),
+        targetAgent === "qcc-legal-expert" || overrideDomain
+          ? researchPhilippineLaw(q, overrideDomain ?? selectedDomain).catch(() => null)
+          : Promise.resolve(null),
       ]);
       setAnswer(res.response);
+      setLastResponder({ id: res.agent_id, name: res.display_name || "J.A.M.A.I" });
       if (web) setWebHits(web);
     } catch (err: any) {
       setError(
@@ -188,10 +203,10 @@ export const JamaiLegalAdvisor: React.FC = () => {
           type="button"
           onClick={() => setOpen(true)}
           className="fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-full bg-amber-500 px-4 py-2.5 text-sm font-semibold text-slate-950 shadow-lg shadow-amber-500/30 transition hover:bg-amber-400"
-          title="J.A.M.A.I AI #19 Athena — ALL 18 Branches of Philippine Law, Jargon Decoder & BiDOCS Audit"
+          title="J.A.M.A.I All 19 Corporate AIs + All 18 Philippine Law Branches & BiDOCS Audit"
         >
           <Scale className="h-4 w-4" />
-          <span>Ask Athena · All PH Laws</span>
+          <span>J.A.M.A.I · 19 AIs & PH Law</span>
         </button>
       )}
 
@@ -293,22 +308,45 @@ export const JamaiLegalAdvisor: React.FC = () => {
             {/* TAB 1: ASK ANY PHILIPPINE LAW */}
             {tab === "ask" && (
               <div className="space-y-3">
-                <div>
-                  <label className="mb-1 block text-[11px] text-slate-400">
-                    Focus Branch (Optional — covers ALL Philippine Laws)
-                  </label>
-                  <select
-                    value={selectedDomain}
-                    onChange={(e) => setSelectedDomain(e.target.value)}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-amber-400 focus:outline-none"
-                  >
-                    <option value="">All 18 Branches of Philippine Law (Auto-Detect)</option>
-                    {domains.map((d) => (
-                      <option key={d.id} value={d.id}>
-                        {d.name}
-                      </option>
-                    ))}
-                  </select>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">
+                      Corporate AI ({agents.length || 19} Connected)
+                    </label>
+                    <select
+                      value={selectedAgentId}
+                      onChange={(e) => setSelectedAgentId(e.target.value)}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-100 focus:border-amber-400 focus:outline-none"
+                    >
+                      <option value="">Auto-Route (Best of 19 AIs)</option>
+                      {agents.length > 0 ? (
+                        agents.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.display_name} · {a.department}
+                          </option>
+                        ))
+                      ) : (
+                        <option value="qcc-legal-expert">Athena · All PH Laws</option>
+                      )}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">
+                      PH Law Branch (Optional)
+                    </label>
+                    <select
+                      value={selectedDomain}
+                      onChange={(e) => setSelectedDomain(e.target.value)}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-100 focus:border-amber-400 focus:outline-none"
+                    >
+                      <option value="">All 18 PH Law Branches</option>
+                      {domains.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
 
                 <div className="flex gap-2">
@@ -337,10 +375,12 @@ export const JamaiLegalAdvisor: React.FC = () => {
                 {answer && (
                   <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-900/80 p-3">
                     <div className="flex items-center justify-between">
-                      <span className="font-semibold text-amber-300">Athena's Plain-Language Strategy</span>
+                      <span className="font-semibold text-amber-300">
+                        {lastResponder.name} · Live J.A.M.A.I Response
+                      </span>
                       <button
                         type="button"
-                        onClick={() => speakAsAthena(answer)}
+                        onClick={() => speakAsJamaiAgent(answer, lastResponder.id)}
                         className="flex items-center gap-1 rounded-md bg-slate-800 px-2 py-1 text-[11px] text-amber-300 hover:bg-slate-700"
                       >
                         <Volume2 className="h-3 w-3" />

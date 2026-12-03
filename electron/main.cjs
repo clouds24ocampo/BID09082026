@@ -5,7 +5,7 @@
  * Security: context isolation on, node integration off, sandboxed renderer,
  * navigation locked to the app, external links open in the system browser.
  */
-const { app, BrowserWindow, Menu, shell, session, dialog } = require('electron');
+const { app, BrowserWindow, Menu, shell, session, dialog, ipcMain, safeStorage } = require('electron');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
@@ -44,7 +44,7 @@ const CSP = [
   "style-src 'self' 'unsafe-inline' file:",
   "font-src 'self' file: data:",
   "img-src 'self' file: data: blob:",
-  "connect-src 'self' file: data: blob: http://127.0.0.1:8000 https://*.supabase.co https://*.supabase.in",
+  "connect-src 'self' file: data: blob: http://127.0.0.1:8000 http://127.0.0.1:11434 https://*.supabase.co https://*.supabase.in",
   "frame-src 'self' file: data: blob:",
   "object-src 'self' data: blob:",
   "worker-src 'self' file: blob:",
@@ -130,6 +130,24 @@ function buildMenu() {
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
+
+// Mail bridge (CRM > Mail). Runs only here in the main process; the renderer asks over IPC and never sees the password again.
+// Credentials are encrypted with Electron safeStorage. Only the app window itself may call it.
+let mailBridgePromise = null;
+function getMailBridge() {
+  if (!mailBridgePromise) {
+    mailBridgePromise = import(pathToFileURL(path.join(__dirname, 'mail', 'bridge.mjs')).href).then((m) => ({
+      call: m.callBridge,
+      bridge: m.createBridge({ dataDir: path.join(app.getPath('userData'), 'mail'), safeStorage }),
+    }));
+  }
+  return mailBridgePromise;
+}
+ipcMain.handle('bidocs:mail', async (event, method, args) => {
+  if (!isAppUrl(event.senderFrame ? event.senderFrame.url : '')) return { ok: false, error: 'Not allowed.' };
+  const { call, bridge } = await getMailBridge();
+  return call(bridge, String(method), args);
+});
 
 app.whenReady().then(() => {
   // Deny every permission request (camera, mic, geolocation, notifications...) - the app needs none.

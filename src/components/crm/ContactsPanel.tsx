@@ -1,11 +1,13 @@
 import React, { useMemo, useState } from 'react';
-import { Archive, Download, FileDown, Mail, Pencil, Plus, RotateCcw, ShieldOff, Trash2, Upload, UserRound, Users } from 'lucide-react';
+import { Archive, Clock, Download, FileDown, Mail, Pencil, Plus, RotateCcw, ShieldOff, Trash2, Upload, UserRound, Users } from 'lucide-react';
 import {
-  CONSENT_LABEL, CONTACT_CSV_HEADERS, EMPTY_FILTER, PARTY_KINDS, PARTY_LABEL, contactsToCsv, manilaDate, matchesSegment, normEmail, normalizeTags, planContactImport, toCsv,
+  CONSENT_LABEL, CONTACT_CSV_HEADERS, LIFECYCLES, LIFECYCLE_LABEL, type Lifecycle, EMPTY_FILTER, PARTY_KINDS, PARTY_LABEL, contactsToCsv, manilaDate, matchesSegment, normEmail, normalizeTags, planContactImport, toCsv,
   type Consent, type ConsentStatus, type Contact, type PartyKind,
 } from '../../utils/crmCore';
 import { archiveRecord, eraseContact, exportContactData, importContacts, optOutContact, restoreRecord, saveContact } from '../../utils/crmStore';
 import { auditEvent } from '../../utils/auditStore';
+import { funnelCounts } from '../../utils/crmMail';
+import { ContactTimeline } from './ContactTimeline';
 import type { CrmCtx } from './crmData';
 import { Badge, Empty, Errors, Field, Modal, Notice, PromptModal, btnCls, cardCls, downloadText, inputCls } from './crmUi';
 
@@ -20,6 +22,9 @@ export const ContactsPanel: React.FC<{ ctx: CrmCtx }> = ({ ctx }) => {
   const [kind, setKind] = useState<PartyKind | ''>('');
   const [consent, setConsent] = useState<ConsentStatus | ''>('');
   const [tag, setTag] = useState('');
+  const [stage, setStage] = useState<Lifecycle | ''>('');
+  const [timeline, setTimeline] = useState<Contact | null>(null);
+  const funnel = useMemo(() => funnelCounts(data.contacts), [data.contacts]);
   const [archivedView, setArchivedView] = useState(false);
   const [editing, setEditing] = useState<Contact | 'new' | null>(null);
   const [importing, setImporting] = useState(false);
@@ -28,9 +33,9 @@ export const ContactsPanel: React.FC<{ ctx: CrmCtx }> = ({ ctx }) => {
 
   const allTags = useMemo(() => [...new Set(data.contacts.flatMap((c) => c.tags))].sort(), [data.contacts]);
   const list = useMemo(
-    () => data.contacts.filter((c) => (archivedView ? !!c.archived : !c.archived)).filter((c) =>
+    () => data.contacts.filter((c) => (archivedView ? !!c.archived : !c.archived)).filter((c) => !stage || (c.lifecycle ?? 'LEAD') === stage).filter((c) =>
       matchesSegment({ ...c, archived: undefined }, { ...EMPTY_FILTER, text: q, kinds: kind ? [kind] : [], consent: consent ? [consent] : [], tagsAll: tag ? [tag] : [] })),
-    [data.contacts, q, kind, consent, tag, archivedView],
+    [data.contacts, q, kind, consent, tag, archivedView, stage],
   );
 
   const exportCsv = () => {
@@ -44,6 +49,13 @@ export const ContactsPanel: React.FC<{ ctx: CrmCtx }> = ({ ctx }) => {
 
   return (
     <div className="space-y-4">
+      <div className="grid grid-cols-4 sm:grid-cols-7 gap-1.5" role="group" aria-label="Lead to customer funnel">
+        {LIFECYCLES.map((l) => (
+          <button key={l} type="button" aria-pressed={stage === l} onClick={() => setStage(stage === l ? '' : l)} className={`rounded-xl border p-2 text-left cursor-pointer ${stage === l ? 'border-cyan-500 bg-cyan-950/40' : 'border-slate-800 bg-slate-900/70 hover:border-slate-600'}`}>
+            <p className="text-[9px] uppercase tracking-wider font-bold text-slate-400 truncate">{LIFECYCLE_LABEL[l]}</p><p className="text-lg font-black text-white">{funnel[l]}</p>
+          </button>
+        ))}
+      </div>
       <div className="flex flex-wrap gap-2 items-end">
         <Field label="Search" className="flex-1 min-w-[10rem]"><input className={inputCls} placeholder="Name, email, organization, tag..." value={q} onChange={(e) => setQ(e.target.value)} /></Field>
         <Field label="Type" className="w-full sm:w-40">
@@ -91,6 +103,7 @@ export const ContactsPanel: React.FC<{ ctx: CrmCtx }> = ({ ctx }) => {
                 <p className="text-xs text-slate-200 truncate">{c.email || 'No email'}{c.phone ? ` · ${c.phone}` : ''}</p>
                 <div className="flex flex-wrap gap-1 mt-1">
                   <Badge tone="cyan">{PARTY_LABEL[c.kind]}</Badge>
+                  <Badge tone={c.lifecycle === 'CUSTOMER' ? 'green' : c.lifecycle === 'LOST' ? 'red' : 'violet'}>{LIFECYCLE_LABEL[c.lifecycle ?? 'LEAD']}</Badge>
                   <Badge tone={consentTone(c.consent.status)}>{CONSENT_LABEL[c.consent.status]}{c.consent.status === 'GRANTED' ? ` · ${c.consent.at}` : ''}</Badge>
                   {ctx.suppressed.has(normEmail(c.email)) && <Badge tone="red">Do-not-email list</Badge>}
                   {c.tags.map((t) => <Badge key={t}>{t}</Badge>)}
@@ -102,6 +115,7 @@ export const ContactsPanel: React.FC<{ ctx: CrmCtx }> = ({ ctx }) => {
                   <button className={btnCls.icon} aria-label={`Restore ${c.name}`} title="Restore" onClick={() => { const r = restoreRecord(tenantId, 'contact', c.id, actor); if (!r.ok) setMsg(r.errors.join(' ')); }}><RotateCcw className="w-4 h-4" /></button>
                 ) : (
                   <>
+                    <button className={btnCls.icon} aria-label={`Timeline of ${c.name}`} title="Timeline: emails, notes, deals" onClick={() => setTimeline(c)}><Clock className="w-4 h-4" /></button>
                     <button className={btnCls.icon} aria-label={`Write an email to ${c.name}`} title="Write email" disabled={!c.email} onClick={() => ctx.go('composer', c.id)}><Mail className="w-4 h-4" /></button>
                     <button className={btnCls.icon} aria-label={`Edit ${c.name}`} title="Edit" onClick={() => setEditing(c)}><Pencil className="w-4 h-4" /></button>
                     <button className={btnCls.icon} aria-label={`Record opt-out for ${c.name}`} title="Record opt-out / unsubscribe" disabled={!c.email || c.consent.status === 'WITHDRAWN'} onClick={() => setAct({ kind: 'optout', c })}><ShieldOff className="w-4 h-4" /></button>
@@ -117,6 +131,7 @@ export const ContactsPanel: React.FC<{ ctx: CrmCtx }> = ({ ctx }) => {
       )}
       <p className="text-[11px] text-slate-500">{list.length} shown of {data.contacts.length} contacts.</p>
 
+      {timeline && <ContactTimeline ctx={ctx} contact={timeline} onClose={() => setTimeline(null)} />}
       {editing && <ContactForm ctx={ctx} contact={editing === 'new' ? undefined : editing} onClose={() => setEditing(null)} />}
       {importing && <ImportModal ctx={ctx} onClose={() => setImporting(false)} onDone={setMsg} />}
       {act?.kind === 'archive' && (
@@ -141,7 +156,7 @@ const ContactForm: React.FC<{ ctx: CrmCtx; contact?: Contact; onClose: () => voi
   const [f, setF] = useState({
     name: contact?.name ?? '', email: contact?.email ?? '', phone: contact?.phone ?? '', position: contact?.position ?? '',
     orgName: contact?.orgName ?? '', kind: (contact?.kind ?? 'PROCURING_ENTITY') as PartyKind, tags: (contact?.tags ?? []).join(', '),
-    source: contact?.source ?? '', notes: contact?.notes ?? '',
+    source: contact?.source ?? '', notes: contact?.notes ?? '', lifecycle: (contact?.lifecycle ?? 'LEAD') as Lifecycle,
   });
   const [cs, setCs] = useState<Consent>(contact?.consent ?? { status: 'NOT_GIVEN', source: '', at: '' });
   const [errors, setErrors] = useState<string[]>([]);
@@ -150,7 +165,7 @@ const ContactForm: React.FC<{ ctx: CrmCtx; contact?: Contact; onClose: () => voi
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
-    const r = saveContact(tenantId, { ...f, tags: normalizeTags(f.tags), notes: f.notes || undefined, consent: cs.status === 'NOT_GIVEN' ? { status: 'NOT_GIVEN', source: '', at: '' } : cs }, actor, contact ? { id: contact.id, revision: contact.revision } : undefined);
+    const r = saveContact(tenantId, { ...f, lifecycle: f.lifecycle, tags: normalizeTags(f.tags), notes: f.notes || undefined, consent: cs.status === 'NOT_GIVEN' ? { status: 'NOT_GIVEN', source: '', at: '' } : cs }, actor, contact ? { id: contact.id, revision: contact.revision } : undefined);
     if (r.ok) onClose(); else setErrors(r.errors);
   };
 
@@ -167,6 +182,7 @@ const ContactForm: React.FC<{ ctx: CrmCtx; contact?: Contact; onClose: () => voi
           <Field label="Type">
             <select className={inputCls} value={f.kind} onChange={set('kind')}>{PARTY_KINDS.map((k) => <option key={k} value={k}>{PARTY_LABEL[k]}</option>)}</select>
           </Field>
+          <Field label="Lead stage"><select className={inputCls} value={f.lifecycle} onChange={set('lifecycle')}>{LIFECYCLES.map((l) => <option key={l} value={l}>{LIFECYCLE_LABEL[l]}</option>)}</select></Field>
           <Field label="Tags" hint="Comma separated, e.g. lgu, region-7, roads"><input className={inputCls} value={f.tags} onChange={set('tags')} /></Field>
           <Field label="Where did you meet / get this contact?"><input className={inputCls} value={f.source} onChange={set('source')} placeholder="e.g. PhilGEPS notice, referral" /></Field>
         </div>
